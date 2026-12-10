@@ -10,7 +10,7 @@ on:
       - "deploy/**"
       - ".github/workflows/firmware-web.yml"
   push:
-    branches: [main]
+    branches: [main, develop]
     paths:
       - "firmware/**"
       - "companion/**"

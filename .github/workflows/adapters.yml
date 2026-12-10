@@ -10,7 +10,7 @@ on:
       - "pyproject.toml"
       - ".github/workflows/adapters.yml"
   push:
-    branches: [main]
+    branches: [main, develop]
     paths:
       - "adapters/**"
       - "spec/adapter-abi/**"

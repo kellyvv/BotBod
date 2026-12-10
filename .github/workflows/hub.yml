@@ -12,7 +12,7 @@ on:
       - "pyproject.toml"
       - ".github/workflows/hub.yml"
   push:
-    branches: [main]
+    branches: [main, develop]
     paths:
       - "hub/**"
       - "spec/**"
