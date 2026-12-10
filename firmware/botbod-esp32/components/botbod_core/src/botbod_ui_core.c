@@ -479,8 +479,48 @@ bool botbod_ui_cycle_next_bot(char *out_bot_id, size_t id_cap) {
     return true;
 }
 
+static void copy_cstr_bounded(char *dst, size_t cap, const char *src, size_t src_cap) {
+    if (!dst || cap == 0u) {
+        return;
+    }
+    if (!src || src_cap == 0u) {
+        dst[0] = '\0';
+        return;
+    }
+    /* 若上游传入未封尾的定长字符数组，先按 src_cap 封尾再经 UTF-8 码点清洗拷贝 */
+    size_t max_len = cap - 1u;
+    size_t out = 0u;
+    size_t pos = 0u;
+    const unsigned char *p = (const unsigned char *)src;
+    while (pos < src_cap && p[pos] != 0u) {
+        size_t rem = src_cap - pos;
+        if (rem > 4u) rem = 4u;
+        size_t avail = 0u;
+        while (avail < rem && p[pos + avail] != 0u) {
+            avail++;
+        }
+        size_t seq = utf8_valid_seq_len(p + pos, avail);
+        if (seq == 0u) {
+            pos++;
+            continue;
+        }
+        if (out + seq > max_len) {
+            break;
+        }
+        memcpy(dst + out, p + pos, seq);
+        out += seq;
+        pos += seq;
+    }
+    dst[out] = '\0';
+}
+
 bool botbod_ui_enqueue_approval(const botbod_ui_approval_item_t *item) {
     if (!item || !item->approval_id[0]) {
+        return false;
+    }
+    char clean_id[BOTBOD_UUID_LEN + 1];
+    copy_cstr_bounded(clean_id, sizeof(clean_id), item->approval_id, sizeof(item->approval_id));
+    if (!clean_id[0]) {
         return false;
     }
     ui_lock();
@@ -491,7 +531,7 @@ bool botbod_ui_enqueue_approval(const botbod_ui_approval_item_t *item) {
     }
 #endif
     for (size_t i = 0; i < s_q_count; ++i) {
-        if (strcmp(s_queue[i].approval_id, item->approval_id) == 0) {
+        if (strcmp(s_queue[i].approval_id, clean_id) == 0) {
             ui_unlock();
             return false;
         }
@@ -500,20 +540,44 @@ bool botbod_ui_enqueue_approval(const botbod_ui_approval_item_t *item) {
         ui_unlock();
         return false;
     }
-    s_queue[s_q_count] = *item;
-    s_queue[s_q_count].used = true;
-    s_queue[s_q_count].decided = false;
-    s_queue[s_q_count].timed_out = false;
-    if (s_queue[s_q_count].option_count < 2u) {
+    botbod_ui_approval_item_t *dst = &s_queue[s_q_count];
+    memset(dst, 0, sizeof(*dst));
+    dst->used = true;
+    dst->decided = false;
+    dst->timed_out = false;
+    copy_cstr(dst->approval_id, sizeof(dst->approval_id), clean_id);
+    copy_cstr_bounded(dst->interaction_id, sizeof(dst->interaction_id),
+                      item->interaction_id, sizeof(item->interaction_id));
+    copy_cstr_bounded(dst->nonce_token, sizeof(dst->nonce_token),
+                      item->nonce_token, sizeof(item->nonce_token));
+    copy_cstr_bounded(dst->bot_id, sizeof(dst->bot_id), item->bot_id, sizeof(item->bot_id));
+    copy_cstr_bounded(dst->action, sizeof(dst->action), item->action, sizeof(item->action));
+    copy_cstr_bounded(dst->title, sizeof(dst->title), item->title, sizeof(item->title));
+    copy_cstr_bounded(dst->summary, sizeof(dst->summary), item->summary, sizeof(item->summary));
+    copy_cstr_bounded(dst->risk_level, sizeof(dst->risk_level),
+                      item->risk_level, sizeof(item->risk_level));
+    dst->ttl_seconds = item->ttl_seconds;
+    dst->deadline_ms = item->deadline_ms;
+
+    size_t opt_n = item->option_count;
+    if (opt_n > BOTBOD_OPTIONS_MAX) {
+        opt_n = BOTBOD_OPTIONS_MAX;
+    }
+    if (opt_n < 2u) {
         /* 非多选项二元审批仅补充本地圆屏按键提示文案，绝不伪造远端多选项标记 */
-        s_queue[s_q_count].has_remote_options = false;
-        s_queue[s_q_count].option_count = 2u;
-        copy_cstr(s_queue[s_q_count].options[0], BOTBOD_OPTION_BYTES_MAX + 1u,
+        dst->has_remote_options = false;
+        dst->option_count = 2u;
+        copy_cstr(dst->options[0], BOTBOD_OPTION_BYTES_MAX + 1u,
                   s_lang_en ? "Approve [BOOT]" : "允许执行 [BOOT]");
-        copy_cstr(s_queue[s_q_count].options[1], BOTBOD_OPTION_BYTES_MAX + 1u,
+        copy_cstr(dst->options[1], BOTBOD_OPTION_BYTES_MAX + 1u,
                   s_lang_en ? "Deny [PWR]" : "拒绝执行 [PWR]");
     } else {
-        s_queue[s_q_count].has_remote_options = true;
+        dst->has_remote_options = true;
+        dst->option_count = opt_n;
+        for (size_t i = 0; i < opt_n; ++i) {
+            copy_cstr_bounded(dst->options[i], sizeof(dst->options[i]),
+                              item->options[i], sizeof(item->options[i]));
+        }
     }
     s_q_count++;
     ui_unlock();

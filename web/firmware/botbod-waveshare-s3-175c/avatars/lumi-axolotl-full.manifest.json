@@ -26,7 +26,7 @@
         {
           "path": "../botbod-esp32.bin",
           "offset": 131072,
-          "size": 2697520
+          "size": 3767904
         },
         {
           "path": "../lumi_axolotl_466.bbdv",

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # Copyright 2026 BotBod Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""BotBod ESP32-S3 圆屏现代界面 4-bpp 压缩全量中文字库 + 8-bpp 大字时钟生成器。
+"""BotBod ESP32-S3 圆屏界面极简风格 4-bpp 压缩全量中文字库 + 8-bpp 大字时钟生成器。
 
 说明：
-- 采用现代几何无衬线圆屏排版：拉丁字母与数字采用平切方头几何无衬线（默认
+- 采用现代圆屏几何无衬线排版：拉丁字母与数字采用平切方头几何无衬线（默认
   SFNS 可变字体，按字号匹配视觉尺寸轴并设置字重 460/530/610/650/580），中文采用
   PingFang SC Regular/Medium/Semibold，1:1 等号基线对齐。
 - 16 / 18 / 22 px 中文字库收录全量 GB2312 一级常用汉字（3,755 字）+ 现代高频二级汉字
@@ -623,8 +623,7 @@ def resolve_default_cjk_font(explicit: Path | None) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "生成 BotBod 圆屏全量 GB2312 一级汉字 4-bpp 压缩 "
-            "16/18/22/28 + 40px 时钟字库"
+            "生成 BotBod 圆屏全量 GB2312 一级汉字 4-bpp 压缩 16/18/22/28 + 40px 时钟字库"
         )
     )
     parser.add_argument(
@@ -713,9 +712,9 @@ def main() -> None:
     header = (
         "/*\n"
         " * Copyright (c) BotBod Contributors\n"
-        " * 由 gen_ui_fonts.py 生成的圆屏 16/18/22/28 px (4-bpp RLE+XOR)"
-        " + 40 px (8-bpp) 字库\n"
-        " * - 16/18/22 px：全量 GB2312 一级汉字(3,755) + 现代高频字 + 源码汉字 + 完整标点\n"
+        " * 由 gen_ui_fonts.py 生成的 BotBod 圆屏极简风格 16/18/22/28 px "
+        "(4-bpp RLE+XOR) + 40 px (8-bpp) 字库\n"
+        " * - 16/18/22 px：全量 GB2312 一级汉字(3,755) + 现代高频字 + 源码汉字 + 完整中英文标点\n"
         " * - 28 px：大号精简主标题与滑动确认标题"
         "（配置 .fallback = &botbod_font_zh_22 兜底零缺字）\n"
         " * - 40 px：快捷面板大号等宽实时数字时钟（8-bpp 零拷贝静态位图）\n"

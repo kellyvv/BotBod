@@ -1,6 +1,6 @@
 /*
  * Copyright (c) BotBod Contributors
- * 微雪 1.75C 466x466 圆屏现代有机界面系统（P0+P1+P2 全量实现）
+ * 微雪 1.75C 466x466 圆屏 BotBod 极简暗黑架构级界面系统（全量实现）
  * - 纯黑 AMOLED 圆屏美学 + 六色动态主题全链路热联动
  * - 上滑快捷控制面板（精灵上半身 + 40px 实时时钟 + 3 枚主题色有机异形大按钮）
  * - 下滑历史对话页（居中堆叠浅冰白大圆角黑字气泡卡）
@@ -33,7 +33,7 @@
 
 static const char *TAG = "botbod.ui.menu";
 
-/* ---------------- BotBod 圆屏设计系统色板与六色动态主题 ---------------- */
+/* ---------------- BotBod 圆屏极简暗黑设计系统色板与六色动态主题 ---------------- */
 #define UI_COL_BG           0x000000u /* 纯黑 AMOLED 底色，与圆屏玻璃盖板融为一体 */
 #define UI_COL_CARD         0x16171Cu /* 一级目录与独立药丸暗炭灰底 */
 #define UI_COL_CARD_PRESS   0x24262Eu /* 按压微提亮暗炭灰 */
@@ -123,7 +123,9 @@ typedef enum {
 } ui_settings_subpage_t;
 
 static ui_overlay_view_t s_active_overlay_view = UI_VIEW_NONE;
+static ui_overlay_view_t s_overlay_closing_view = UI_VIEW_NONE;
 static ui_settings_subpage_t s_settings_subpage = SETTINGS_SUB_ROOT;
+static lv_obj_t *s_settings_exiting_list = NULL;
 
 /* ---------------- 三页横滑与全局指示点 ---------------- */
 static lv_obj_t *s_tileview = NULL;
@@ -151,12 +153,30 @@ static lv_obj_t *s_subtitle_label = NULL;
 static lv_obj_t *s_reply_top_chrome = NULL; /* 回复态顶部主题微光 + 分页点 */
 static lv_obj_t *s_reply_glow_bar = NULL;
 static lv_obj_t *s_reply_dots[3] = {NULL, NULL, NULL};
-static bool s_reply_card_mode = false;      /* true=浅冰白回复卡，false=无框纯白思考短词 */
+static bool s_reply_card_mode = false;      /* 逻辑态：true=浅冰白回复卡已开启 */
+static bool s_sub_render_card_mode = false; /* 渲染态：当前正在显示/淡出的是回复卡(true)还是无框短词(false) */
 static bool s_thinking_auto_shown = false;
 static float s_reply_audio_env = 0.0f;
 static uint8_t s_reply_audio_last_q8 = 0u;
 static bool s_reply_chrome_dirty = false;
-static int32_t s_home_shift_y = 0;
+static int32_t s_home_shift_y = 0;          /* 当前实际精灵构图垂直偏移（整数像素） */
+static int32_t s_home_shift_prev_y = 0;     /* 上一帧已提交构图偏移（用于脏带并集清零拖尾） */
+static int32_t s_home_shift_cur_q8 = 0;     /* 当前平滑插值 Q8 位置 */
+static int32_t s_home_shift_start_q8 = 0;   /* 本段三次缓动起点 Q8 */
+static int32_t s_home_shift_target_y = 0;   /* 目标构图偏移（0 / -34 / +128） */
+static uint64_t s_home_shift_start_ms = 0;  /* 本段缓动起始时间 */
+static uint32_t s_home_shift_dur_ms = 280u; /* 本段缓动总时长（毫秒） */
+static bool s_home_shift_animating = false;
+static uint8_t s_sub_opa = 0u;              /* 当前字幕/回复卡透明度 0..255 */
+static uint8_t s_sub_target_opa = 0u;       /* 目标透明度 */
+static uint64_t s_sub_opa_last_ms = 0;      /* 上次透明度步进时间戳 */
+static bool s_sub_hiding = false;           /* 正在平滑淡出收尾中 */
+static bool s_sub_opa_dirty = false;        /* 字幕透明度变化待刷标记 */
+static uint8_t s_chrome_opa = 0u;           /* 顶部微光条透明度 0..255 */
+static uint8_t s_chrome_target_opa = 0u;    /* 顶部微光条目标透明度 */
+static bool s_prev_talking_state = false;   /* 上一拍语音监听态（检测停录下降沿做防抖） */
+static uint64_t s_talk_ended_ms = 0;        /* 最近一次结束监听时间戳 */
+static uint64_t s_thinking_wait_start_ms = 0; /* 刚停录进思考态防抖起点 */
 static uint64_t s_last_worker_frame_ms = 0;
 static lv_timer_t *s_frame_timer = NULL;
 static uint32_t s_base_dot_color = UI_COL_PRIMARY;
@@ -226,6 +246,10 @@ static bool s_modal_snapped = false;
 static bool s_modal_first_frame = false;
 static bool s_modal_text_dirty = false;
 static bool s_modal_anim_finishing = false;
+static bool s_modal_anim_closing = false;
+static uint8_t s_modal_close_prog_q8 = 0u;
+static lv_obj_t *s_modal_closing_overlay = NULL;
+static lv_obj_t *s_modal_closing_card = NULL;
 
 /* 位图合成器 PSRAM 快照缓冲池（扩容至 1536 px 高度，满 16 个智能体零溢出降帧） */
 #define UI_COMP_LIST_MAX_H 1536
@@ -238,8 +262,17 @@ typedef enum {
     COMP_SWIPE = 1,
     COMP_LIST_SETTINGS = 2,
     COMP_LIST_BOTS = 3,
+    COMP_TRANSITION = 4,
 } ui_comp_mode_t;
 static ui_comp_mode_t s_comp_mode = COMP_NONE;
+/* 全屏 60 FPS 硬件双条带转场状态（复用 s_comp_buf_a=起点帧 / s_comp_buf_b=终点帧） */
+static botbod_disp_trans_kind_t s_hw_trans_kind = BOTBOD_TRANS_SLIDE_UP;
+static uint8_t s_hw_trans_prog_q8 = 0u;
+static bool s_hw_trans_active = false;
+static bool s_hw_trans_closing_overlay = false;
+static uint8_t s_hw_trans_anim_token = 0u;
+/* LVGL 回退路径：叠加面板直切（如快捷面板→录音笔记）期间保留旧面板防底层主页闪现 */
+static ui_overlay_view_t s_overlay_prev_under = UI_VIEW_NONE;
 static uint16_t *s_comp_buf_a = NULL;
 static uint16_t *s_comp_buf_b = NULL;
 static uint16_t *s_comp_pill_buf = NULL;
@@ -438,6 +471,7 @@ static atomic_bool s_notes_flip_pending = ATOMIC_VAR_INIT(false);
 
 /* 4. 电源/重置官方同款滑动确认条 */
 static lv_obj_t *s_slide_panel = NULL;
+static lv_obj_t *s_slide_col = NULL;
 static lv_obj_t *s_slide_ico = NULL;
 static lv_obj_t *s_slide_title = NULL;
 static lv_obj_t *s_slide_sub = NULL;
@@ -644,8 +678,10 @@ static void update_on_home_atomic_locked(void) {
     atomic_store(&s_on_home_page, is_home);
 }
 
-/* 面向屏幕标签的 UTF-8 安全清洗：按完整码点边界截断，剔除非法字节、控制符、零宽/变体选择符与无字形非 BMP 符号 */
-static size_t ui_sanitize_display_text(char *dst, size_t cap, const char *src, bool allow_newline) {
+/* 面向屏幕标签的 UTF-8 安全清洗：按完整码点边界截断，剔除非法字节、控制符、零宽/变体选择符与无字形非 BMP 符号。
+ * append_ellipsis 为真且源串超长截断时，自动在末尾安全回退并补加水平省略号“…”（U+2026）。 */
+static size_t ui_sanitize_display_text(char *dst, size_t cap, const char *src,
+                                       bool allow_newline, bool append_ellipsis) {
     if (!dst || cap == 0u) {
         return 0u;
     }
@@ -655,6 +691,7 @@ static size_t ui_sanitize_display_text(char *dst, size_t cap, const char *src, b
     }
     size_t max_len = cap - 1u;
     size_t out = 0u;
+    bool truncated = false;
     const unsigned char *p = (const unsigned char *)src;
     while (*p != 0u) {
         unsigned char b0 = p[0];
@@ -701,6 +738,7 @@ static size_t ui_sanitize_display_text(char *dst, size_t cap, const char *src, b
         } else if (cp == '\t' || cp == 0x00A0u || cp == 0x3000u) {
             /* 制表符、不间断空格与全角空格规整为标准半角空格 */
             if (out + 1u > max_len) {
+                truncated = true;
                 break;
             }
             dst[out++] = ' ';
@@ -715,11 +753,43 @@ static size_t ui_sanitize_display_text(char *dst, size_t cap, const char *src, b
         }
 
         if (out + seq > max_len) {
+            truncated = true;
             break;
         }
         memcpy(dst + out, p, seq);
         out += seq;
         p += seq;
+    }
+
+    if (truncated && append_ellipsis && max_len >= 6u) {
+        size_t target = max_len - 3u;
+        while (out > target) {
+            out--;
+            while (out > 0u && (((unsigned char)dst[out] & 0xC0u) == 0x80u)) {
+                out--;
+            }
+        }
+        /* 若回退后尾随孤立停顿逗号/顿号或空格，顺手收净避免出现“，…” */
+        while (out > 0u) {
+            if (dst[out - 1u] == ' ' || dst[out - 1u] == ',' || dst[out - 1u] == ';') {
+                out--;
+            } else if (out >= 3u &&
+                       (unsigned char)dst[out - 3u] == 0xEFu &&
+                       (unsigned char)dst[out - 2u] == 0xBCu &&
+                       ((unsigned char)dst[out - 1u] == 0x8Cu || (unsigned char)dst[out - 1u] == 0x9Bu)) {
+                out -= 3u;
+            } else if (out >= 3u &&
+                       (unsigned char)dst[out - 3u] == 0xE3u &&
+                       (unsigned char)dst[out - 2u] == 0x80u &&
+                       (unsigned char)dst[out - 1u] == 0x81u) {
+                out -= 3u;
+            } else {
+                break;
+            }
+        }
+        dst[out++] = (char)0xE2u;
+        dst[out++] = (char)0x80u;
+        dst[out++] = (char)0xA6u;
     }
     dst[out] = '\0';
     return out;
@@ -850,6 +920,7 @@ static lv_obj_t *make_root_dir_pill(lv_obj_t *parent, const lv_image_dsc_t *icon
     lv_obj_t *tl = make_label(btn, title, font_22(), UI_COL_TEXT);
     lv_obj_set_flex_grow(tl, 1);
     lv_label_set_long_mode(tl, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_max_height(tl, 30, 0);
 
     if (cb) lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, user_data);
     if (out_icon) *out_icon = ico;
@@ -890,10 +961,12 @@ static lv_obj_t *make_flat_icon_row(lv_obj_t *parent, const lv_image_dsc_t *icon
     lv_obj_t *tl = make_label(col, title, font_22(), UI_COL_TEXT);
     lv_obj_set_width(tl, lv_pct(100));
     lv_label_set_long_mode(tl, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_max_height(tl, 30, 0);
 
     lv_obj_t *sl = make_label(col, sub, font_16(), UI_COL_SUBTEXT);
     lv_obj_set_width(sl, lv_pct(100));
     lv_label_set_long_mode(sl, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_max_height(sl, 22, 0);
 
     if (clickable && cb) {
         lv_obj_add_event_cb(row, cb, LV_EVENT_CLICKED, NULL);
@@ -1173,7 +1246,7 @@ static void format_avatar_value(const char *pack_id, char *out, size_t cap) {
         snprintf(out, cap, en ? "Starling 60FPS" : "星椋鸟 466P 电影");
     } else if (bbdv_id && bbdv_id[0] != '\0' && strcmp(bbdv_id, "bod-capsule-3d") != 0) {
         char safe_id[20];
-        ui_sanitize_display_text(safe_id, sizeof(safe_id), bbdv_id, false);
+        ui_sanitize_display_text(safe_id, sizeof(safe_id), bbdv_id, false, false);
         snprintf(out, cap, en ? "%s 60FPS" : "%s 电影", safe_id);
         botbod_utf8_trim_tail_inplace(out, cap);
     } else {
@@ -1199,12 +1272,32 @@ static void format_qspi_value(char *out, size_t cap) {
 static bool ui_comp_ensure_pill_buf(void);
 static void ui_comp_release_pill_buf(void);
 static int current_tile_index(void);
+static void open_overlay_view_ex_locked(ui_overlay_view_t view, bool animated);
 static void open_overlay_view_locked(ui_overlay_view_t view);
+static void close_overlay_view_ex_locked(bool animated);
 static void close_overlay_view_locked(void);
+static void set_settings_subpage_ex_locked(ui_settings_subpage_t sub, bool animated);
 static void set_settings_subpage_locked(ui_settings_subpage_t sub);
+static void hide_reply_card_ex_locked(bool immediate);
+static void hide_reply_card_locked(void);
+static void sync_home_canvas_pos_locked(void);
 
 static void anim_set_y_cb(void *var, int32_t v) {
     lv_obj_set_y((lv_obj_t *)var, v);
+}
+
+static void anim_set_translate_y_cb(void *var, int32_t v) {
+    lv_obj_set_style_translate_y((lv_obj_t *)var, v, 0);
+}
+
+static void anim_set_translate_x_cb(void *var, int32_t v) {
+    lv_obj_set_style_translate_x((lv_obj_t *)var, v, 0);
+}
+
+static void anim_set_opa_cb(void *var, int32_t v) {
+    if (v < 0) v = 0;
+    if (v > 255) v = 255;
+    lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)v, 0);
 }
 
 static void pill_anim_set_y_cb(void *var, int32_t v) {
@@ -1235,6 +1328,10 @@ static void pill_show_done_cb(lv_anim_t *a) {
     }
 }
 
+static void sync_island_visibility_locked(void);
+static lv_obj_t *tile_obj_by_index(int idx);
+static void set_home_shift_target_locked(int32_t target_y, uint32_t dur_ms, uint64_t now_ms);
+
 static void modal_anim_set_dy_cb(void *var, int32_t v) {
     (void)var;
     s_modal_anim_dy = v;
@@ -1244,10 +1341,95 @@ static void modal_anim_set_dy_cb(void *var, int32_t v) {
     kick_refresh_now();
 }
 
+static void modal_close_prog_cb(void *var, int32_t v) {
+    (void)var;
+    if (v < 0) v = 0;
+    if (v > 255) v = 255;
+    s_modal_close_prog_q8 = (uint8_t)v;
+    if (s_modal_anim_overlay) {
+        lv_obj_invalidate(s_modal_anim_overlay);
+    }
+    kick_refresh_now();
+}
+
+static void hw_trans_set_prog_cb(void *var, int32_t v) {
+    (void)var;
+    if (v < 0) v = 0;
+    if (v > 255) v = 255;
+    s_hw_trans_prog_q8 = (uint8_t)v;
+    if (lv_screen_active()) {
+        lv_obj_invalidate(lv_screen_active());
+    }
+    kick_refresh_now();
+}
+
+static void stop_hw_transition_locked(bool invalidate_screen) {
+    if (!s_hw_trans_active && s_comp_mode != COMP_TRANSITION) {
+        return;
+    }
+    bool was_closing_ov = s_hw_trans_closing_overlay;
+    lv_anim_delete(&s_hw_trans_anim_token, hw_trans_set_prog_cb);
+    s_hw_trans_active = false;
+    s_hw_trans_closing_overlay = false;
+    s_hw_trans_prog_q8 = 0u;
+    if (s_comp_mode == COMP_TRANSITION) {
+        s_comp_mode = COMP_NONE;
+    }
+    s_comp_swipe_left_idx = -1;
+    s_comp_swipe_right_idx = -1;
+    s_comp_list_ready = false;
+    s_pill_bg_page = -1;
+    if (was_closing_ov && s_active_overlay_view == UI_VIEW_NONE) {
+        s_comp_home_force_full = true;
+        botbod_avatar_set_worker_paused(s_active_page_idx != 0);
+        update_page_indicators_locked(s_active_page_idx);
+        sync_island_visibility_locked();
+    }
+    if (invalidate_screen && lv_screen_active()) {
+        lv_obj_invalidate(lv_screen_active());
+        kick_refresh_now();
+    }
+}
+
+static void hw_trans_done_cb(lv_anim_t *a) {
+    (void)a;
+    stop_hw_transition_locked(true);
+}
+
+static void start_hw_transition_locked(botbod_disp_trans_kind_t kind, uint32_t dur_ms,
+                                       bool closing_overlay) {
+    stop_hw_transition_locked(false);
+    s_hw_trans_kind = kind;
+    s_hw_trans_prog_q8 = 0u;
+    s_hw_trans_active = true;
+    s_hw_trans_closing_overlay = closing_overlay;
+    s_comp_mode = COMP_TRANSITION;
+    s_comp_swipe_left_idx = -1;
+    s_comp_swipe_right_idx = -1;
+    s_comp_list_ready = false;
+    s_pill_bg_page = -1;
+
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, &s_hw_trans_anim_token);
+    lv_anim_set_values(&a, 0, 255);
+    lv_anim_set_duration(&a, dur_ms);
+    lv_anim_set_path_cb(&a, closing_overlay ? lv_anim_path_ease_in_out : lv_anim_path_ease_out);
+    lv_anim_set_exec_cb(&a, hw_trans_set_prog_cb);
+    lv_anim_set_completed_cb(&a, hw_trans_done_cb);
+    lv_anim_start(&a);
+    if (lv_screen_active()) {
+        lv_obj_invalidate(lv_screen_active());
+    }
+    kick_refresh_now();
+}
+
 static void stop_modal_anim_locked(bool invalidate_overlay) {
     lv_obj_t *ov = s_modal_anim_overlay;
+    bool was_closing = s_modal_anim_closing;
     if (s_modal_anim_card) {
         lv_anim_delete(s_modal_anim_card, modal_anim_set_dy_cb);
+        lv_anim_delete(s_modal_anim_card, modal_close_prog_cb);
         lv_anim_delete(s_modal_anim_card, anim_set_y_cb);
         lv_obj_align(s_modal_anim_card, LV_ALIGN_CENTER, 0, 0);
     }
@@ -1258,6 +1440,8 @@ static void stop_modal_anim_locked(bool invalidate_overlay) {
         s_pill_bg_page = -1;
     }
     s_modal_anim_active = false;
+    s_modal_anim_closing = false;
+    s_modal_close_prog_q8 = 0u;
     s_modal_snapped = false;
     s_modal_first_frame = false;
     s_modal_text_dirty = false;
@@ -1267,10 +1451,29 @@ static void stop_modal_anim_locked(bool invalidate_overlay) {
     s_modal_anim_arc = NULL;
     s_modal_anim_dy = 0;
     s_modal_prev_dy = 0;
+    if (was_closing && ov) {
+        lv_obj_add_flag(ov, LV_OBJ_FLAG_HIDDEN);
+        s_comp_home_force_full = true;
+        update_on_home_atomic_locked();
+        if (!s_reply_card_mode && !s_thinking_auto_shown && s_home_shift_y != 0) {
+            uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
+            set_home_shift_target_locked(0, 260u, now_ms);
+        }
+        if (lv_screen_active()) {
+            lv_obj_invalidate(lv_screen_active());
+        }
+        kick_refresh_now();
+        return;
+    }
     if (invalidate_overlay && ov && !lv_obj_has_flag(ov, LV_OBJ_FLAG_HIDDEN)) {
         lv_obj_invalidate(ov);
         kick_refresh_now();
     }
+}
+
+static void modal_close_hw_done_cb(lv_anim_t *a) {
+    (void)a;
+    stop_modal_anim_locked(false);
 }
 
 static void modal_anim_done_cb(lv_anim_t *a) {
@@ -1405,12 +1608,13 @@ static bool voice_arc_step_locked(uint64_t now_ms, bool allow_visible) {
             }
 #endif
         }
-        int32_t step = (int32_t)((dt_ms * 255ULL + 65ULL) / 130ULL);
+        int32_t step = (int32_t)((dt_ms * 255ULL + 95ULL) / 190ULL);
         if (step < 1) step = 1;
         int32_t next_opa = (int32_t)s_voice_arc_opa + step;
         s_voice_arc_opa = (next_opa >= 255) ? 255u : (uint8_t)next_opa;
     } else {
-        int32_t step = (int32_t)((dt_ms * 255ULL + 65ULL) / 130ULL);
+        uint32_t fade_out_ms = s_reply_card_mode ? 85u : 190u;
+        int32_t step = (int32_t)((dt_ms * 255ULL + (fade_out_ms / 2u)) / (uint64_t)fade_out_ms);
         if (step < 1) step = 1;
         int32_t next_opa = (int32_t)s_voice_arc_opa - step;
         if (next_opa <= 0) {
@@ -1526,7 +1730,7 @@ static void island_collapse_done_cb(lv_anim_t *a) {
     lv_obj_set_style_border_width(s_top_pill, 0, 0);
     lv_obj_align(s_top_pill, LV_ALIGN_TOP_MID, 0, 22);
     if (s_canvas) {
-        lv_obj_align(s_canvas, LV_ALIGN_CENTER, 0, ui_round_q8_to_px(s_last_canvas_offset_y_q8));
+        sync_home_canvas_pos_locked();
     }
     s_comp_pill_dirty = true;
     s_comp_home_force_full = true;
@@ -1612,8 +1816,177 @@ static void hide_toast_animated(void) {
     kick_refresh_now();
 }
 
+static void cancel_modal_pop_out_locked(void) {
+    lv_obj_t *ov = s_modal_closing_overlay;
+    lv_obj_t *card = s_modal_closing_card;
+    s_modal_closing_overlay = NULL;
+    s_modal_closing_card = NULL;
+    if (ov) {
+        lv_anim_delete(ov, anim_set_opa_cb);
+        lv_obj_set_style_opa(ov, LV_OPA_COVER, 0);
+    }
+    if (card) {
+        lv_anim_delete(card, anim_set_translate_y_cb);
+        lv_obj_set_style_translate_y(card, 0, 0);
+    }
+}
+
+static void modal_pop_out_done_cb(lv_anim_t *a) {
+    lv_obj_t *ov = (lv_obj_t *)a->var;
+    lv_obj_t *card = (ov == s_modal_closing_overlay) ? s_modal_closing_card : NULL;
+    if (ov == s_modal_closing_overlay) {
+        s_modal_closing_overlay = NULL;
+        s_modal_closing_card = NULL;
+    }
+    if (card) {
+        lv_anim_delete(card, anim_set_translate_y_cb);
+        lv_obj_set_style_translate_y(card, 0, 0);
+    }
+    if (ov) {
+        lv_obj_add_flag(ov, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_opa(ov, LV_OPA_COVER, 0);
+    }
+    s_comp_home_force_full = true;
+    update_on_home_atomic_locked();
+    if (!s_reply_card_mode && !s_thinking_auto_shown && s_home_shift_y != 0) {
+        uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
+        set_home_shift_target_locked(0, 260u, now_ms);
+    }
+    if (lv_screen_active()) {
+        lv_obj_invalidate(lv_screen_active());
+    }
+    kick_refresh_now();
+}
+
+static bool capture_tile_snapshot_locked(int idx, uint16_t *dst);
+
+static void animate_modal_pop_out(lv_obj_t *overlay, lv_obj_t *card, bool immediate) {
+    stop_hw_transition_locked(false);
+    stop_modal_anim_locked(false);
+    if (!overlay) {
+        return;
+    }
+    if (s_modal_closing_overlay && s_modal_closing_overlay != overlay) {
+        lv_obj_t *old_ov = s_modal_closing_overlay;
+        cancel_modal_pop_out_locked();
+        lv_obj_add_flag(old_ov, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (immediate || !card || lv_obj_has_flag(overlay, LV_OBJ_FLAG_HIDDEN)) {
+        if (s_modal_closing_overlay == overlay) {
+            cancel_modal_pop_out_locked();
+        } else {
+            lv_anim_delete(overlay, anim_set_opa_cb);
+            lv_obj_set_style_opa(overlay, LV_OPA_COVER, 0);
+            if (card) {
+                lv_anim_delete(card, anim_set_translate_y_cb);
+                lv_obj_set_style_translate_y(card, 0, 0);
+            }
+        }
+        lv_obj_add_flag(overlay, LV_OBJ_FLAG_HIDDEN);
+        s_comp_home_force_full = true;
+        update_on_home_atomic_locked();
+        if (!s_reply_card_mode && !s_thinking_auto_shown && s_home_shift_y != 0) {
+            uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
+            set_home_shift_target_locked(0, immediate ? 0u : 260u, now_ms);
+        }
+        if (lv_screen_active()) lv_obj_invalidate(lv_screen_active());
+        kick_refresh_now();
+        return;
+    }
+
+    /* 真机 60 FPS 硬件双条带退场：卡片下滑淡出与底层背景提亮由 128 位 PIE 并发直出，彻底告别 LVGL 全屏软混掉帧 */
+    if (s_comp_buf_a && s_comp_buf_b && s_canvas_w > 0 && s_canvas_h > 0) {
+        int32_t w = (int32_t)s_canvas_w;
+        int32_t h = (int32_t)s_canvas_h;
+        lv_obj_align(card, LV_ALIGN_CENTER, 0, 0);
+        int32_t cx = 0, cy = 0, cw = 0, ch = 0;
+        bool ok_card = botbod_disp_snapshot_obj(card, s_comp_buf_b, w, h, &cx, &cy, &cw, &ch);
+        bool ok_bg = false;
+        if (ok_card) {
+            if (s_active_page_idx == 0) {
+                ok_bg = capture_tile_snapshot_locked(0, s_comp_buf_a);
+            } else {
+                lv_obj_t *bg_tile = tile_obj_by_index(s_active_page_idx);
+                ok_bg = bg_tile && botbod_disp_snapshot_tile(bg_tile, s_comp_buf_a, w, h, s_dot_bar);
+            }
+        }
+        if (ok_card && ok_bg) {
+            s_comp_mode = COMP_NONE;
+            s_tile_scrolling = false;
+            s_comp_swipe_left_idx = -1;
+            s_comp_swipe_right_idx = -1;
+            s_comp_list_ready = false;
+            s_pill_bg_page = -1;
+            s_modal_anim_overlay = overlay;
+            s_modal_anim_card = card;
+            s_modal_anim_arc = NULL;
+            s_modal_card_x = cx;
+            s_modal_card_base_y = cy;
+            s_modal_card_w = cw;
+            s_modal_card_h = ch;
+            s_modal_snapped = true;
+            s_modal_anim_closing = true;
+            s_modal_close_prog_q8 = 0u;
+            s_modal_anim_active = true;
+
+            lv_anim_t ac_hw;
+            lv_anim_init(&ac_hw);
+            lv_anim_set_var(&ac_hw, card);
+            lv_anim_set_values(&ac_hw, 0, 255);
+            lv_anim_set_duration(&ac_hw, 180);
+            lv_anim_set_path_cb(&ac_hw, lv_anim_path_ease_in);
+            lv_anim_set_exec_cb(&ac_hw, modal_close_prog_cb);
+            lv_anim_set_completed_cb(&ac_hw, modal_close_hw_done_cb);
+            lv_anim_start(&ac_hw);
+            lv_obj_invalidate(overlay);
+            kick_refresh_now();
+            return;
+        }
+    }
+
+    lv_anim_delete(overlay, anim_set_opa_cb);
+    lv_anim_delete(card, anim_set_translate_y_cb);
+    s_modal_closing_overlay = overlay;
+    s_modal_closing_card = card;
+
+    int32_t cur_opa = (int32_t)lv_obj_get_style_opa(overlay, LV_PART_MAIN);
+    int32_t cur_ty = lv_obj_get_style_translate_y(card, LV_PART_MAIN);
+
+    lv_anim_t ac;
+    lv_anim_init(&ac);
+    lv_anim_set_var(&ac, card);
+    lv_anim_set_values(&ac, cur_ty, 26);
+    lv_anim_set_duration(&ac, 180);
+    lv_anim_set_path_cb(&ac, lv_anim_path_ease_in);
+    lv_anim_set_exec_cb(&ac, anim_set_translate_y_cb);
+    lv_anim_start(&ac);
+
+    lv_anim_t ao;
+    lv_anim_init(&ao);
+    lv_anim_set_var(&ao, overlay);
+    lv_anim_set_values(&ao, cur_opa, 0);
+    lv_anim_set_duration(&ao, 180);
+    lv_anim_set_path_cb(&ao, lv_anim_path_ease_in);
+    lv_anim_set_exec_cb(&ao, anim_set_opa_cb);
+    lv_anim_set_completed_cb(&ao, modal_pop_out_done_cb);
+    lv_anim_start(&ao);
+    kick_refresh_now();
+}
+
 static void animate_modal_pop_in(lv_obj_t *overlay, lv_obj_t *card, lv_obj_t *arc) {
     if (!card) return;
+    stop_hw_transition_locked(false);
+    if (s_modal_closing_overlay) {
+        lv_obj_t *prev_ov = s_modal_closing_overlay;
+        cancel_modal_pop_out_locked();
+        if (prev_ov != overlay) {
+            lv_obj_add_flag(prev_ov, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (overlay) {
+        lv_obj_set_style_opa(overlay, LV_OPA_COVER, 0);
+    }
+    lv_obj_set_style_translate_y(card, 0, 0);
     stop_modal_anim_locked(false);
     if (s_comp_mode != COMP_NONE || s_tile_scrolling) {
         s_comp_mode = COMP_NONE;
@@ -1730,7 +2103,7 @@ static bool capture_tile_snapshot_locked(int idx, uint16_t *dst) {
     bool marked_read = false;
     if (idx == 0) {
         if (s_canvas) {
-            lv_obj_align(s_canvas, LV_ALIGN_CENTER, 0, ui_round_q8_to_px(s_last_canvas_offset_y_q8));
+            sync_home_canvas_pos_locked();
         }
         if (botbod_avatar_needs_frame_lock()) {
             locked_frame = botbod_avatar_lock_frame(40);
@@ -1758,15 +2131,31 @@ static bool ui_compositor_render_cb(void) {
         return false;
     }
 
-    /* 全屏功能视图（快捷面板 / 历史对话 / 录音笔记 / 滑动确认条）激活时交由 LVGL 精准渲染 */
-    if (s_active_overlay_view != UI_VIEW_NONE) {
+    /* 0. 60 FPS 硬件双条带全屏转场（快捷面板/历史对话/笔记卡/滑条/设置一二级视差推拉）最高优先直出 */
+    if (s_comp_mode == COMP_TRANSITION && s_hw_trans_active && s_comp_buf_a && s_comp_buf_b) {
+        return botbod_disp_present_transition(s_comp_buf_a, s_comp_buf_b,
+                                              s_hw_trans_kind, s_hw_trans_prog_q8);
+    }
+
+    /* LVGL 软渲染退场期或静态全屏功能视图交由 LVGL 渲染，杜绝合成器抢屏硬切 */
+    if (s_active_overlay_view != UI_VIEW_NONE || s_overlay_closing_view != UI_VIEW_NONE ||
+        s_modal_closing_overlay != NULL) {
         return false;
     }
 
-    /* 1. 审批弹窗 / 80 MHz 试运行弹窗 60 FPS 弹簧弹入硬件双条带直出（精确 r=34 圆角裁剪） */
+    /* 1. 审批弹窗 / 80 MHz 试运行弹窗 60 FPS 双程（入场弹簧弹入 + 退场下滑淡出提亮）硬件双条带直出 */
     if (s_modal_anim_active && s_modal_anim_overlay && s_modal_anim_card &&
         !lv_obj_has_flag(s_modal_anim_overlay, LV_OBJ_FLAG_HIDDEN) &&
         s_comp_buf_a && s_comp_buf_b) {
+        if (s_modal_anim_closing && s_modal_snapped) {
+            int32_t dy = ((int32_t)s_modal_close_prog_q8 * 28 + 128) >> 8;
+            uint8_t card_opa = (uint8_t)(255u - s_modal_close_prog_q8);
+            uint8_t bg_dim_q8 = (uint8_t)(((255u - (uint32_t)s_modal_close_prog_q8) * 192u + 128u) >> 8);
+            return botbod_disp_present_modal_ex(s_comp_buf_a, s_comp_buf_b,
+                                                s_modal_card_x, s_modal_card_base_y + dy,
+                                                s_modal_card_w, s_modal_card_h,
+                                                34, card_opa, bg_dim_q8, 0, h - 1);
+        }
         if (!s_modal_snapped) {
             lv_obj_align(s_modal_anim_card, LV_ALIGN_CENTER, 0, 0);
             int32_t cx = 0, cy = 0, cw = 0, ch = 0;
@@ -1841,12 +2230,13 @@ static bool ui_compositor_render_cb(void) {
             req_y0 = s_comp_home_y0;
             req_y1 = s_comp_home_y1;
         }
-        if (s_reply_card_mode && s_reply_chrome_dirty) {
-            if (26 < req_y0) req_y0 = 26;
-            if (48 > req_y1) req_y1 = 48;
+        if ((s_reply_card_mode || s_chrome_opa > 0u) && s_reply_chrome_dirty) {
+            if (20 < req_y0) req_y0 = 20;
+            if (44 > req_y1) req_y1 = 44;
         }
         bool pill_vis = (s_top_pill && !lv_obj_has_flag(s_top_pill, LV_OBJ_FLAG_HIDDEN));
-        bool sub_vis = (s_subtitle_bar && !lv_obj_has_flag(s_subtitle_bar, LV_OBJ_FLAG_HIDDEN));
+        bool sub_vis = (s_subtitle_bar && !lv_obj_has_flag(s_subtitle_bar, LV_OBJ_FLAG_HIDDEN) &&
+                        (s_sub_opa > 0u || s_sub_target_opa > 0u));
         int32_t draw_pill_y = s_pill_anim_active ? s_pill_anim_y : s_comp_pill_y;
         if (pill_vis) {
             if (!ui_comp_ensure_pill_buf()) {
@@ -1879,17 +2269,33 @@ static bool ui_compositor_render_cb(void) {
             if (!ui_comp_ensure_sub_buf()) {
                 return false;
             }
-            botbod_disp_set_home_sub_mode(s_reply_card_mode ? 1u : 0u);
+            botbod_disp_set_home_sub_mode(s_sub_render_card_mode ? 1u : 0u);
+            botbod_disp_set_home_sub_opa(s_sub_opa);
             if (s_comp_sub_dirty) {
-                if (botbod_disp_snapshot_obj(s_subtitle_bar, s_comp_sub_buf,
-                                             UI_COMP_SUB_MAX_W, UI_COMP_SUB_MAX_H,
-                                             &s_comp_sub_x, &s_comp_sub_y,
-                                             &s_comp_sub_w, &s_comp_sub_h)) {
+                /* 离屏快照须按满不透明度采样清晰源图，过渡淡入淡出统一由硬件合成器 s_home_sub_opa 完成 */
+                lv_opa_t saved_sub_opa = lv_obj_get_style_opa(s_subtitle_bar, LV_PART_MAIN);
+                if (saved_sub_opa != LV_OPA_COVER) {
+                    lv_obj_set_style_opa(s_subtitle_bar, LV_OPA_COVER, 0);
+                }
+                bool snap_ok = botbod_disp_snapshot_obj(s_subtitle_bar, s_comp_sub_buf,
+                                                        UI_COMP_SUB_MAX_W, UI_COMP_SUB_MAX_H,
+                                                        &s_comp_sub_x, &s_comp_sub_y,
+                                                        &s_comp_sub_w, &s_comp_sub_h);
+                if (saved_sub_opa != LV_OPA_COVER) {
+                    lv_obj_set_style_opa(s_subtitle_bar, saved_sub_opa, 0);
+                }
+                if (snap_ok) {
                     s_comp_sub_dirty = false;
                     if (s_comp_sub_y < req_y0) req_y0 = s_comp_sub_y;
                     if (s_comp_sub_y + s_comp_sub_h - 1 > req_y1) {
                         req_y1 = s_comp_sub_y + s_comp_sub_h - 1;
                     }
+                }
+            }
+            if (s_sub_opa_dirty && s_comp_sub_w > 0 && s_comp_sub_h > 0) {
+                if (s_comp_sub_y < req_y0) req_y0 = s_comp_sub_y;
+                if (s_comp_sub_y + s_comp_sub_h - 1 > req_y1) {
+                    req_y1 = s_comp_sub_y + s_comp_sub_h - 1;
                 }
             }
         } else if (s_comp_sub_buf) {
@@ -1936,6 +2342,8 @@ static bool ui_compositor_render_cb(void) {
         if (ok) {
             s_comp_home_force_full = false;
             s_comp_home_avatar_dirty = false;
+            s_home_shift_prev_y = s_home_shift_y;
+            s_sub_opa_dirty = false;
             if (s_canvas_blend_w32 >= 32u) {
                 s_canvas_blend_buf = NULL;
             }
@@ -1991,10 +2399,9 @@ static bool ui_compositor_render_cb(void) {
             py0 = 0;
             py1 = 95;
         }
-        bool ok = botbod_disp_present_home_q8(
-            s_comp_buf_a, 0, py0, py1,
-            s_comp_pill_buf, s_comp_pill_x, s_pill_anim_y, s_comp_pill_w, s_comp_pill_h,
-            NULL, 0, 0, 0, 0);
+        bool ok = botbod_disp_present_bg_pill(
+            s_comp_buf_a, py0, py1,
+            s_comp_pill_buf, s_comp_pill_x, s_pill_anim_y, s_comp_pill_w, s_comp_pill_h);
         if (ok) {
             s_pill_prev_y = s_pill_anim_y;
         }
@@ -2082,6 +2489,9 @@ static bool ui_compositor_render_cb(void) {
 
     if (s_comp_mode == COMP_LIST_SETTINGS || s_comp_mode == COMP_LIST_BOTS) {
         bool is_settings = (s_comp_mode == COMP_LIST_SETTINGS);
+        if (is_settings && s_settings_exiting_list != NULL) {
+            return false;
+        }
         lv_obj_t *list = is_settings ? s_settings_list : s_bots_list;
         int page_idx = is_settings ? 1 : 2;
         bool *dirty = is_settings ? &s_comp_snap_settings_dirty : &s_comp_snap_bots_dirty;
@@ -2243,6 +2653,7 @@ static void clear_list_pressed_visuals_locked(lv_obj_t *list) {
 
 static void on_list_scroll_begin_cb(lv_event_t *e) {
     botbod_app_poke_activity();
+    stop_hw_transition_locked(false);
     lv_obj_t *list = lv_event_get_target(e);
     clear_list_pressed_visuals_locked(list);
     if (list == s_settings_list) {
@@ -2269,6 +2680,7 @@ static void on_list_scroll_end_cb(lv_event_t *e) {
 static void on_tile_scroll_begin_cb(lv_event_t *e) {
     (void)e;
     botbod_app_poke_activity();
+    stop_hw_transition_locked(false);
     if (s_bench_mode == BENCH_SWIPE && s_comp_mode == COMP_SWIPE) {
         return;
     }
@@ -2313,26 +2725,227 @@ static void on_tile_changed_cb(lv_event_t *e) {
     sync_island_visibility_locked();
 }
 
-static void hide_reply_card_locked(void) {
-    s_sub_auto_hide_ms = 0;
-    s_reply_card_mode = false;
-    s_thinking_auto_shown = false;
-    s_reply_audio_env = 0.0f;
-    s_reply_audio_last_q8 = 0u;
+static void sync_home_canvas_pos_locked(void) {
+    if (s_canvas) {
+        int32_t py = s_home_shift_y + ui_round_q8_to_px(s_last_canvas_offset_y_q8);
+        lv_obj_align(s_canvas, LV_ALIGN_CENTER, 0, py);
+    }
+}
+
+static void set_home_shift_target_locked(int32_t target_y, uint32_t dur_ms, uint64_t now_ms) {
+    if (dur_ms == 0u) {
+        s_home_shift_animating = false;
+        s_home_shift_target_y = target_y;
+        s_home_shift_start_q8 = target_y * 256;
+        s_home_shift_cur_q8 = target_y * 256;
+        s_home_shift_y = target_y;
+        s_home_shift_prev_y = target_y;
+        botbod_disp_set_home_compose_shift(target_y);
+        sync_home_canvas_pos_locked();
+        s_comp_home_force_full = true;
+        return;
+    }
+    int32_t target_q8 = target_y * 256;
+    if (s_home_shift_target_y == target_y && s_home_shift_cur_q8 == target_q8 && !s_home_shift_animating) {
+        return;
+    }
+    if (s_home_shift_target_y == target_y && s_home_shift_animating) {
+        return;
+    }
+    s_home_shift_start_q8 = s_home_shift_cur_q8;
+    s_home_shift_target_y = target_y;
+    s_home_shift_start_ms = now_ms;
+    s_home_shift_dur_ms = dur_ms;
+    s_home_shift_animating = true;
+}
+
+static void finish_hide_reply_card_locked(void) {
+    s_sub_hiding = false;
+    s_sub_opa = 0u;
+    s_sub_target_opa = 0u;
+    s_sub_opa_dirty = false;
+    s_chrome_opa = 0u;
+    s_chrome_target_opa = 0u;
+    s_sub_render_card_mode = false;
     s_reply_chrome_dirty = false;
-    s_home_shift_y = 0;
-    botbod_disp_set_home_compose_shift(0);
+    botbod_disp_set_home_sub_opa(0u);
     botbod_disp_set_home_reply_chrome(false, 0u);
-    if (s_subtitle_bar) lv_obj_add_flag(s_subtitle_bar, LV_OBJ_FLAG_HIDDEN);
+    botbod_disp_set_home_reply_chrome_opa(0u);
+    if (s_subtitle_bar) {
+        lv_obj_add_flag(s_subtitle_bar, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_opa(s_subtitle_bar, LV_OPA_COVER, 0);
+    }
     if (s_subtitle_label) lv_label_set_text(s_subtitle_label, "");
-    if (s_reply_top_chrome) lv_obj_add_flag(s_reply_top_chrome, LV_OBJ_FLAG_HIDDEN);
-    if (s_canvas) lv_obj_align(s_canvas, LV_ALIGN_CENTER, 0, ui_round_q8_to_px(s_last_canvas_offset_y_q8));
+    if (s_reply_top_chrome) {
+        lv_obj_add_flag(s_reply_top_chrome, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_opa(s_reply_top_chrome, LV_OPA_COVER, 0);
+    }
     ui_comp_release_sub_buf();
     s_comp_home_force_full = true;
     if (s_tile_home) {
         lv_obj_invalidate(s_tile_home);
         kick_refresh_now();
     }
+}
+
+/* 主页构图位移 60 FPS 三次缓出插值 + 字幕/回复卡/顶部微光条平滑淡入淡出步进器 */
+static bool step_home_compose_anim_locked(uint64_t now_ms) {
+    bool changed = false;
+
+    /* 1. 精灵构图垂直偏移平滑三次缓出（280~300ms，绝无 1 帧硬跳） */
+    if (s_home_shift_animating) {
+        uint64_t elapsed = (now_ms >= s_home_shift_start_ms) ? (now_ms - s_home_shift_start_ms) : 0ULL;
+        int32_t target_q8 = s_home_shift_target_y * 256;
+        int32_t next_q8 = target_q8;
+        if (s_home_shift_dur_ms > 0u && elapsed < (uint64_t)s_home_shift_dur_ms) {
+            uint32_t t_q10 = (uint32_t)((elapsed * 1024ULL) / (uint64_t)s_home_shift_dur_ms);
+            if (t_q10 > 1024u) t_q10 = 1024u;
+            uint32_t inv = 1024u - t_q10;
+            uint32_t inv2 = (inv * inv) >> 10;
+            uint32_t inv3 = (inv2 * inv) >> 10;
+            uint32_t ease_q10 = 1024u - inv3;
+            int32_t delta_q8 = target_q8 - s_home_shift_start_q8;
+            next_q8 = s_home_shift_start_q8 + (int32_t)(((int64_t)delta_q8 * (int64_t)ease_q10) >> 10);
+        } else {
+            s_home_shift_animating = false;
+            next_q8 = target_q8;
+        }
+        s_home_shift_cur_q8 = next_q8;
+        int32_t next_px = ui_round_q8_to_px(next_q8);
+        if (next_px != s_home_shift_y) {
+            s_home_shift_y = next_px;
+            botbod_disp_set_home_compose_shift(s_home_shift_y);
+#ifndef ESP_PLATFORM
+            sync_home_canvas_pos_locked();
+#else
+            if (!s_home_shift_animating) {
+                sync_home_canvas_pos_locked();
+            }
+#endif
+            changed = true;
+        } else if (!s_home_shift_animating) {
+#ifdef ESP_PLATFORM
+            sync_home_canvas_pos_locked();
+#endif
+        }
+    }
+
+    /* 2. 字幕/回复卡与顶部主题微光条平滑淡入（220ms）/淡出（200ms）：
+     * 若回复卡正准备淡入且右上角声波仍在 85ms 快速退场中，先让声波优雅退清再接力淡入回复卡，
+     * 既杜绝右上角声波与浅冰白回复卡叠加穿帮，又彻底消除同条带双重半透明混色尖峰。 */
+    uint64_t dt_ms = (s_sub_opa_last_ms > 0 && now_ms > s_sub_opa_last_ms)
+                         ? (now_ms - s_sub_opa_last_ms)
+                         : 16ULL;
+    if (dt_ms > 64ULL) dt_ms = 64ULL;
+    s_sub_opa_last_ms = now_ms;
+
+    bool wait_arc_clear = (s_reply_card_mode && !s_sub_hiding &&
+                           s_sub_target_opa > 0u && s_sub_opa == 0u &&
+                           s_voice_arc_opa > 0u);
+
+    if (!wait_arc_clear && s_sub_opa != s_sub_target_opa) {
+        /* 回复卡让位给重新按启的语音声波时走 100ms 速退，与声波让位回复卡的 85ms 严格对称防撞 */
+        bool fast_yield_to_arc = s_sub_hiding && s_sub_render_card_mode &&
+                                 (s_voice_arc_target_mode != BOTBOD_VOICE_ARC_MODE_NONE);
+        uint32_t dur = (s_sub_target_opa > s_sub_opa) ? 220u : (fast_yield_to_arc ? 100u : 200u);
+        int32_t step = (int32_t)((dt_ms * 255ULL + (dur / 2u)) / (uint64_t)dur);
+        if (step < 1) step = 1;
+        int32_t next_opa = (s_sub_target_opa > s_sub_opa)
+                               ? ((int32_t)s_sub_opa + step)
+                               : ((int32_t)s_sub_opa - step);
+        if (s_sub_target_opa > s_sub_opa && next_opa > (int32_t)s_sub_target_opa) {
+            next_opa = (int32_t)s_sub_target_opa;
+        } else if (s_sub_target_opa < s_sub_opa && next_opa < (int32_t)s_sub_target_opa) {
+            next_opa = (int32_t)s_sub_target_opa;
+        }
+        s_sub_opa = (uint8_t)next_opa;
+        botbod_disp_set_home_sub_opa(s_sub_opa);
+#ifndef ESP_PLATFORM
+        if (s_subtitle_bar && !lv_obj_has_flag(s_subtitle_bar, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_set_style_opa(s_subtitle_bar, s_sub_opa, 0);
+        }
+#endif
+        s_sub_opa_dirty = true;
+        changed = true;
+    }
+
+    if (!wait_arc_clear && s_chrome_opa != s_chrome_target_opa) {
+        uint32_t dur = (s_chrome_target_opa > s_chrome_opa) ? 220u : 180u;
+        int32_t step = (int32_t)((dt_ms * 255ULL + (dur / 2u)) / (uint64_t)dur);
+        if (step < 1) step = 1;
+        int32_t next_opa = (s_chrome_target_opa > s_chrome_opa)
+                               ? ((int32_t)s_chrome_opa + step)
+                               : ((int32_t)s_chrome_opa - step);
+        if (s_chrome_target_opa > s_chrome_opa && next_opa > (int32_t)s_chrome_target_opa) {
+            next_opa = (int32_t)s_chrome_target_opa;
+        } else if (s_chrome_target_opa < s_chrome_opa && next_opa < (int32_t)s_chrome_target_opa) {
+            next_opa = (int32_t)s_chrome_target_opa;
+        }
+        s_chrome_opa = (uint8_t)next_opa;
+        botbod_disp_set_home_reply_chrome_opa(s_chrome_opa);
+#ifndef ESP_PLATFORM
+        if (s_reply_top_chrome && !lv_obj_has_flag(s_reply_top_chrome, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_set_style_opa(s_reply_top_chrome, s_chrome_opa, 0);
+        }
+#endif
+        if (s_chrome_opa == 0u && s_chrome_target_opa == 0u) {
+            botbod_disp_set_home_reply_chrome(false, 0u);
+            if (s_reply_top_chrome) {
+                lv_obj_add_flag(s_reply_top_chrome, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_set_style_opa(s_reply_top_chrome, LV_OPA_COVER, 0);
+            }
+        }
+        s_reply_chrome_dirty = true;
+        changed = true;
+    }
+
+    if (s_sub_hiding && s_sub_opa == 0u && s_chrome_opa == 0u) {
+        finish_hide_reply_card_locked();
+        changed = true;
+    }
+    return changed;
+}
+
+/* 清除回复卡/思考短词逻辑与视图但保留当前精灵构图位移（专供高危审批弹入时避免背景精灵 1 帧硬跳） */
+static void clear_reply_card_keep_shift_locked(void) {
+    s_sub_auto_hide_ms = 0;
+    s_reply_card_mode = false;
+    s_thinking_auto_shown = false;
+    s_thinking_wait_start_ms = 0;
+    s_reply_audio_env = 0.0f;
+    s_reply_audio_last_q8 = 0u;
+    finish_hide_reply_card_locked();
+}
+
+static void hide_reply_card_ex_locked(bool immediate) {
+    s_sub_auto_hide_ms = 0;
+    s_reply_card_mode = false;
+    s_thinking_auto_shown = false;
+    s_thinking_wait_start_ms = 0;
+    s_reply_audio_env = 0.0f;
+    s_reply_audio_last_q8 = 0u;
+    uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
+    if (immediate) {
+        set_home_shift_target_locked(0, 0u, now_ms);
+        finish_hide_reply_card_locked();
+        return;
+    }
+    set_home_shift_target_locked(0, 280u, now_ms);
+    bool bar_vis = (s_subtitle_bar && !lv_obj_has_flag(s_subtitle_bar, LV_OBJ_FLAG_HIDDEN) && s_sub_opa > 0u);
+    bool chr_vis = (s_reply_top_chrome && !lv_obj_has_flag(s_reply_top_chrome, LV_OBJ_FLAG_HIDDEN) && s_chrome_opa > 0u);
+    if (bar_vis || chr_vis) {
+        s_sub_target_opa = 0u;
+        s_chrome_target_opa = 0u;
+        s_sub_hiding = true;
+        s_sub_opa_last_ms = now_ms;
+        kick_refresh_now();
+    } else {
+        finish_hide_reply_card_locked();
+    }
+}
+
+static void hide_reply_card_locked(void) {
+    hide_reply_card_ex_locked(false);
 }
 
 static void on_avatar_clicked_cb(lv_event_t *e) {
@@ -2366,8 +2979,9 @@ static void goto_page_index(int idx, lv_anim_enable_t anim) {
     if (!s_tileview) return;
     if (idx < 0) idx = 0;
     if (idx > 2) idx = 2;
-    if (s_active_overlay_view != UI_VIEW_NONE) {
-        close_overlay_view_locked();
+    stop_hw_transition_locked(false);
+    if (s_active_overlay_view != UI_VIEW_NONE || s_overlay_closing_view != UI_VIEW_NONE) {
+        close_overlay_view_ex_locked(false);
     }
     int32_t target_x = idx * (int32_t)(s_canvas_w ? s_canvas_w : 466u);
     int32_t cur_x = lv_obj_get_scroll_x(s_tileview);
@@ -2723,7 +3337,7 @@ static void on_avatar_toggle_cb(lv_event_t *e) {
     } else if (bbdv_id && bbdv_id[0] != '\0' && strcmp(bbdv_id, "bod-capsule-3d") != 0) {
         char safe_id[18];
         char toast[64];
-        ui_sanitize_display_text(safe_id, sizeof(safe_id), bbdv_id, false);
+        ui_sanitize_display_text(safe_id, sizeof(safe_id), bbdv_id, false, false);
         snprintf(toast, sizeof(toast), ui_is_en() ? "Avatar: %s 60FPS" : "已切至 %s 电影", safe_id);
         botbod_utf8_trim_tail_inplace(toast, sizeof(toast));
         botbod_ui_show_toast(toast);
@@ -2758,13 +3372,8 @@ static void on_trial_keep_cb(lv_event_t *e) {
     (void)e;
     botbod_app_poke_activity();
     if (botbod_disp_confirm_80mhz()) {
-        stop_modal_anim_locked(false);
-        if (s_trial_overlay) {
-            lv_obj_add_flag(s_trial_overlay, LV_OBJ_FLAG_HIDDEN);
-        }
         s_trial_deadline_ms = 0;
-        s_comp_home_force_full = true;
-        update_on_home_atomic_locked();
+        animate_modal_pop_out(s_trial_overlay, s_trial_card, false);
         botbod_ui_menu_sync_settings();
         botbod_ui_show_toast(ui_is_en() ? "80 MHz Saved" : "已保留 80 MHz 高频模式");
     }
@@ -2775,12 +3384,7 @@ static void on_trial_revert_cb(lv_event_t *e) {
     botbod_app_poke_activity();
     if (s_trial_reverted) return;
     s_trial_reverted = true;
-    stop_modal_anim_locked(false);
-    if (s_trial_overlay) {
-        lv_obj_add_flag(s_trial_overlay, LV_OBJ_FLAG_HIDDEN);
-    }
-    s_comp_home_force_full = true;
-    update_on_home_atomic_locked();
+    animate_modal_pop_out(s_trial_overlay, s_trial_card, false);
     botbod_ui_show_toast(ui_is_en() ? "Reverting to 40 MHz..." : "正在恢复 40 MHz...");
     botbod_disp_revert_40mhz();
 }
@@ -2796,6 +3400,7 @@ static void on_bot_select_cb(lv_event_t *e) {
     }
 }
 
+static void open_slide_confirm_ex_locked(bool is_reset, bool animated);
 static void open_slide_confirm_locked(bool is_reset);
 
 static void on_reboot_clicked_cb(lv_event_t *e) {
@@ -2940,18 +3545,64 @@ static size_t count_non_punct_chars(const char *s, size_t len) {
     return cnt;
 }
 
-/* 增强版中文避头标点 + 末尾防孤字 + 英文/数字防破词智能折行重排 */
+static bool is_cjk_pause_punct(uint32_t cp) {
+    switch (cp) {
+        case 0x3002u: /* 。 */
+        case 0xFF0Cu: /* ， */
+        case 0xFF01u: /* ！ */
+        case 0xFF1Fu: /* ？ */
+        case 0xFF1Bu: /* ； */
+        case 0xFF1Au: /* ： */
+        case 0x3001u: /* 、 */
+        case ',':
+        case ';':
+        case '!':
+        case '?':
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool is_cjk_char(uint32_t cp) {
+    return (cp >= 0x4E00u && cp <= 0x9FFFu) ||
+           (cp >= 0x3400u && cp <= 0x4DBFu) ||
+           (cp >= 0xF900u && cp <= 0xFAFFu);
+}
+
+static int32_t measure_text_line_w(const char *s, size_t len, const lv_font_t *font) {
+    if (!s || len == 0u || !font) return 0;
+    int32_t w = 0;
+    size_t i = 0u;
+    while (i < len) {
+        size_t cb = 0u;
+        uint32_t cp = utf8_decode_one(s + i, &cb);
+        if (cb == 0u || i + cb > len) break;
+        uint32_t next_cp = (i + cb < len) ? utf8_decode_one(s + i + cb, NULL) : 0u;
+        w += (int32_t)lv_font_get_glyph_width(font, cp, next_cp);
+        i += cb;
+    }
+    return w;
+}
+
+/* 增强版中文语义优先 + 两行均衡 + 标点/空格防孤尾 + 避头标点 + 英文防破词智能折行重排 */
 static void format_cjk_kinsoku_wrap(const char *src, const lv_font_t *font,
                                     int32_t max_w, char *out, size_t cap) {
     if (!out || cap == 0u) return;
     out[0] = '\0';
     if (!src || src[0] == '\0') return;
+
+    char clean[320];
+    size_t total = ui_sanitize_display_text(clean, sizeof(clean), src, true, true);
+    if (total == 0u) {
+        out[0] = '\0';
+        return;
+    }
     if (!font || max_w <= 24) {
-        snprintf(out, cap, "%s", src);
+        (void)botbod_utf8_copy(out, cap, clean);
         return;
     }
 
-    size_t total = strlen(src);
     lv_text_attributes_t attr;
     lv_text_attributes_init(&attr);
     attr.max_width = max_w;
@@ -2961,23 +3612,125 @@ static void format_cjk_kinsoku_wrap(const char *src, const lv_font_t *font,
 
     size_t out_len = 0u;
     for (size_t pos = 0; pos < total;) {
-        uint32_t step = lv_text_get_next_line(src + pos, (uint32_t)(total - pos), font, NULL, &attr);
+        /* 统计到下一个显式换行或文末的本自然段边界 */
+        size_t para_end = pos;
+        while (para_end < total && clean[para_end] != '\n') {
+            para_end++;
+        }
+
+        uint32_t step = lv_text_get_next_line(clean + pos, (uint32_t)(total - pos), font, NULL, &attr);
         if (step == 0u) break;
         size_t line_end = pos + (size_t)step;
         size_t cut_end = line_end;
         bool forced_break = false;
 
-        if (line_end < total && src[line_end - 1u] != '\n' && src[line_end - 1u] != '\r') {
-            uint32_t next_cp = utf8_decode_one(src + line_end, NULL);
+        if (line_end < para_end) {
+            /* 0. 短段两行均衡断行：若本自然段刚好拆成 2 行且尾行显著偏短（如 13 字 + 2 字“醒我”），
+             *    将断行目标精准收敛至总宽的一半，优先停在停顿标点或中英/空格自然边界，避免行尾劈词。 */
+            size_t rem_para = para_end - line_end;
+            uint32_t next_step = lv_text_get_next_line(clean + line_end, (uint32_t)rem_para, font, NULL, &attr);
+            size_t line1_chars = count_non_punct_chars(clean + pos, line_end - pos);
+            size_t line2_chars = count_non_punct_chars(clean + line_end, rem_para);
+            if (next_step == rem_para && line1_chars >= 7u && line2_chars >= 1u && line2_chars <= 5u) {
+                int32_t full_w = measure_text_line_w(clean + pos, para_end - pos, font);
+                int32_t target_w = (full_w + 1) / 2;
+                if (target_w > max_w) target_w = max_w;
+                size_t best_cut = 0u;
+                int32_t best_score = 1000000;
+                int32_t acc_w = 0;
+                size_t cur = pos;
+                while (cur < line_end) {
+                    size_t cb = 0u;
+                    uint32_t cp = utf8_decode_one(clean + cur, &cb);
+                    if (cb == 0u || cur + cb > line_end) break;
+                    size_t nxt = cur + cb;
+                    uint32_t nxt_cp = (nxt < para_end) ? utf8_decode_one(clean + nxt, NULL) : 0u;
+                    acc_w += (int32_t)lv_font_get_glyph_width(font, cp, nxt_cp);
+                    cur = nxt;
+                    if (cur <= pos || cur >= para_end) continue;
+                    /* 禁止在避头标点前或英文单词内部断行 */
+                    if (is_cjk_no_line_start(nxt_cp)) continue;
+                    if (is_ascii_word_char(cp) && is_ascii_word_char(nxt_cp)) continue;
+                    int32_t right_w = full_w - acc_w;
+                    if (acc_w > max_w || right_w > max_w) continue;
+                    int32_t diff = acc_w > target_w ? (acc_w - target_w) : (target_w - acc_w);
+                    /* 停顿标点后大幅加分、空格或中英边界适度加分、避免“的/在/把”悬在行尾 */
+                    if (is_cjk_pause_punct(cp)) {
+                        diff -= 48;
+                    } else if (cp == ' ') {
+                        diff -= 20;
+                    } else if (is_cjk_char(cp) != is_cjk_char(nxt_cp)) {
+                        diff -= 10;
+                    } else if (cp == 0x7684u || cp == 0x5728u || cp == 0x628Au) {
+                        diff += 18;
+                    }
+                    if (diff < best_score) {
+                        best_score = diff;
+                        best_cut = cur;
+                    }
+                }
+                if (best_cut > pos && best_cut < line_end) {
+                    cut_end = best_cut;
+                    forced_break = true;
+                }
+            }
+        }
 
-            /* 1. 避头标点保护：下行首为标点时将前一个字符一并带入下行 */
-            if (is_cjk_no_line_start(next_cp)) {
+        if (!forced_break && line_end < total && clean[line_end - 1u] != '\n' && clean[line_end - 1u] != '\r') {
+            uint32_t next_cp = utf8_decode_one(clean + line_end, NULL);
+
+            /* 1. 标点后防孤尾字断行：行过 40% 宽处存在停顿标点且其后仅拖 1~3 字（如“验证，所有模”“设置，操作”），
+             *    提前在标点后干净断行，彻底杜绝把下一分句短词劈成两半。 */
+            {
+                int32_t line_w = measure_text_line_w(clean + pos, line_end - pos, font);
+                int32_t acc_w = 0;
+                size_t cur = pos;
+                size_t last_punct_end = 0u;
+                int32_t last_punct_w = 0;
+                size_t last_space_end = 0u;
+                int32_t last_space_w = 0;
+                while (cur < line_end) {
+                    size_t cb = 0u;
+                    uint32_t cp = utf8_decode_one(clean + cur, &cb);
+                    if (cb == 0u || cur + cb > line_end) break;
+                    uint32_t nxt_cp = (cur + cb < line_end) ? utf8_decode_one(clean + cur + cb, NULL) : 0u;
+                    acc_w += (int32_t)lv_font_get_glyph_width(font, cp, nxt_cp);
+                    cur += cb;
+                    if (is_cjk_pause_punct(cp) && cur < line_end) {
+                        last_punct_end = cur;
+                        last_punct_w = acc_w;
+                    } else if (cp == ' ' && cur < line_end) {
+                        last_space_end = cur;
+                        last_space_w = acc_w;
+                    }
+                }
+                if (last_punct_end > pos) {
+                    size_t tail_chars = count_non_punct_chars(clean + last_punct_end, line_end - last_punct_end);
+                    int32_t min_pct = (tail_chars >= 4u) ? 48 : 40;
+                    if (tail_chars >= 1u && tail_chars <= 4u && last_punct_w * 100 >= line_w * min_pct) {
+                        cut_end = last_punct_end;
+                        forced_break = true;
+                    }
+                }
+                /* 1B. 空格后防短汉字孤尾：如“ESP32-S3 QSPI 80 MHz 已完”将“已完”带入下行与“成”汇合 */
+                if (!forced_break && last_space_end > pos && last_space_w * 100 >= line_w * 50) {
+                    size_t tail_chars = count_non_punct_chars(clean + last_space_end, line_end - last_space_end);
+                    uint32_t tail_first = utf8_decode_one(clean + last_space_end, NULL);
+                    if (tail_chars >= 1u && tail_chars <= 2u && is_cjk_char(tail_first)) {
+                        cut_end = last_space_end;
+                        forced_break = true;
+                    }
+                }
+            }
+
+            /* 2. 避头标点保护：下行首为标点时将前一个字符一并带入下行 */
+            if (!forced_break && is_cjk_no_line_start(next_cp)) {
                 size_t cur = pos;
                 size_t last_start = pos;
                 uint32_t last_cp = 0u;
                 while (cur < line_end) {
                     size_t cb = 0u;
-                    uint32_t cp = utf8_decode_one(src + cur, &cb);
+                    uint32_t cp = utf8_decode_one(clean + cur, &cb);
                     if (cb == 0u || cur + cb > line_end) break;
                     last_start = cur;
                     last_cp = cp;
@@ -2989,14 +3742,14 @@ static void format_cjk_kinsoku_wrap(const char *src, const lv_font_t *font,
                     forced_break = true;
                 }
             }
-            /* 2. 英文词/数字串防腰斩：行尾与下行首同属 ASCII 词字符时整词回退至上一词边界 */
-            else if (is_ascii_word_char(next_cp)) {
+            /* 3. 英文词/数字串防腰斩：行尾与下行首同属 ASCII 词字符时整词回退至上一词边界 */
+            else if (!forced_break && is_ascii_word_char(next_cp)) {
                 size_t cur = pos;
                 size_t last_word_start = pos;
                 bool tail_is_word = false;
                 while (cur < line_end) {
                     size_t cb = 0u;
-                    uint32_t cp = utf8_decode_one(src + cur, &cb);
+                    uint32_t cp = utf8_decode_one(clean + cur, &cb);
                     if (cb == 0u || cur + cb > line_end) break;
                     if (!is_ascii_word_char(cp)) {
                         last_word_start = cur + cb;
@@ -3011,37 +3764,36 @@ static void format_cjk_kinsoku_wrap(const char *src, const lv_font_t *font,
                     forced_break = true;
                 }
             }
-            /* 3. 末尾孤字防掉行保护：若剩余全是最后一行且仅剩 1 个孤立字（含尾标点），则从本行拉 1~2 字下去平衡 */
-            if (!forced_break) {
-                const char *rem = src + line_end;
-                size_t rem_len = total - line_end;
-                if (memchr(rem, '\n', rem_len) == NULL) {
-                    uint32_t rem_step = lv_text_get_next_line(rem, (uint32_t)rem_len, font, NULL, &attr);
-                    if (rem_step == rem_len && count_non_punct_chars(rem, rem_len) == 1u) {
-                        size_t cur = pos;
-                        size_t prev2 = pos, prev1 = pos;
-                        size_t char_n = 0u;
-                        while (cur < line_end) {
-                            size_t cb = 0u;
-                            (void)utf8_decode_one(src + cur, &cb);
-                            if (cb == 0u || cur + cb > line_end) break;
-                            prev2 = prev1;
-                            prev1 = cur;
-                            char_n++;
-                            cur += cb;
-                        }
-                        if (char_n >= 5u && prev2 > pos) {
-                            size_t pull_pos = prev2;
-                            if (!is_ascii_word_char(utf8_decode_one(src + pull_pos, NULL)) &&
-                                !is_cjk_no_line_start(utf8_decode_one(src + pull_pos, NULL))) {
-                                cut_end = pull_pos;
-                                forced_break = true;
-                            } else if (prev1 > pos &&
-                                       !is_ascii_word_char(utf8_decode_one(src + prev1, NULL)) &&
-                                       !is_cjk_no_line_start(utf8_decode_one(src + prev1, NULL))) {
-                                cut_end = prev1;
-                                forced_break = true;
-                            }
+            /* 4. 末尾孤字防掉行保护：若剩余为最后一行且仅剩 1~2 个字，从本行尾拉 1~2 个汉字平衡 */
+            if (!forced_break && line_end < para_end) {
+                const char *rem = clean + line_end;
+                size_t rem_len = para_end - line_end;
+                uint32_t rem_step = lv_text_get_next_line(rem, (uint32_t)rem_len, font, NULL, &attr);
+                size_t rem_chars = count_non_punct_chars(rem, rem_len);
+                if (rem_step == rem_len && rem_chars == 1u) {
+                    size_t cur = pos;
+                    size_t prev2 = pos, prev1 = pos;
+                    size_t char_n = 0u;
+                    while (cur < line_end) {
+                        size_t cb = 0u;
+                        (void)utf8_decode_one(clean + cur, &cb);
+                        if (cb == 0u || cur + cb > line_end) break;
+                        prev2 = prev1;
+                        prev1 = cur;
+                        char_n++;
+                        cur += cb;
+                    }
+                    if (char_n >= 5u && prev2 > pos) {
+                        size_t pull_pos = prev2;
+                        if (!is_ascii_word_char(utf8_decode_one(clean + pull_pos, NULL)) &&
+                            !is_cjk_no_line_start(utf8_decode_one(clean + pull_pos, NULL))) {
+                            cut_end = pull_pos;
+                            forced_break = true;
+                        } else if (prev1 > pos &&
+                                   !is_ascii_word_char(utf8_decode_one(clean + prev1, NULL)) &&
+                                   !is_cjk_no_line_start(utf8_decode_one(clean + prev1, NULL))) {
+                            cut_end = prev1;
+                            forced_break = true;
                         }
                     }
                 }
@@ -3050,9 +3802,15 @@ static void format_cjk_kinsoku_wrap(const char *src, const lv_font_t *font,
 
         size_t copy_end = cut_end;
         bool had_explicit_nl = false;
-        while (copy_end > pos && (src[copy_end - 1u] == '\n' || src[copy_end - 1u] == '\r')) {
-            if (src[copy_end - 1u] == '\n') had_explicit_nl = true;
+        while (copy_end > pos && (clean[copy_end - 1u] == '\n' || clean[copy_end - 1u] == '\r')) {
+            if (clean[copy_end - 1u] == '\n') had_explicit_nl = true;
             copy_end--;
+        }
+        /* 自动折行后去掉行尾半角空格，使居中文本绝对水平对称 */
+        if (!had_explicit_nl && cut_end < total) {
+            while (copy_end > pos && clean[copy_end - 1u] == ' ') {
+                copy_end--;
+            }
         }
 
         size_t seg_len = copy_end - pos;
@@ -3062,7 +3820,7 @@ static void format_cjk_kinsoku_wrap(const char *src, const lv_font_t *font,
             size_t safe_len = 0u;
             while (safe_len < avail) {
                 size_t cb = 0u;
-                (void)utf8_decode_one(src + pos + safe_len, &cb);
+                (void)utf8_decode_one(clean + pos + safe_len, &cb);
                 if (cb == 0u || safe_len + cb > avail) break;
                 safe_len += cb;
             }
@@ -3070,19 +3828,26 @@ static void format_cjk_kinsoku_wrap(const char *src, const lv_font_t *font,
             clipped = true;
         }
         if (seg_len > 0u) {
-            memcpy(out + out_len, src + pos, seg_len);
+            memcpy(out + out_len, clean + pos, seg_len);
             out_len += seg_len;
         }
         if (clipped) break;
 
-        if ((forced_break || had_explicit_nl) && cut_end < total) {
+        /* 每一行均显式输出换行符，锁定与控件内宽一致的断行结果，避免 LVGL 二次吞字造成劈词 */
+        if (cut_end < total && (seg_len > 0u || had_explicit_nl)) {
             if (out_len + 1u < cap) {
                 out[out_len++] = '\n';
             } else {
                 break;
             }
         }
+        if (cut_end <= pos) break;
         pos = cut_end;
+        if (!had_explicit_nl) {
+            while (pos < total && clean[pos] == ' ') {
+                pos++;
+            }
+        }
     }
     out[out_len] = '\0';
 }
@@ -3129,11 +3894,11 @@ static void build_home_tile(lv_obj_t *tile, uint16_t *front_canvas_buf,
     /* 回复态顶部主题微光 + 分页点组合（常态隐藏，浅冰白回复卡浮现时亮起） */
     s_reply_top_chrome = lv_obj_create(tile);
     lv_obj_remove_style_all(s_reply_top_chrome);
-    lv_obj_set_size(s_reply_top_chrome, 200, 36);
-    lv_obj_align(s_reply_top_chrome, LV_ALIGN_TOP_MID, 0, 26);
+    lv_obj_set_size(s_reply_top_chrome, 200, 28);
+    lv_obj_align(s_reply_top_chrome, LV_ALIGN_TOP_MID, 0, 22);
     lv_obj_set_flex_flow(s_reply_top_chrome, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(s_reply_top_chrome, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_row(s_reply_top_chrome, 10, 0);
+    lv_obj_set_style_pad_row(s_reply_top_chrome, 7, 0);
     lv_obj_remove_flag(s_reply_top_chrome, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_reply_top_chrome, LV_OBJ_FLAG_HIDDEN);
 
@@ -3158,27 +3923,27 @@ static void build_home_tile(lv_obj_t *tile, uint16_t *front_canvas_buf,
 
     /* 双模式字幕/回复卡容器：
      * - 思考态：底部无框纯白短词（透明底，居中纯白字，硬件精灵上移 -34px）；
-     * - 回复态：浅冰白 #ECF1F8 超大圆角 r=28 卡片（安全宽 296px 绝不贴圆弧）+ 居中纯黑 #111318 文字 + 底部精灵陪伴。 */
+     * - 回复态：浅冰白 #ECF1F8 超大圆角 r=28 卡片（上提至 y=56 减少对精灵头部压盖，宽 306px）+ 居中纯黑 #111318 文字。 */
     s_subtitle_bar = lv_obj_create(tile);
     lv_obj_remove_style_all(s_subtitle_bar);
-    lv_obj_set_width(s_subtitle_bar, 296);
+    lv_obj_set_width(s_subtitle_bar, 306);
     lv_obj_set_height(s_subtitle_bar, LV_SIZE_CONTENT);
-    lv_obj_set_style_max_height(s_subtitle_bar, 162, 0);
-    lv_obj_align(s_subtitle_bar, LV_ALIGN_TOP_MID, 0, 74);
+    lv_obj_set_style_max_height(s_subtitle_bar, 144, 0);
+    lv_obj_align(s_subtitle_bar, LV_ALIGN_TOP_MID, 0, 56);
     lv_obj_set_style_bg_color(s_subtitle_bar, lv_color_hex(UI_COL_ICE_CARD), 0);
     lv_obj_set_style_bg_opa(s_subtitle_bar, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_subtitle_bar, 0, 0);
     lv_obj_set_style_radius(s_subtitle_bar, 28, 0);
     lv_obj_set_style_pad_hor(s_subtitle_bar, 18, 0);
-    lv_obj_set_style_pad_ver(s_subtitle_bar, 14, 0);
+    lv_obj_set_style_pad_ver(s_subtitle_bar, 10, 0);
     lv_obj_add_flag(s_subtitle_bar, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(s_subtitle_bar, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(s_subtitle_bar, on_reply_card_clicked_cb, LV_EVENT_CLICKED, NULL);
 
     s_subtitle_label = make_label(s_subtitle_bar, "", font_18(), UI_COL_ICE_TEXT);
     lv_obj_set_width(s_subtitle_label, lv_pct(100));
-    lv_obj_set_style_max_height(s_subtitle_label, 134, 0);
-    lv_obj_set_style_text_line_space(s_subtitle_label, 4, 0);
+    lv_obj_set_style_max_height(s_subtitle_label, 124, 0);
+    lv_obj_set_style_text_line_space(s_subtitle_label, 3, 0);
     lv_obj_center(s_subtitle_label);
     lv_label_set_long_mode(s_subtitle_label, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_align(s_subtitle_label, LV_TEXT_ALIGN_CENTER, 0);
@@ -3187,33 +3952,47 @@ static void build_home_tile(lv_obj_t *tile, uint16_t *front_canvas_buf,
 
 static void apply_home_subtitle_presentation_locked(const char *text, bool is_reply_card) {
     if (!s_subtitle_bar || !s_subtitle_label) return;
+    uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
+    bool was_hidden = lv_obj_has_flag(s_subtitle_bar, LV_OBJ_FLAG_HIDDEN) || s_sub_hiding;
+    bool mode_changed = was_hidden || (s_sub_render_card_mode != is_reply_card);
+    int32_t old_sub_y = s_comp_sub_y;
+    int32_t old_sub_h = s_comp_sub_h;
+
     s_reply_card_mode = is_reply_card;
-    char wrapped[240];
-    format_cjk_kinsoku_wrap(text, font_18(), is_reply_card ? 260 : 244, wrapped, sizeof(wrapped));
+    s_sub_render_card_mode = is_reply_card;
+    s_sub_hiding = false;
+    char wrapped[320];
+    format_cjk_kinsoku_wrap(text, font_18(), is_reply_card ? 266 : 220, wrapped, sizeof(wrapped));
     lv_label_set_text(s_subtitle_label, wrapped);
 
     if (is_reply_card) {
-        /* 浅冰白大圆角黑字回复卡 + 顶部主题微光（随语音电平律动）与分页点 + 底部缩略精灵下移留白陪伴（全程 60 FPS 硬件直出） */
-        lv_obj_set_width(s_subtitle_bar, 296);
-        lv_obj_set_style_max_height(s_subtitle_bar, 162, 0);
+        /* 浅冰白大圆角黑字回复卡 + 顶部主题微光（随语音电平律动）与分页点 + 底部精灵平滑下沉陪伴 */
+        lv_obj_set_width(s_subtitle_bar, 306);
+        lv_obj_set_style_max_height(s_subtitle_bar, 144, 0);
         lv_obj_set_style_bg_color(s_subtitle_bar, lv_color_hex(UI_COL_ICE_CARD), 0);
         lv_obj_set_style_bg_opa(s_subtitle_bar, LV_OPA_COVER, 0);
         lv_obj_set_style_radius(s_subtitle_bar, 28, 0);
         lv_obj_set_style_pad_hor(s_subtitle_bar, 18, 0);
-        lv_obj_set_style_pad_ver(s_subtitle_bar, 14, 0);
-        lv_obj_align(s_subtitle_bar, LV_ALIGN_TOP_MID, 0, 74);
+        lv_obj_set_style_pad_ver(s_subtitle_bar, 10, 0);
+        lv_obj_align(s_subtitle_bar, LV_ALIGN_TOP_MID, 0, 56);
         lv_obj_set_style_text_color(s_subtitle_label, lv_color_hex(UI_COL_ICE_TEXT), 0);
         lv_obj_set_style_shadow_width(s_subtitle_bar, 0, 0);
         lv_obj_add_flag(s_subtitle_bar, LV_OBJ_FLAG_CLICKABLE);
-        if (s_reply_top_chrome) lv_obj_remove_flag(s_reply_top_chrome, LV_OBJ_FLAG_HIDDEN);
-        if (s_canvas) lv_obj_align(s_canvas, LV_ALIGN_CENTER, 0, 128);
-        s_home_shift_y = 128;
-        botbod_disp_set_home_compose_shift(128);
+        if (s_reply_top_chrome) {
+            if (lv_obj_has_flag(s_reply_top_chrome, LV_OBJ_FLAG_HIDDEN)) {
+                s_chrome_opa = 0u;
+                lv_obj_set_style_opa(s_reply_top_chrome, 0u, 0);
+                lv_obj_remove_flag(s_reply_top_chrome, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        s_chrome_target_opa = 255u;
+        set_home_shift_target_locked(128, 300u, now_ms);
         botbod_disp_set_home_reply_chrome(true, s_reply_audio_last_q8);
+        botbod_disp_set_home_reply_chrome_opa(s_chrome_opa);
         s_reply_chrome_dirty = true;
         botbod_disp_set_home_sub_mode(1u);
     } else {
-        /* 思考态底部无框纯白短词（零背景框，硬件直出同步将精灵轻盈上移 -34px 留出底部纯黑月牙弧保障高对比度） */
+        /* 思考态底部无框纯白短词（零背景框，精灵平滑上浮 -34px 留出底部纯黑月牙弧保障高对比度） */
         lv_obj_set_width(s_subtitle_bar, 240);
         lv_obj_set_style_max_height(s_subtitle_bar, 40, 0);
         lv_obj_set_style_bg_opa(s_subtitle_bar, LV_OPA_TRANSP, 0);
@@ -3223,16 +4002,31 @@ static void apply_home_subtitle_presentation_locked(const char *text, bool is_re
         lv_obj_align(s_subtitle_bar, LV_ALIGN_BOTTOM_MID, 0, -22);
         lv_obj_set_style_text_color(s_subtitle_label, lv_color_hex(UI_COL_TEXT), 0);
         lv_obj_remove_flag(s_subtitle_bar, LV_OBJ_FLAG_CLICKABLE);
-        if (s_reply_top_chrome) lv_obj_add_flag(s_reply_top_chrome, LV_OBJ_FLAG_HIDDEN);
-        if (s_canvas) lv_obj_align(s_canvas, LV_ALIGN_CENTER, 0, -34);
-        s_home_shift_y = -34;
-        botbod_disp_set_home_compose_shift(-34);
-        botbod_disp_set_home_reply_chrome(false, 0u);
+        s_chrome_target_opa = 0u;
+        set_home_shift_target_locked(-34, 280u, now_ms);
         botbod_disp_set_home_sub_mode(0u);
     }
+    if (mode_changed) {
+        /* 模式切换或首次显现时从 0 柔和淡入，避免一帧突兀硬闪；若之前处于另一模式，并入旧字幕区清干净 */
+        s_sub_opa = 0u;
+        s_sub_opa_last_ms = now_ms;
+        lv_obj_set_style_opa(s_subtitle_bar, 0u, 0);
+        botbod_disp_set_home_sub_opa(0u);
+        if (old_sub_h > 0) {
+            int32_t oy0 = old_sub_y;
+            int32_t oy1 = old_sub_y + old_sub_h - 1;
+            if (oy0 < 0) oy0 = 0;
+            if (oy1 >= (int32_t)s_canvas_h) oy1 = (int32_t)s_canvas_h - 1;
+            if (!s_comp_home_avatar_dirty || oy0 < s_comp_home_y0) s_comp_home_y0 = oy0;
+            if (!s_comp_home_avatar_dirty || oy1 > s_comp_home_y1) s_comp_home_y1 = oy1;
+            s_comp_home_avatar_dirty = true;
+        }
+    }
+    s_sub_target_opa = 255u;
+    s_sub_opa_dirty = true;
     lv_obj_remove_flag(s_subtitle_bar, LV_OBJ_FLAG_HIDDEN);
     s_comp_sub_dirty = true;
-    s_comp_home_force_full = true;
+    kick_refresh_now();
 }
 
 /* ---------------- 空心胶囊开关与纯黑双行开关行 ---------------- */
@@ -3283,6 +4077,7 @@ static lv_obj_t *make_switch_row(lv_obj_t *parent, const char *title, const char
     lv_obj_t *sl = make_label(col, sub, font_16(), UI_COL_SUBTEXT);
     lv_obj_set_width(sl, lv_pct(100));
     lv_label_set_long_mode(sl, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_max_height(sl, 22, 0);
 
     lv_obj_t *sw = lv_switch_create(row);
     style_switch_modern(sw, ui_accent());
@@ -3302,9 +4097,9 @@ static lv_obj_t *make_scroll_column(lv_obj_t *parent, int32_t list_w, int32_t sc
     lv_obj_set_size(list, list_w, screen_h);
     lv_obj_center(list);
     lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
-    /* P1-6：收窄至 304px 圆屏弦宽零裁切安全宽 + 顶 64 / 底 86 留白，彻底消除 7 页圆弧硬削残字 */
-    lv_obj_set_style_pad_top(list, 64, 0);
-    lv_obj_set_style_pad_bottom(list, 86, 0);
+    /* P1-6：306px 偶对称安全宽（x0=80 与硬件合成器严格对齐）+ 顶 58 / 底 74 留白 */
+    lv_obj_set_style_pad_top(list, 58, 0);
+    lv_obj_set_style_pad_bottom(list, 74, 0);
     lv_obj_set_style_pad_hor(list, 4, 0);
     lv_obj_set_style_pad_row(list, pad_row, 0);
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
@@ -3318,8 +4113,25 @@ static lv_obj_t *make_scroll_column(lv_obj_t *parent, int32_t list_w, int32_t sc
     return list;
 }
 
-static void set_settings_subpage_locked(ui_settings_subpage_t sub) {
-    s_settings_subpage = sub;
+static void settings_subpage_exit_done_cb(lv_anim_t *a) {
+    lv_obj_t *old_list = (lv_obj_t *)a->var;
+    if (old_list) {
+        lv_anim_delete(old_list, anim_set_translate_x_cb);
+        lv_anim_delete(old_list, anim_set_opa_cb);
+        lv_obj_add_flag(old_list, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_translate_x(old_list, 0, 0);
+        lv_obj_set_style_opa(old_list, LV_OPA_COVER, 0);
+    }
+    if (s_settings_exiting_list == old_list) {
+        s_settings_exiting_list = NULL;
+    }
+    s_comp_snap_settings_dirty = true;
+    s_comp_list_ready = false;
+}
+
+static void set_settings_subpage_ex_locked(ui_settings_subpage_t sub, bool animated) {
+    stop_hw_transition_locked(false);
+    ui_settings_subpage_t prev_sub = s_settings_subpage;
     lv_obj_t *lists[5] = {
         s_settings_root_list,
         s_sub_conn_list,
@@ -3327,22 +4139,117 @@ static void set_settings_subpage_locked(ui_settings_subpage_t sub) {
         s_sub_personal_list,
         s_sub_device_list,
     };
+    lv_obj_t *old_list = (prev_sub >= SETTINGS_SUB_ROOT && (int)prev_sub < 5) ? lists[(int)prev_sub] : NULL;
+    lv_obj_t *new_list = (sub >= SETTINGS_SUB_ROOT && (int)sub < 5) ? lists[(int)sub] : NULL;
+
+    /* 先彻底清理所有列表残余平移动画，严防快速连点卡死或叠影 */
     for (int i = 0; i < 5; ++i) {
         if (!lists[i]) continue;
-        if (i == (int)sub) {
+        lv_anim_delete(lists[i], anim_set_translate_x_cb);
+        lv_anim_delete(lists[i], anim_set_opa_cb);
+        lv_obj_set_style_translate_x(lists[i], 0, 0);
+        lv_obj_set_style_opa(lists[i], LV_OPA_COVER, 0);
+    }
+    s_settings_exiting_list = NULL;
+    s_settings_subpage = sub;
+
+    bool do_anim = animated && old_list && new_list && (old_list != new_list) &&
+                   !lv_obj_has_flag(old_list, LV_OBJ_FLAG_HIDDEN);
+    bool entering_sub = (prev_sub == SETTINGS_SUB_ROOT && sub != SETTINGS_SUB_ROOT);
+
+    /* 优先走 60 FPS 硬件双条带视差推拉（复用双页 PSRAM 快照与 128 位 PIE，零 LVGL 双列表透明软混卡顿） */
+    bool hw_snap_from = false;
+    if (do_anim && s_comp_buf_a && s_comp_buf_b && s_tile_settings &&
+        s_active_page_idx == 1 && s_active_overlay_view == UI_VIEW_NONE &&
+        s_canvas_w > 0 && s_canvas_h > 0) {
+        hw_snap_from = botbod_disp_snapshot_tile(s_tile_settings, s_comp_buf_a,
+                                                 (int32_t)s_canvas_w, (int32_t)s_canvas_h, s_dot_bar);
+    }
+
+    for (int i = 0; i < 5; ++i) {
+        if (!lists[i]) continue;
+        if (lists[i] == new_list) {
             lv_obj_remove_flag(lists[i], LV_OBJ_FLAG_HIDDEN);
             lv_obj_scroll_to_y(lists[i], 0, LV_ANIM_OFF);
             s_settings_list = lists[i];
+        } else if (do_anim && !hw_snap_from && lists[i] == old_list) {
+            /* 保留退场页在 LVGL 回退过渡期间可见，动画完成后由回调自动隐藏并复原 */
+            lv_obj_remove_flag(lists[i], LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(lists[i], LV_OBJ_FLAG_HIDDEN);
         }
     }
+
+    bool hw_started = false;
+    if (hw_snap_from && s_tile_settings) {
+        bool hw_snap_to = botbod_disp_snapshot_tile(s_tile_settings, s_comp_buf_b,
+                                                    (int32_t)s_canvas_w, (int32_t)s_canvas_h, s_dot_bar);
+        if (hw_snap_to) {
+            start_hw_transition_locked(entering_sub ? BOTBOD_TRANS_PUSH_LEFT : BOTBOD_TRANS_POP_RIGHT,
+                                       220u, false);
+            hw_started = true;
+        }
+    }
+
+    if (do_anim && !hw_started) {
+        if (old_list) lv_obj_remove_flag(old_list, LV_OBJ_FLAG_HIDDEN);
+        int32_t in_from_x = entering_sub ? 116 : -84;
+        int32_t out_to_x = entering_sub ? -64 : 116;
+        s_settings_exiting_list = old_list;
+        lv_obj_move_foreground(new_list);
+
+        lv_obj_set_style_translate_x(new_list, in_from_x, 0);
+        lv_obj_set_style_opa(new_list, 0, 0);
+
+        lv_anim_t ax_in;
+        lv_anim_init(&ax_in);
+        lv_anim_set_var(&ax_in, new_list);
+        lv_anim_set_values(&ax_in, in_from_x, 0);
+        lv_anim_set_duration(&ax_in, 220);
+        lv_anim_set_path_cb(&ax_in, lv_anim_path_ease_out);
+        lv_anim_set_exec_cb(&ax_in, anim_set_translate_x_cb);
+        lv_anim_start(&ax_in);
+
+        lv_anim_t ao_in;
+        lv_anim_init(&ao_in);
+        lv_anim_set_var(&ao_in, new_list);
+        lv_anim_set_values(&ao_in, 0, 255);
+        lv_anim_set_duration(&ao_in, 180);
+        lv_anim_set_path_cb(&ao_in, lv_anim_path_ease_out);
+        lv_anim_set_exec_cb(&ao_in, anim_set_opa_cb);
+        lv_anim_start(&ao_in);
+
+        lv_anim_t ax_out;
+        lv_anim_init(&ax_out);
+        lv_anim_set_var(&ax_out, old_list);
+        lv_anim_set_values(&ax_out, 0, out_to_x);
+        lv_anim_set_duration(&ax_out, 190);
+        lv_anim_set_path_cb(&ax_out, lv_anim_path_ease_in);
+        lv_anim_set_exec_cb(&ax_out, anim_set_translate_x_cb);
+        lv_anim_start(&ax_out);
+
+        lv_anim_t ao_out;
+        lv_anim_init(&ao_out);
+        lv_anim_set_var(&ao_out, old_list);
+        lv_anim_set_values(&ao_out, 255, 0);
+        lv_anim_set_duration(&ao_out, 180);
+        lv_anim_set_path_cb(&ao_out, lv_anim_path_ease_in);
+        lv_anim_set_exec_cb(&ao_out, anim_set_opa_cb);
+        lv_anim_set_completed_cb(&ao_out, settings_subpage_exit_done_cb);
+        lv_anim_start(&ao_out);
+    }
+
     s_comp_snap_settings_dirty = true;
     s_comp_list_ready = false;
     s_comp_list_overflow[1] = false;
     if (s_tile_settings) {
         lv_obj_invalidate(s_tile_settings);
     }
+    kick_refresh_now();
+}
+
+static void set_settings_subpage_locked(ui_settings_subpage_t sub) {
+    set_settings_subpage_ex_locked(sub, true);
 }
 
 static void on_open_subpage_cb(lv_event_t *e) {
@@ -3369,11 +4276,13 @@ static void build_settings_tile(lv_obj_t *tile, const botbod_round_layout_t *lay
     int32_t list_w = s_comp_list_w;
     int32_t scr_h = (int32_t)layout->screen_h;
 
-    /* === A. 一级 SETTINGS 主目录（深炭灰单行无副标全圆角药丸卡） === */
-    s_settings_root_list = make_scroll_column(tile, list_w, scr_h, 10);
+    /* === A. 一级 SETTINGS 主目录（52px 药丸 + 6px 行距 + 顶 50px 留白，5 项在一屏安全区内 100% 舒展可见） === */
+    s_settings_root_list = make_scroll_column(tile, list_w, scr_h, 6);
+    lv_obj_set_style_pad_top(s_settings_root_list, 50, 0);
+    lv_obj_set_style_pad_bottom(s_settings_root_list, 66, 0);
     s_lbl_settings_hdr = make_label(s_settings_root_list, "设置", font_16(), UI_COL_EYEBROW);
     lv_obj_set_style_text_letter_space(s_lbl_settings_hdr, 5, 0);
-    lv_obj_set_style_pad_bottom(s_lbl_settings_hdr, 6, 0);
+    lv_obj_set_style_pad_bottom(s_lbl_settings_hdr, 4, 0);
 
     (void)make_root_dir_pill(s_settings_root_list, &botbod_icon_wifi, "连接",
                              &s_ico_root_conn, &s_lbl_root_conn,
@@ -3391,21 +4300,29 @@ static void build_settings_tile(lv_obj_t *tile, const botbod_round_layout_t *lay
                              &s_ico_root_agents, &s_lbl_root_agents,
                              on_open_subpage_cb, (void *)(intptr_t)99);
 
-    /* === B. 二级纯黑无卡片子页 1：连接（Connectivity） === */
-    s_sub_conn_list = make_scroll_column(tile, list_w, scr_h, 8);
+    /* === B. 二级纯黑无卡片子页 1：连接（Connectivity，紧凑留白确保前 4 项含设备节点首屏 100% 清晰可见） === */
+    s_sub_conn_list = make_scroll_column(tile, list_w, scr_h, 4);
+    lv_obj_set_style_pad_top(s_sub_conn_list, 50, 0);
+    lv_obj_set_style_pad_bottom(s_sub_conn_list, 68, 0);
     s_lbl_sub_conn_hdr = make_subpage_back_header(s_sub_conn_list, "连接", on_subpage_back_cb);
-    (void)make_flat_icon_row(s_sub_conn_list, &botbod_icon_wifi, ui_accent(),
-                             "Wi-Fi", "-",
-                             &s_ico_conn_wifi, &s_lbl_conn_wifi_k, &s_lbl_conn_wifi_v, false, NULL);
-    (void)make_flat_icon_row(s_sub_conn_list, &botbod_icon_link, ui_accent(),
-                             "中枢服务", "-",
-                             &s_ico_conn_hub, &s_lbl_conn_hub_k, &s_lbl_conn_hub_v, false, NULL);
-    (void)make_flat_icon_row(s_sub_conn_list, NULL, 0u,
-                             "中枢地址", "-",
-                             NULL, &s_lbl_conn_url_k, &s_lbl_conn_url_v, false, NULL);
-    (void)make_flat_icon_row(s_sub_conn_list, NULL, 0u,
-                             "设备节点", "-",
-                             NULL, &s_lbl_conn_node_k, &s_lbl_conn_node_v, false, NULL);
+    lv_obj_t *conn_r1 = make_flat_icon_row(s_sub_conn_list, &botbod_icon_wifi, ui_accent(),
+                                           "Wi-Fi", "-",
+                                           &s_ico_conn_wifi, &s_lbl_conn_wifi_k, &s_lbl_conn_wifi_v, false, NULL);
+    lv_obj_t *conn_r2 = make_flat_icon_row(s_sub_conn_list, &botbod_icon_link, ui_accent(),
+                                           "中枢服务", "-",
+                                           &s_ico_conn_hub, &s_lbl_conn_hub_k, &s_lbl_conn_hub_v, false, NULL);
+    lv_obj_t *conn_r3 = make_flat_icon_row(s_sub_conn_list, NULL, 0u,
+                                           "中枢地址", "-",
+                                           NULL, &s_lbl_conn_url_k, &s_lbl_conn_url_v, false, NULL);
+    lv_obj_t *conn_r4 = make_flat_icon_row(s_sub_conn_list, NULL, 0u,
+                                           "设备节点", "-",
+                                           NULL, &s_lbl_conn_node_k, &s_lbl_conn_node_v, false, NULL);
+    lv_obj_t *conn_rows[4] = {conn_r1, conn_r2, conn_r3, conn_r4};
+    for (int ci = 0; ci < 4; ++ci) {
+        lv_obj_set_style_pad_top(conn_rows[ci], 5, 0);
+        lv_obj_set_style_pad_bottom(conn_rows[ci], 5, 0);
+        lv_obj_set_style_min_height(conn_rows[ci], 46, 0);
+    }
     s_sw_dnd = make_switch_row(s_sub_conn_list, "夜间免打扰", "静默模式关闭主动提醒",
                                &s_lbl_dnd, &s_lbl_dnd_sub,
                                botbod_app_get_dnd(), on_dnd_toggled_cb);
@@ -3585,7 +4502,7 @@ static void build_settings_tile(lv_obj_t *tile, const botbod_round_layout_t *lay
                              &s_ico_reset, &s_btn_reset_lbl, &s_btn_reset_sub,
                              true, on_reset_clicked_cb);
 
-    set_settings_subpage_locked(SETTINGS_SUB_ROOT);
+    set_settings_subpage_ex_locked(SETTINGS_SUB_ROOT, false);
     add_vertical_fade_masks(tile, list_w);
 }
 
@@ -3607,7 +4524,9 @@ static void rebuild_bot_buttons_locked(void) {
     for (size_t i = 0; i < n; ++i) {
         char bid[BOTBOD_BOT_ID_MAX + 1] = "";
         char bname[BOTBOD_DISPLAY_NAME_MAX + 1] = "";
+        char bname_clean[BOTBOD_DISPLAY_NAME_MAX + 1] = "";
         botbod_ui_get_bot_at(i, bid, sizeof(bid), bname, sizeof(bname));
+        ui_sanitize_display_text(bname_clean, sizeof(bname_clean), bname, false, true);
         lv_obj_t *btn = lv_button_create(s_bot_list_box);
         lv_obj_remove_style_all(btn);
         lv_obj_add_style(btn, &s_st_card, LV_PART_MAIN);
@@ -3619,8 +4538,9 @@ static void rebuild_bot_buttons_locked(void) {
         lv_obj_set_flex_align(btn, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
         lv_obj_t *ico = make_icon(btn, &botbod_icon_avatar, UI_COL_DIM);
-        lv_obj_t *lbl = make_label(btn, bname, font_18(), UI_COL_TEXT);
+        lv_obj_t *lbl = make_label(btn, bname_clean[0] ? bname_clean : bid, font_18(), UI_COL_TEXT);
         lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_style_max_height(lbl, 26, 0);
         lv_obj_set_flex_grow(lbl, 1);
         lv_obj_t *chk = make_icon(btn, &botbod_icon_check, ui_accent());
         lv_obj_add_flag(chk, LV_OBJ_FLAG_HIDDEN);
@@ -3660,6 +4580,7 @@ static lv_obj_t *make_info_kv_row(lv_obj_t *parent, uint32_t dot_hex,
     lv_obj_t *kl = make_label(left, k_txt, font_16(), UI_COL_SUBTEXT);
     lv_obj_t *vl = make_label(row, v_txt, font_16(), UI_COL_TEXT);
     lv_label_set_long_mode(vl, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_max_height(vl, 22, 0);
     lv_obj_set_style_text_align(vl, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_flex_grow(vl, 1);
 
@@ -3667,6 +4588,46 @@ static lv_obj_t *make_info_kv_row(lv_obj_t *parent, uint32_t dot_hex,
     if (out_k) *out_k = kl;
     if (out_v) *out_v = vl;
     return row;
+}
+
+/* 长值字段专用上下双行左对齐状态行（标签在上、完整满宽值在下，彻底杜绝 Wi-Fi 热点名与中枢地址左右撞车和杂乱折行） */
+static lv_obj_t *make_info_stacked_row(lv_obj_t *parent, const lv_image_dsc_t *icon_dsc,
+                                       const char *k_txt, const char *v_txt,
+                                       lv_obj_t **out_ico, lv_obj_t **out_k, lv_obj_t **out_v) {
+    lv_obj_t *box = lv_obj_create(parent);
+    lv_obj_remove_style_all(box);
+    lv_obj_set_width(box, lv_pct(100));
+    lv_obj_set_height(box, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_style_pad_row(box, 2, 0);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *hdr = lv_obj_create(box);
+    lv_obj_remove_style_all(hdr);
+    lv_obj_set_width(hdr, lv_pct(100));
+    lv_obj_set_height(hdr, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(hdr, 8, 0);
+    lv_obj_remove_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *ico = NULL;
+    if (icon_dsc) {
+        ico = make_icon(hdr, icon_dsc, ui_accent());
+    }
+    lv_obj_t *kl = make_label(hdr, k_txt, font_16(), UI_COL_SUBTEXT);
+
+    lv_obj_t *vl = make_label(box, v_txt, font_16(), UI_COL_TEXT);
+    lv_obj_set_width(vl, lv_pct(100));
+    lv_label_set_long_mode(vl, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_max_height(vl, 22, 0);
+    lv_obj_set_style_text_align(vl, LV_TEXT_ALIGN_LEFT, 0);
+
+    if (out_ico) *out_ico = ico;
+    if (out_k) *out_k = kl;
+    if (out_v) *out_v = vl;
+    return box;
 }
 
 static void build_bots_and_info_tile(lv_obj_t *tile, const botbod_round_layout_t *layout) {
@@ -3700,30 +4661,18 @@ static void build_bots_and_info_tile(lv_obj_t *tile, const botbod_round_layout_t
     lv_obj_set_style_bg_color(info_card, lv_color_hex(UI_COL_CARD), 0);
     lv_obj_set_style_bg_opa(info_card, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(info_card, 26, 0);
-    lv_obj_set_style_pad_hor(info_card, 16, 0);
-    lv_obj_set_style_pad_ver(info_card, 14, 0);
-    lv_obj_set_style_pad_row(info_card, 8, 0);
+    lv_obj_set_style_pad_hor(info_card, 12, 0);
+    lv_obj_set_style_pad_ver(info_card, 12, 0);
+    lv_obj_set_style_pad_row(info_card, 7, 0);
     lv_obj_set_flex_flow(info_card, LV_FLEX_FLOW_COLUMN);
     lv_obj_remove_flag(info_card, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *wifi_row = lv_obj_create(info_card);
-    lv_obj_remove_style_all(wifi_row);
-    lv_obj_set_width(wifi_row, lv_pct(100));
-    lv_obj_set_height(wifi_row, LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(wifi_row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(wifi_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(wifi_row, 8, 0);
-    lv_obj_remove_flag(wifi_row, LV_OBJ_FLAG_SCROLLABLE);
-    s_ico_info_wifi = make_icon(wifi_row, &botbod_icon_wifi, ui_accent());
-    s_info_k_wifi = make_label(wifi_row, "Wi-Fi", font_16(), UI_COL_SUBTEXT);
-    s_info_v_wifi = make_label(wifi_row, "-", font_16(), UI_COL_TEXT);
-    lv_label_set_long_mode(s_info_v_wifi, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_style_text_align(s_info_v_wifi, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_set_flex_grow(s_info_v_wifi, 1);
-
+    /* 长值字段（Wi-Fi 热点/地址）采用清晰的上下双行满宽左对齐，彻底杜绝左右撞车与参差折行 */
+    make_info_stacked_row(info_card, &botbod_icon_wifi, "Wi-Fi", "-",
+                          &s_ico_info_wifi, &s_info_k_wifi, &s_info_v_wifi);
     make_info_kv_row(info_card, UI_COL_DIM, "中枢", "-", &s_info_dot_hub, &s_info_k_hub, &s_info_v_hub);
     make_info_kv_row(info_card, 0u, "节点", "-", NULL, &s_info_k_node, &s_info_v_node);
-    make_info_kv_row(info_card, 0u, "地址", "-", NULL, &s_info_k_url, &s_info_v_url);
+    make_info_stacked_row(info_card, NULL, "地址", "-", NULL, &s_info_k_url, &s_info_v_url);
     make_info_kv_row(info_card, 0u, "固件", "-", NULL, &s_info_k_fw, &s_info_v_fw);
 
     lv_obj_t *btn_back = make_capsule_row(list, true);
@@ -3741,22 +4690,32 @@ static void build_bots_and_info_tile(lv_obj_t *tile, const botbod_round_layout_t
 static void on_sc_btn_agents_cb(lv_event_t *e) {
     (void)e;
     botbod_app_poke_activity();
-    close_overlay_view_locked();
-    goto_page_index(2, LV_ANIM_OFF);
+    if (s_tileview) {
+        s_active_page_idx = 2;
+        s_comp_mode = COMP_NONE;
+        s_tile_scrolling = false;
+        lv_tileview_set_tile_by_index(s_tileview, 2u, 0, LV_ANIM_OFF);
+    }
+    close_overlay_view_ex_locked(true);
 }
 
 static void on_sc_btn_notes_cb(lv_event_t *e) {
     (void)e;
     botbod_app_poke_activity();
-    open_overlay_view_locked(UI_VIEW_NOTES);
+    open_overlay_view_ex_locked(UI_VIEW_NOTES, true);
 }
 
 static void on_sc_btn_settings_cb(lv_event_t *e) {
     (void)e;
     botbod_app_poke_activity();
-    set_settings_subpage_locked(SETTINGS_SUB_ROOT);
-    close_overlay_view_locked();
-    goto_page_index(1, LV_ANIM_OFF);
+    set_settings_subpage_ex_locked(SETTINGS_SUB_ROOT, false);
+    if (s_tileview) {
+        s_active_page_idx = 1;
+        s_comp_mode = COMP_NONE;
+        s_tile_scrolling = false;
+        lv_tileview_set_tile_by_index(s_tileview, 1u, 0, LV_ANIM_OFF);
+    }
+    close_overlay_view_ex_locked(true);
 }
 
 static void on_overlay_close_cb(lv_event_t *e) {
@@ -3964,8 +4923,8 @@ static void rebuild_chats_view_locked(void) {
         lv_obj_set_style_pad_ver(bubble, 14, 0);
         lv_obj_remove_flag(bubble, LV_OBJ_FLAG_SCROLLABLE);
 
-        char wrapped[240];
-        format_cjk_kinsoku_wrap(ent->text, font_18(), 262, wrapped, sizeof(wrapped));
+        char wrapped[320];
+        format_cjk_kinsoku_wrap(ent->text, font_18(), 260, wrapped, sizeof(wrapped));
         lv_obj_t *bl = make_label(bubble, wrapped, font_18(), UI_COL_ICE_TEXT);
         lv_obj_set_width(bl, lv_pct(100));
         lv_label_set_long_mode(bl, LV_LABEL_LONG_MODE_WRAP);
@@ -3989,8 +4948,8 @@ static void build_chats_panel(lv_obj_t *parent, const botbod_round_layout_t *lay
     lv_obj_set_size(s_chats_list, list_w, (int32_t)layout->screen_h);
     lv_obj_center(s_chats_list);
     lv_obj_set_style_bg_opa(s_chats_list, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_pad_top(s_chats_list, 64, 0);
-    lv_obj_set_style_pad_bottom(s_chats_list, 86, 0);
+    lv_obj_set_style_pad_top(s_chats_list, 54, 0);
+    lv_obj_set_style_pad_bottom(s_chats_list, 74, 0);
     lv_obj_set_style_pad_hor(s_chats_list, 4, 0);
     lv_obj_set_style_pad_row(s_chats_list, 12, 0);
     lv_obj_set_flex_flow(s_chats_list, LV_FLEX_FLOW_COLUMN);
@@ -4129,11 +5088,11 @@ static void build_notes_panel(lv_obj_t *parent) {
     lv_obj_set_style_bg_opa(s_notes_card, LV_OPA_COVER, 0);
     lv_obj_remove_flag(s_notes_card, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 上半区双大圆（左：深同色圆含 5 点/声波；右：纯黑圆含角色徽章） */
+    /* 上半区双大圆（左：深同色圆含 5 点/声波；右：纯黑圆含原生 56x56 超采样高清角色徽标） */
     lv_obj_t *orbs_row = lv_obj_create(s_notes_card);
     lv_obj_remove_style_all(orbs_row);
     lv_obj_set_size(orbs_row, 268, 126);
-    lv_obj_align(orbs_row, LV_ALIGN_TOP_MID, 0, 74);
+    lv_obj_align(orbs_row, LV_ALIGN_TOP_MID, 0, 64);
     lv_obj_set_flex_flow(orbs_row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(orbs_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_remove_flag(orbs_row, LV_OBJ_FLAG_SCROLLABLE);
@@ -4166,17 +5125,15 @@ static void build_notes_panel(lv_obj_t *parent) {
     lv_obj_set_style_bg_opa(right_orb, LV_OPA_COVER, 0);
     lv_obj_remove_flag(right_orb, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(right_orb, on_overlay_close_cb, LV_EVENT_CLICKED, NULL);
-    s_notes_avatar_ico = make_icon(right_orb, &botbod_icon_avatar, ui_accent());
-    lv_obj_set_style_transform_pivot_x(s_notes_avatar_ico, 12, 0);
-    lv_obj_set_style_transform_pivot_y(s_notes_avatar_ico, 12, 0);
-    lv_obj_set_style_transform_scale(s_notes_avatar_ico, 512, 0); /* 2x 居中放大至 48x48 */
+    /* 原生 56x56 8倍超采样高清角色徽标（零软件缩放模糊，边缘针尖级锐利） */
+    s_notes_avatar_ico = make_icon(right_orb, &botbod_icon_avatar_lg, ui_accent());
     lv_obj_center(s_notes_avatar_ico);
 
     /* 中间状态 + 计时行 */
     lv_obj_t *mid_row = lv_obj_create(s_notes_card);
     lv_obj_remove_style_all(mid_row);
     lv_obj_set_size(mid_row, 290, 38);
-    lv_obj_align(mid_row, LV_ALIGN_TOP_MID, 0, 224);
+    lv_obj_align(mid_row, LV_ALIGN_TOP_MID, 0, 208);
     lv_obj_set_flex_flow(mid_row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(mid_row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(mid_row, 16, 0);
@@ -4189,8 +5146,8 @@ static void build_notes_panel(lv_obj_t *parent) {
     /* 底部深主题色大圆角胶囊按钮 Start / Stop */
     s_notes_btn = lv_button_create(s_notes_card);
     lv_obj_remove_style_all(s_notes_btn);
-    lv_obj_set_size(s_notes_btn, 250, 62);
-    lv_obj_align(s_notes_btn, LV_ALIGN_TOP_MID, 0, 282);
+    lv_obj_set_size(s_notes_btn, 244, 58);
+    lv_obj_align(s_notes_btn, LV_ALIGN_TOP_MID, 0, 262);
     lv_obj_set_style_radius(s_notes_btn, LV_RADIUS_CIRCLE, 0);
     apply_press_feedback(s_notes_btn, ui_deep_accent(), ui_on_accent());
     lv_obj_add_event_cb(s_notes_btn, on_notes_toggle_btn_cb, LV_EVENT_CLICKED, NULL);
@@ -4198,8 +5155,8 @@ static void build_notes_panel(lv_obj_t *parent) {
     lv_obj_center(s_notes_btn_lbl);
 
     s_notes_hint_lbl = make_label(s_notes_card, "翻转控录 · 短按上键返回", font_16(), ui_on_accent());
-    lv_obj_set_style_text_opa(s_notes_hint_lbl, 175, 0);
-    lv_obj_align(s_notes_hint_lbl, LV_ALIGN_BOTTOM_MID, 0, -42);
+    lv_obj_set_style_text_opa(s_notes_hint_lbl, 185, 0);
+    lv_obj_align(s_notes_hint_lbl, LV_ALIGN_BOTTOM_MID, 0, -56);
 
     apply_notes_theme_locked();
 }
@@ -4247,7 +5204,7 @@ static void trigger_slide_confirmed_action_locked(void) {
     }
 }
 
-static void open_slide_confirm_locked(bool is_reset) {
+static void open_slide_confirm_ex_locked(bool is_reset, bool animated) {
     s_slide_is_reset = is_reset;
     s_slide_knob_x = UI_SLIDE_MIN_X;
     s_slide_dragging = false;
@@ -4276,7 +5233,11 @@ static void open_slide_confirm_locked(bool is_reset) {
         lv_obj_set_x(s_slide_knob, UI_SLIDE_MIN_X);
     }
     apply_slide_confirm_theme_locked();
-    open_overlay_view_locked(UI_VIEW_SLIDE_CONFIRM);
+    open_overlay_view_ex_locked(UI_VIEW_SLIDE_CONFIRM, animated);
+}
+
+static void open_slide_confirm_locked(bool is_reset) {
+    open_slide_confirm_ex_locked(is_reset, true);
 }
 
 static void on_slide_knob_event_cb(lv_event_t *e) {
@@ -4350,6 +5311,7 @@ static void build_slide_confirm_panel(lv_obj_t *parent) {
     lv_obj_remove_flag(s_slide_panel, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE);
 
     lv_obj_t *col = lv_obj_create(s_slide_panel);
+    s_slide_col = col;
     lv_obj_remove_style_all(col);
     lv_obj_set_size(col, 316, 336);
     lv_obj_center(col);
@@ -4410,9 +5372,121 @@ static void build_slide_confirm_panel(lv_obj_t *parent) {
     lv_obj_add_event_cb(btn_cancel, on_overlay_close_cb, LV_EVENT_CLICKED, NULL);
 }
 
-/* ---------------- 全屏叠加功能视图统一调度 ---------------- */
+/* ---------------- 全屏叠加功能视图统一调度（60 FPS 平滑滑入/淡入与退场闭环） ---------------- */
 
-static void open_overlay_view_locked(ui_overlay_view_t view) {
+static lv_obj_t *overlay_panel_by_view(ui_overlay_view_t view) {
+    switch (view) {
+        case UI_VIEW_SHORTCUTS:
+            return s_shortcuts_panel;
+        case UI_VIEW_CHATS:
+            return s_chats_panel;
+        case UI_VIEW_NOTES:
+            return s_notes_panel;
+        case UI_VIEW_SLIDE_CONFIRM:
+            return s_slide_panel;
+        default:
+            return NULL;
+    }
+}
+
+static void overlay_reset_visuals_locked(ui_overlay_view_t view) {
+    lv_obj_t *panel = overlay_panel_by_view(view);
+    if (panel) {
+        lv_anim_delete(panel, anim_set_translate_y_cb);
+        lv_anim_delete(panel, anim_set_opa_cb);
+        lv_obj_set_style_translate_y(panel, 0, 0);
+        lv_obj_set_style_opa(panel, LV_OPA_COVER, 0);
+    }
+    if (view == UI_VIEW_NOTES && s_notes_card) {
+        lv_anim_delete(s_notes_card, anim_set_translate_y_cb);
+        lv_obj_set_style_translate_y(s_notes_card, 0, 0);
+    } else if (view == UI_VIEW_SLIDE_CONFIRM && s_slide_col) {
+        lv_anim_delete(s_slide_col, anim_set_translate_y_cb);
+        lv_obj_set_style_translate_y(s_slide_col, 0, 0);
+    }
+}
+
+static void overlay_close_done_cb(lv_anim_t *a) {
+    lv_obj_t *panel = (lv_obj_t *)a->var;
+    ui_overlay_view_t done_view = UI_VIEW_NONE;
+    if (panel == s_shortcuts_panel) done_view = UI_VIEW_SHORTCUTS;
+    else if (panel == s_chats_panel) done_view = UI_VIEW_CHATS;
+    else if (panel == s_notes_panel) done_view = UI_VIEW_NOTES;
+    else if (panel == s_slide_panel) done_view = UI_VIEW_SLIDE_CONFIRM;
+
+    if (done_view != UI_VIEW_NONE && s_active_overlay_view != done_view) {
+        overlay_reset_visuals_locked(done_view);
+        if (panel) {
+            lv_obj_add_flag(panel, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (s_overlay_closing_view == done_view) {
+        s_overlay_closing_view = UI_VIEW_NONE;
+    }
+    if (s_active_overlay_view == UI_VIEW_NONE && s_overlay_closing_view == UI_VIEW_NONE) {
+        s_comp_home_force_full = true;
+        botbod_avatar_set_worker_paused(s_active_page_idx != 0);
+        update_page_indicators_locked(s_active_page_idx);
+        sync_island_visibility_locked();
+        if (s_tileview) {
+            lv_obj_invalidate(s_tileview);
+        }
+        kick_refresh_now();
+    }
+}
+
+static void overlay_open_done_cb(lv_anim_t *a) {
+    (void)a;
+    if (s_overlay_prev_under != UI_VIEW_NONE && s_overlay_prev_under != s_active_overlay_view) {
+        lv_obj_t *old_p = overlay_panel_by_view(s_overlay_prev_under);
+        overlay_reset_visuals_locked(s_overlay_prev_under);
+        if (old_p) {
+            lv_obj_add_flag(old_p, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    s_overlay_prev_under = UI_VIEW_NONE;
+}
+
+static bool capture_visual_screen_locked(uint16_t *dst) {
+    if (!dst || s_canvas_w == 0 || s_canvas_h == 0) {
+        return false;
+    }
+    int32_t w = (int32_t)s_canvas_w;
+    int32_t h = (int32_t)s_canvas_h;
+    if (s_active_overlay_view != UI_VIEW_NONE) {
+        lv_obj_t *p = overlay_panel_by_view(s_active_overlay_view);
+        return p && botbod_disp_snapshot_tile(p, dst, w, h, NULL);
+    }
+    if (s_active_page_idx == 0) {
+        return capture_tile_snapshot_locked(0, dst);
+    }
+    lv_obj_t *tile = tile_obj_by_index(s_active_page_idx);
+    return tile && botbod_disp_snapshot_tile(tile, dst, w, h, s_dot_bar);
+}
+
+static void open_overlay_view_ex_locked(ui_overlay_view_t view, bool animated) {
+    stop_hw_transition_locked(false);
+    ui_overlay_view_t prev_view = s_active_overlay_view;
+    bool hw_snap_from = false;
+    if (animated && s_comp_buf_a && s_comp_buf_b && s_canvas_w > 0 && s_canvas_h > 0) {
+        hw_snap_from = capture_visual_screen_locked(s_comp_buf_a);
+    }
+
+    /* 若从旧叠加面板直切新叠加面板（如快捷面板→录音笔记卡）且走 LVGL 回退路径，
+     * 保留旧面板作底直到新面板淡入完成再隐藏，彻底杜绝闪现底层主页精灵！ */
+    bool keep_prev_under = animated && !hw_snap_from && (prev_view != UI_VIEW_NONE) && (prev_view != view);
+    ui_overlay_view_t all_views[4] = {
+        UI_VIEW_SHORTCUTS, UI_VIEW_CHATS, UI_VIEW_NOTES, UI_VIEW_SLIDE_CONFIRM
+    };
+    for (int i = 0; i < 4; ++i) {
+        overlay_reset_visuals_locked(all_views[i]);
+        lv_obj_t *p = overlay_panel_by_view(all_views[i]);
+        if (p && all_views[i] != view && !(keep_prev_under && all_views[i] == prev_view)) {
+            lv_obj_add_flag(p, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    s_overlay_prev_under = keep_prev_under ? prev_view : UI_VIEW_NONE;
+    s_overlay_closing_view = UI_VIEW_NONE;
     s_active_overlay_view = view;
     s_comp_mode = COMP_NONE;
     s_tile_scrolling = false;
@@ -4421,53 +5495,105 @@ static void open_overlay_view_locked(ui_overlay_view_t view) {
         voice_arc_release_locked();
     }
 
-    if (s_shortcuts_panel) {
-        if (view == UI_VIEW_SHORTCUTS) {
-            if (s_sc_avatar_canvas && s_canvas_buf && s_canvas_w > 0 && s_canvas_h > 0) {
-                lv_canvas_set_buffer(s_sc_avatar_canvas, s_canvas_buf, s_canvas_w, s_canvas_h,
-                                     LV_COLOR_FORMAT_RGB565);
+    lv_obj_t *new_panel = overlay_panel_by_view(view);
+    if (view == UI_VIEW_SHORTCUTS && s_shortcuts_panel) {
+        if (s_sc_avatar_canvas && s_canvas_buf && s_canvas_w > 0 && s_canvas_h > 0) {
+            lv_canvas_set_buffer(s_sc_avatar_canvas, s_canvas_buf, s_canvas_w, s_canvas_h,
+                                 LV_COLOR_FORMAT_RGB565);
+        }
+        char clk[16] = "08:53";
+        (void)botbod_app_get_clock_str(clk, sizeof(clk));
+        if (s_sc_clock_lbl) lv_label_set_text(s_sc_clock_lbl, clk);
+        recolor_icon(s_sc_ico_wifi, botbod_net_is_wifi_connected() ? UI_COL_TEXT : UI_COL_DIM);
+        if (s_sc_status_lbl) {
+            char bot_name[BOTBOD_DISPLAY_NAME_MAX + 1] = "";
+            char bot_clean[BOTBOD_DISPLAY_NAME_MAX + 1] = "";
+            botbod_ui_get_active_bot(NULL, 0, bot_name, sizeof(bot_name));
+            ui_sanitize_display_text(bot_clean, sizeof(bot_clean), bot_name, false, true);
+            lv_label_set_text(s_sc_status_lbl, bot_clean[0] ? bot_clean : "BotBod");
+        }
+        lv_obj_remove_flag(s_shortcuts_panel, LV_OBJ_FLAG_HIDDEN);
+    } else if (view == UI_VIEW_CHATS && s_chats_panel) {
+        if (s_chats_hdr) lv_label_set_text(s_chats_hdr, ui_is_en() ? "PAST CHATS" : "历史对话");
+        rebuild_chats_view_locked();
+        if (s_chats_list) lv_obj_scroll_to_y(s_chats_list, 0, LV_ANIM_OFF);
+        lv_obj_remove_flag(s_chats_panel, LV_OBJ_FLAG_HIDDEN);
+    } else if (view == UI_VIEW_NOTES && s_notes_panel) {
+        uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
+        apply_notes_theme_locked();
+        update_notes_visuals_locked(now_ms);
+        lv_obj_remove_flag(s_notes_panel, LV_OBJ_FLAG_HIDDEN);
+    } else if (view == UI_VIEW_SLIDE_CONFIRM && s_slide_panel) {
+        lv_obj_remove_flag(s_slide_panel, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    if (new_panel) {
+        lv_obj_move_foreground(new_panel);
+    }
+
+    bool hw_started = false;
+    if (hw_snap_from && new_panel) {
+        bool hw_snap_to = botbod_disp_snapshot_tile(new_panel, s_comp_buf_b,
+                                                    (int32_t)s_canvas_w, (int32_t)s_canvas_h, NULL);
+        if (hw_snap_to) {
+            botbod_disp_trans_kind_t kind = BOTBOD_TRANS_FADE_LIFT;
+            if (view == UI_VIEW_SHORTCUTS) kind = BOTBOD_TRANS_SLIDE_UP;
+            else if (view == UI_VIEW_CHATS) kind = BOTBOD_TRANS_SLIDE_DOWN;
+            start_hw_transition_locked(kind, 230u, false);
+            hw_started = true;
+        }
+    }
+
+    if (animated && !hw_started && new_panel) {
+        if (view == UI_VIEW_SHORTCUTS || view == UI_VIEW_CHATS) {
+            int32_t from_ty = (view == UI_VIEW_SHORTCUTS) ? 136 : -136;
+            lv_obj_set_style_translate_y(new_panel, from_ty, 0);
+            lv_obj_set_style_opa(new_panel, 0, 0);
+            lv_anim_t ay;
+            lv_anim_init(&ay);
+            lv_anim_set_var(&ay, new_panel);
+            lv_anim_set_values(&ay, from_ty, 0);
+            lv_anim_set_duration(&ay, 240);
+            lv_anim_set_path_cb(&ay, lv_anim_path_ease_out);
+            lv_anim_set_exec_cb(&ay, anim_set_translate_y_cb);
+            lv_anim_start(&ay);
+
+            lv_anim_t ao;
+            lv_anim_init(&ao);
+            lv_anim_set_var(&ao, new_panel);
+            lv_anim_set_values(&ao, 0, 255);
+            lv_anim_set_duration(&ao, 180);
+            lv_anim_set_path_cb(&ao, lv_anim_path_ease_out);
+            lv_anim_set_exec_cb(&ao, anim_set_opa_cb);
+            lv_anim_set_completed_cb(&ao, overlay_open_done_cb);
+            lv_anim_start(&ao);
+        } else {
+            lv_obj_set_style_opa(new_panel, 0, 0);
+            lv_anim_t ao;
+            lv_anim_init(&ao);
+            lv_anim_set_var(&ao, new_panel);
+            lv_anim_set_values(&ao, 0, 255);
+            lv_anim_set_duration(&ao, 210);
+            lv_anim_set_path_cb(&ao, lv_anim_path_ease_out);
+            lv_anim_set_exec_cb(&ao, anim_set_opa_cb);
+            lv_anim_set_completed_cb(&ao, overlay_open_done_cb);
+            lv_anim_start(&ao);
+            lv_obj_t *inner = (view == UI_VIEW_NOTES) ? s_notes_card : s_slide_col;
+            if (inner) {
+                int32_t dy = (view == UI_VIEW_NOTES) ? 34 : 28;
+                lv_obj_set_style_translate_y(inner, dy, 0);
+                lv_anim_t ay;
+                lv_anim_init(&ay);
+                lv_anim_set_var(&ay, inner);
+                lv_anim_set_values(&ay, dy, 0);
+                lv_anim_set_duration(&ay, 230);
+                lv_anim_set_path_cb(&ay, lv_anim_path_ease_out);
+                lv_anim_set_exec_cb(&ay, anim_set_translate_y_cb);
+                lv_anim_start(&ay);
             }
-            char clk[16] = "08:53";
-            (void)botbod_app_get_clock_str(clk, sizeof(clk));
-            if (s_sc_clock_lbl) lv_label_set_text(s_sc_clock_lbl, clk);
-            recolor_icon(s_sc_ico_wifi, botbod_net_is_wifi_connected() ? UI_COL_TEXT : UI_COL_DIM);
-            if (s_sc_status_lbl) {
-                char bot_name[BOTBOD_DISPLAY_NAME_MAX + 1] = "";
-                botbod_ui_get_active_bot(NULL, 0, bot_name, sizeof(bot_name));
-                lv_label_set_text(s_sc_status_lbl, bot_name[0] ? bot_name : "BotBod");
-            }
-            lv_obj_remove_flag(s_shortcuts_panel, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(s_shortcuts_panel, LV_OBJ_FLAG_HIDDEN);
         }
     }
-    if (s_chats_panel) {
-        if (view == UI_VIEW_CHATS) {
-            if (s_chats_hdr) lv_label_set_text(s_chats_hdr, ui_is_en() ? "PAST CHATS" : "历史对话");
-            rebuild_chats_view_locked();
-            if (s_chats_list) lv_obj_scroll_to_y(s_chats_list, 0, LV_ANIM_OFF);
-            lv_obj_remove_flag(s_chats_panel, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(s_chats_panel, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
-    if (s_notes_panel) {
-        if (view == UI_VIEW_NOTES) {
-            uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
-            apply_notes_theme_locked();
-            update_notes_visuals_locked(now_ms);
-            lv_obj_remove_flag(s_notes_panel, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(s_notes_panel, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
-    if (s_slide_panel) {
-        if (view == UI_VIEW_SLIDE_CONFIRM) {
-            lv_obj_remove_flag(s_slide_panel, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(s_slide_panel, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
+
     sync_island_visibility_locked();
     if (lv_screen_active()) {
         lv_obj_invalidate(lv_screen_active());
@@ -4475,7 +5601,18 @@ static void open_overlay_view_locked(ui_overlay_view_t view) {
     kick_refresh_now();
 }
 
-static void close_overlay_view_locked(void) {
+static void open_overlay_view_locked(ui_overlay_view_t view) {
+    open_overlay_view_ex_locked(view, true);
+}
+
+static void close_overlay_view_ex_locked(bool animated) {
+    stop_hw_transition_locked(false);
+    if (s_overlay_prev_under != UI_VIEW_NONE) {
+        lv_obj_t *old_u = overlay_panel_by_view(s_overlay_prev_under);
+        overlay_reset_visuals_locked(s_overlay_prev_under);
+        if (old_u) lv_obj_add_flag(old_u, LV_OBJ_FLAG_HIDDEN);
+        s_overlay_prev_under = UI_VIEW_NONE;
+    }
     if (s_notes_recording) {
         s_notes_recording = false;
         botbod_app_set_talking_from_ui(false);
@@ -4496,19 +5633,132 @@ static void close_overlay_view_locked(void) {
     }
     s_slide_knob_x = UI_SLIDE_MIN_X;
     s_slide_dragging = false;
+
+    ui_overlay_view_t closing = s_active_overlay_view;
+    lv_obj_t *panel = overlay_panel_by_view(closing);
+
+    /* 真机 60 FPS 硬件双条带平滑退场：在隐藏旧面板前拍下起止双帧，全程 128 位 PIE 直出零掉帧 */
+    if (animated && closing != UI_VIEW_NONE && panel && !lv_obj_has_flag(panel, LV_OBJ_FLAG_HIDDEN) &&
+        s_comp_buf_a && s_comp_buf_b && s_canvas_w > 0 && s_canvas_h > 0) {
+        int32_t w = (int32_t)s_canvas_w;
+        int32_t h = (int32_t)s_canvas_h;
+        bool ok_from = botbod_disp_snapshot_tile(panel, s_comp_buf_a, w, h, NULL);
+        if (ok_from) {
+            ui_overlay_view_t all_views[4] = {
+                UI_VIEW_SHORTCUTS, UI_VIEW_CHATS, UI_VIEW_NOTES, UI_VIEW_SLIDE_CONFIRM
+            };
+            for (int i = 0; i < 4; ++i) {
+                overlay_reset_visuals_locked(all_views[i]);
+                lv_obj_t *p = overlay_panel_by_view(all_views[i]);
+                if (p) lv_obj_add_flag(p, LV_OBJ_FLAG_HIDDEN);
+            }
+            s_active_overlay_view = UI_VIEW_NONE;
+            s_overlay_closing_view = UI_VIEW_NONE;
+            update_page_indicators_locked(s_active_page_idx);
+            sync_island_visibility_locked();
+            bool ok_to = capture_visual_screen_locked(s_comp_buf_b);
+            if (ok_to) {
+                botbod_disp_trans_kind_t exit_kind = BOTBOD_TRANS_FADE_DROP;
+                if (closing == UI_VIEW_SHORTCUTS) exit_kind = BOTBOD_TRANS_EXIT_DOWN;
+                else if (closing == UI_VIEW_CHATS) exit_kind = BOTBOD_TRANS_EXIT_UP;
+                botbod_avatar_set_worker_paused(true);
+                start_hw_transition_locked(exit_kind, 210u, true);
+                return;
+            }
+            /* 极罕见目标快照失败：直接完成恢复，绝不卡死 */
+            s_comp_home_force_full = true;
+            botbod_avatar_set_worker_paused(s_active_page_idx != 0);
+            if (s_tileview) lv_obj_invalidate(s_tileview);
+            kick_refresh_now();
+            return;
+        }
+    }
+
     s_active_overlay_view = UI_VIEW_NONE;
-    if (s_shortcuts_panel) lv_obj_add_flag(s_shortcuts_panel, LV_OBJ_FLAG_HIDDEN);
-    if (s_chats_panel) lv_obj_add_flag(s_chats_panel, LV_OBJ_FLAG_HIDDEN);
-    if (s_notes_panel) lv_obj_add_flag(s_notes_panel, LV_OBJ_FLAG_HIDDEN);
-    if (s_slide_panel) lv_obj_add_flag(s_slide_panel, LV_OBJ_FLAG_HIDDEN);
-    s_comp_home_force_full = true;
-    botbod_avatar_set_worker_paused(s_active_page_idx != 0);
+    if (!animated || closing == UI_VIEW_NONE || !panel || lv_obj_has_flag(panel, LV_OBJ_FLAG_HIDDEN)) {
+        ui_overlay_view_t all_views[4] = {
+            UI_VIEW_SHORTCUTS, UI_VIEW_CHATS, UI_VIEW_NOTES, UI_VIEW_SLIDE_CONFIRM
+        };
+        for (int i = 0; i < 4; ++i) {
+            overlay_reset_visuals_locked(all_views[i]);
+            lv_obj_t *p = overlay_panel_by_view(all_views[i]);
+            if (p) lv_obj_add_flag(p, LV_OBJ_FLAG_HIDDEN);
+        }
+        s_overlay_closing_view = UI_VIEW_NONE;
+        s_comp_home_force_full = true;
+        botbod_avatar_set_worker_paused(s_active_page_idx != 0);
+        update_page_indicators_locked(s_active_page_idx);
+        sync_island_visibility_locked();
+        if (s_tileview) {
+            lv_obj_invalidate(s_tileview);
+        }
+        kick_refresh_now();
+        return;
+    }
+
+    /* 清理旧退场，仅保留当前面板走 200 ms 原路反向平滑退场，完成后由回调隐藏并交还硬件合成器 */
+    if (s_overlay_closing_view != UI_VIEW_NONE && s_overlay_closing_view != closing) {
+        lv_obj_t *old_p = overlay_panel_by_view(s_overlay_closing_view);
+        overlay_reset_visuals_locked(s_overlay_closing_view);
+        if (old_p) lv_obj_add_flag(old_p, LV_OBJ_FLAG_HIDDEN);
+    }
+    s_overlay_closing_view = closing;
+    lv_anim_delete(panel, anim_set_translate_y_cb);
+    lv_anim_delete(panel, anim_set_opa_cb);
+    int32_t cur_opa = (int32_t)lv_obj_get_style_opa(panel, LV_PART_MAIN);
+    int32_t cur_ty = lv_obj_get_style_translate_y(panel, LV_PART_MAIN);
+
+    if (closing == UI_VIEW_SHORTCUTS || closing == UI_VIEW_CHATS) {
+        int32_t to_ty = (closing == UI_VIEW_SHORTCUTS) ? 136 : -136;
+        lv_anim_t ay;
+        lv_anim_init(&ay);
+        lv_anim_set_var(&ay, panel);
+        lv_anim_set_values(&ay, cur_ty, to_ty);
+        lv_anim_set_duration(&ay, 200);
+        lv_anim_set_path_cb(&ay, lv_anim_path_ease_in);
+        lv_anim_set_exec_cb(&ay, anim_set_translate_y_cb);
+        lv_anim_start(&ay);
+    } else if (closing == UI_VIEW_NOTES && s_notes_card) {
+        lv_anim_delete(s_notes_card, anim_set_translate_y_cb);
+        int32_t c_ty = lv_obj_get_style_translate_y(s_notes_card, LV_PART_MAIN);
+        lv_anim_t ay;
+        lv_anim_init(&ay);
+        lv_anim_set_var(&ay, s_notes_card);
+        lv_anim_set_values(&ay, c_ty, 30);
+        lv_anim_set_duration(&ay, 190);
+        lv_anim_set_path_cb(&ay, lv_anim_path_ease_in);
+        lv_anim_set_exec_cb(&ay, anim_set_translate_y_cb);
+        lv_anim_start(&ay);
+    } else if (closing == UI_VIEW_SLIDE_CONFIRM && s_slide_col) {
+        lv_anim_delete(s_slide_col, anim_set_translate_y_cb);
+        int32_t c_ty = lv_obj_get_style_translate_y(s_slide_col, LV_PART_MAIN);
+        lv_anim_t ay;
+        lv_anim_init(&ay);
+        lv_anim_set_var(&ay, s_slide_col);
+        lv_anim_set_values(&ay, c_ty, 26);
+        lv_anim_set_duration(&ay, 190);
+        lv_anim_set_path_cb(&ay, lv_anim_path_ease_in);
+        lv_anim_set_exec_cb(&ay, anim_set_translate_y_cb);
+        lv_anim_start(&ay);
+    }
+
+    lv_anim_t ao;
+    lv_anim_init(&ao);
+    lv_anim_set_var(&ao, panel);
+    lv_anim_set_values(&ao, cur_opa, 0);
+    lv_anim_set_duration(&ao, 200);
+    lv_anim_set_path_cb(&ao, lv_anim_path_ease_in);
+    lv_anim_set_exec_cb(&ao, anim_set_opa_cb);
+    lv_anim_set_completed_cb(&ao, overlay_close_done_cb);
+    lv_anim_start(&ao);
+
     update_page_indicators_locked(s_active_page_idx);
     sync_island_visibility_locked();
-    if (s_tileview) {
-        lv_obj_invalidate(s_tileview);
-    }
     kick_refresh_now();
+}
+
+static void close_overlay_view_locked(void) {
+    close_overlay_view_ex_locked(true);
 }
 
 
@@ -4581,6 +5831,7 @@ static void build_top_overlays(const botbod_round_layout_t *layout) {
     s_status_dot = make_dot(s_top_pill, 8, ui_accent());
     s_top_pill_label = make_label(s_top_pill, "BotBod", font_16(), UI_COL_TEXT);
     lv_label_set_long_mode(s_top_pill_label, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_height(s_top_pill_label, 22);
     lv_obj_set_style_max_width(s_top_pill_label, 206, 0);
 
     /* 4. 高危审批模态弹窗浮层（r=34 精确匹配硬件合成器查表 + 452px 外圈倒计时弧） */
@@ -4729,17 +5980,16 @@ static void localize_approval_option(const char *raw, int idx, int total, bool e
             return;
         }
     }
-    /* 清理旧式按键后缀如 " [BOOT]" / " [PWR]" 让触摸按钮文案更纯净 */
+    /* 清理旧式按键后缀如 " [BOOT]" / " [PWR]" 让触摸按钮文案更纯净，并严守 UTF-8 码点边界 */
     const char *brk = strstr(raw, " [");
     if (brk && brk > raw) {
-        size_t n = (size_t)(brk - raw);
-        if (n >= cap) n = cap - 1;
-        memcpy(out, raw, n);
-        out[n] = '\0';
+        size_t prefix_len = (size_t)(brk - raw);
+        size_t limit_cap = (prefix_len + 1u < cap) ? (prefix_len + 1u) : cap;
+        (void)ui_sanitize_display_text(out, limit_cap, raw, false, false);
         return;
     }
     (void)total;
-    snprintf(out, cap, "%s", raw);
+    (void)ui_sanitize_display_text(out, cap, raw, false, true);
 }
 
 static void render_approval_card_locked(const botbod_ui_approval_item_t *item, int64_t remain_s) {
@@ -4806,7 +6056,7 @@ static void render_approval_card_locked(const botbod_ui_approval_item_t *item, i
 
     /* 摘要说明 */
     if (item->summary[0] != '\0') {
-        char sum_buf[256];
+        char sum_buf[288];
         format_cjk_kinsoku_wrap(item->summary, font_16(), 266, sum_buf, sizeof(sum_buf));
         lv_obj_t *slbl = make_label(s_approval_card, sum_buf, font_16(), UI_COL_SUBTEXT);
         lv_obj_set_width(slbl, lv_pct(100));
@@ -4873,6 +6123,7 @@ static void render_approval_card_locked(const botbod_ui_approval_item_t *item, i
         lv_obj_t *blbl = make_label(btn, opt_txt, compact ? font_16() : font_18(), fg);
         lv_label_set_long_mode(blbl, LV_LABEL_LONG_MODE_DOTS);
         lv_obj_set_style_max_width(blbl, (opt_n == 4) ? 116 : 220, 0);
+        lv_obj_set_style_max_height(blbl, compact ? 22 : 26, 0);
         lv_obj_center(blbl);
         lv_obj_add_event_cb(btn, on_approval_touch_cb, LV_EVENT_PRESSED, (void *)(intptr_t)i);
         lv_obj_add_event_cb(btn, on_approval_touch_cb, LV_EVENT_PRESSING, (void *)(intptr_t)i);
@@ -5040,7 +6291,8 @@ static void ui_menu_frame_timer_cb(lv_timer_t *timer) {
         }
     }
 
-    if (s_active_overlay_view != UI_VIEW_NONE) {
+    if (s_active_overlay_view != UI_VIEW_NONE || s_overlay_closing_view != UI_VIEW_NONE ||
+        s_hw_trans_active) {
         return;
     }
 
@@ -5053,8 +6305,10 @@ static void ui_menu_frame_timer_cb(lv_timer_t *timer) {
 
     bool overlay_open = (s_overlay && !lv_obj_has_flag(s_overlay, LV_OBJ_FLAG_HIDDEN)) ||
                         (s_trial_overlay && !lv_obj_has_flag(s_trial_overlay, LV_OBJ_FLAG_HIDDEN));
-    /* 浅冰白回复卡激活态由顶部主题微光条承载 60 FPS 实时声波电平律动，右上角声波自动避让零压盖 */
-    bool arc_changed = voice_arc_step_locked(now_ms, !overlay_open && !s_reply_card_mode);
+    /* 双向错峰防撞：回复卡淡入前等声波 85ms 速退，重新按启语音时声波也等回复卡 100ms 速退清零后再柔和淡入 */
+    bool sub_blocking_arc = s_reply_card_mode || (s_sub_render_card_mode && s_sub_opa > 0u);
+    bool arc_changed = voice_arc_step_locked(now_ms, !overlay_open && !sub_blocking_arc);
+    bool compose_anim_changed = !overlay_open && step_home_compose_anim_locked(now_ms);
     if (!overlay_open && s_reply_card_mode) {
         float rl = botbod_board_get_audio_level();
         if (s_bench_mode == BENCH_VOICE) {
@@ -5111,9 +6365,9 @@ static void ui_menu_frame_timer_cb(lv_timer_t *timer) {
         s_canvas_blend_w32 = new_blend_w32;
         if (new_off_q8 != s_last_canvas_offset_y_q8) {
             s_last_canvas_offset_y_q8 = new_off_q8;
-            if (!s_reply_card_mode && !s_thinking_auto_shown) {
-                lv_obj_align(s_canvas, LV_ALIGN_CENTER, 0, ui_round_q8_to_px(new_off_q8));
-            }
+#ifndef ESP_PLATFORM
+            sync_home_canvas_pos_locked();
+#endif
             full_redraw = true;
         }
         need_present = true;
@@ -5141,9 +6395,7 @@ static void ui_menu_frame_timer_cb(lv_timer_t *timer) {
             &off_q8, dirty_rects, 8, &full_redraw);
         if (off_q8 != s_last_canvas_offset_y_q8) {
             s_last_canvas_offset_y_q8 = off_q8;
-            if (!s_reply_card_mode && !s_thinking_auto_shown) {
-                lv_obj_align(s_canvas, LV_ALIGN_CENTER, 0, ui_round_q8_to_px(off_q8));
-            }
+            sync_home_canvas_pos_locked();
             full_redraw = true;
         }
         if (n > 0 || full_redraw) {
@@ -5167,16 +6419,37 @@ static void ui_menu_frame_timer_cb(lv_timer_t *timer) {
         if (y1 >= (int32_t)s_canvas_h) y1 = (int32_t)s_canvas_h - 1;
     }
 
-    /* 后台 60 FPS 精灵工作线程运转期间，声波与顶栏微光律动严格搭乘精灵主帧一起发射，杜绝空档发小条抢占 TE 致帧率腰斩 */
-    bool allow_arc_solo = true;
-    if (!need_present && !s_comp_home_force_full && botbod_avatar_is_worker_running() &&
-        s_last_worker_frame_ms > 0 && now_ms >= s_last_worker_frame_ms &&
-        (now_ms - s_last_worker_frame_ms) < 28ULL) {
-        allow_arc_solo = false;
+    /* 精灵构图垂直平滑过渡期间：合并旧位移活跃包络与新位移活跃包络，彻底清零上下沿拖尾且避免无谓整屏刷新 */
+    bool shift_moved = (s_home_shift_y != s_home_shift_prev_y);
+    if (shift_moved) {
+        int32_t by0 = 0, by1 = (int32_t)s_canvas_h - 1;
+        if (!botbod_avatar_get_active_y_bounds(&by0, &by1)) {
+            by0 = 0;
+            by1 = (int32_t)s_canvas_h - 1;
+        }
+        int32_t min_s = (s_home_shift_y < s_home_shift_prev_y) ? s_home_shift_y : s_home_shift_prev_y;
+        int32_t max_s = (s_home_shift_y > s_home_shift_prev_y) ? s_home_shift_y : s_home_shift_prev_y;
+        int32_t sy0 = by0 + min_s - 2;
+        int32_t sy1 = by1 + max_s + 2;
+        if (sy0 < 0) sy0 = 0;
+        if (sy1 >= (int32_t)s_canvas_h) sy1 = (int32_t)s_canvas_h - 1;
+        if (sy0 < y0) y0 = sy0;
+        if (sy1 > y1) y1 = sy1;
     }
 
-    if (need_present || (arc_changed && allow_arc_solo) || s_comp_home_force_full) {
-        if (need_present && y0 <= y1) {
+    /* 后台 60 FPS 精灵工作线程稳定出帧期间（<28ms），构图平移/淡入淡出/声波统一搭乘精灵主帧锁相合发，
+     * 严防单 TE 周期内抢发双帧撞扫描线导致撕裂；线程静置或主机仿真时立即独发保持 60 FPS 丝滑 */
+    bool allow_aux_solo = true;
+    if (!need_present && !s_comp_home_force_full &&
+        botbod_avatar_is_worker_running() &&
+        s_last_worker_frame_ms > 0 && now_ms >= s_last_worker_frame_ms &&
+        (now_ms - s_last_worker_frame_ms) < 28ULL) {
+        allow_aux_solo = false;
+    }
+
+    if (need_present || ((compose_anim_changed || shift_moved || arc_changed) && allow_aux_solo) ||
+        s_comp_home_force_full) {
+        if ((need_present || shift_moved) && y0 <= y1) {
             if (!s_comp_home_avatar_dirty || y0 < s_comp_home_y0) s_comp_home_y0 = y0;
             if (!s_comp_home_avatar_dirty || y1 > s_comp_home_y1) s_comp_home_y1 = y1;
             s_comp_home_avatar_dirty = true;
@@ -5228,9 +6501,9 @@ void botbod_ui_menu_init(uint16_t *front_canvas_buf, uint16_t w, uint16_t h) {
 
     botbod_round_layout_t layout;
     botbod_ui_compute_round_layout(w, h, &layout);
-    /* 304 px 圆屏弦宽零裁切安全宽（居中偏移 81 px），与 466 px 纯圆屏上下圆弧数学严丝合缝 */
-    s_comp_list_w = 304;
-    s_comp_list_x0 = ((int32_t)w - s_comp_list_w) / 2;
+    /* 306 px 偶对称圆屏安全宽（466 屏下精确居中 x0=80 偶数，与硬件合成器 dst_x0&~1 零偏差绝不跳动） */
+    s_comp_list_w = 306;
+    s_comp_list_x0 = (((int32_t)w - s_comp_list_w) / 2) & ~1;
 
     lv_obj_t *scr = lv_screen_active();
     lv_obj_remove_style_all(scr);
@@ -5295,7 +6568,7 @@ void botbod_ui_menu_init(uint16_t *front_canvas_buf, uint16_t w, uint16_t h) {
 void botbod_ui_menu_set_subtitle(const char *text) {
     sub_lock();
     if (text && text[0] != '\0') {
-        snprintf(s_pending_subtitle, sizeof(s_pending_subtitle), "%s", text);
+        (void)ui_sanitize_display_text(s_pending_subtitle, sizeof(s_pending_subtitle), text, true, true);
     } else {
         s_pending_subtitle[0] = '\0';
     }
@@ -5307,12 +6580,16 @@ void botbod_ui_menu_record_chat(bool is_user, const char *text) {
     if (!text || !text[0]) {
         return;
     }
+    char clean[256];
+    if (ui_sanitize_display_text(clean, sizeof(clean), text, true, true) == 0u) {
+        return;
+    }
     sub_lock();
     if (s_chat_hist) {
         /* 避免连续完全重复刷入历史记录 */
         if (s_chat_hist_count > 0 &&
             s_chat_hist[s_chat_hist_count - 1].is_user == is_user &&
-            strcmp(s_chat_hist[s_chat_hist_count - 1].text, text) == 0) {
+            strcmp(s_chat_hist[s_chat_hist_count - 1].text, clean) == 0) {
             sub_unlock();
             return;
         }
@@ -5322,8 +6599,8 @@ void botbod_ui_menu_record_chat(bool is_user, const char *text) {
             s_chat_hist_count = BOTBOD_CHAT_HIST_CAP - 1;
         }
         s_chat_hist[s_chat_hist_count].is_user = is_user;
-        snprintf(s_chat_hist[s_chat_hist_count].text,
-                 sizeof(s_chat_hist[s_chat_hist_count].text), "%s", text);
+        (void)botbod_utf8_copy(s_chat_hist[s_chat_hist_count].text,
+                               sizeof(s_chat_hist[s_chat_hist_count].text), clean);
         s_chat_hist_count++;
         s_chat_hist_rev++;
     }
@@ -5376,7 +6653,10 @@ static void refresh_device_info_locked(uint64_t now_ms) {
     if (wifi_ok) {
         snprintf(wifi_str, sizeof(wifi_str), "%s", en ? "Connected" : "已连接");
     } else if (softap_on) {
-        snprintf(wifi_str, sizeof(wifi_str), "%s · 192.168.4.1", botbod_softap_get_ssid());
+        char safe_ssid[40];
+        ui_sanitize_display_text(safe_ssid, sizeof(safe_ssid), botbod_softap_get_ssid(), false, false);
+        snprintf(wifi_str, sizeof(wifi_str), "%s · 192.168.4.1", safe_ssid);
+        botbod_utf8_trim_tail_inplace(wifi_str, sizeof(wifi_str));
     } else {
         snprintf(wifi_str, sizeof(wifi_str), "%s", en ? "Offline" : "未连接");
     }
@@ -5398,19 +6678,25 @@ static void refresh_device_info_locked(uint64_t now_ms) {
     }
     snprintf(s_last_info_sig, sizeof(s_last_info_sig), "%s", sig);
 
+    char safe_node[BOTBOD_NODE_ID_MAX + 1] = "";
+    char safe_url[BOTBOD_HUB_URL_MAX] = "";
+    ui_sanitize_display_text(safe_node, sizeof(safe_node), (node_id && node_id[0]) ? node_id : "-", false, false);
+    ui_sanitize_display_text(safe_url, sizeof(safe_url),
+                             hub_url[0] ? hub_url : (softap_on ? "http://192.168.4.1" : "-"), false, false);
+
     /* 同步 Page 2 状态卡 */
     if (s_info_v_wifi) lv_label_set_text(s_info_v_wifi, wifi_str);
     if (s_info_v_hub) lv_label_set_text(s_info_v_hub, hub_str);
     if (s_info_dot_hub) lv_obj_set_style_bg_color(s_info_dot_hub, lv_color_hex(hub_dot_col), 0);
-    if (s_info_v_node) lv_label_set_text(s_info_v_node, (node_id && node_id[0]) ? node_id : "-");
-    if (s_info_v_url) lv_label_set_text(s_info_v_url, hub_url[0] ? hub_url : (softap_on ? "http://192.168.4.1" : "-"));
+    if (s_info_v_node) lv_label_set_text(s_info_v_node, safe_node[0] ? safe_node : "-");
+    if (s_info_v_url) lv_label_set_text(s_info_v_url, safe_url[0] ? safe_url : "-");
     if (s_info_v_fw) lv_label_set_text(s_info_v_fw, fw_str);
 
     /* 同步二级连接子页与设备子页 */
     if (s_lbl_conn_wifi_v) lv_label_set_text(s_lbl_conn_wifi_v, wifi_str);
     if (s_lbl_conn_hub_v) lv_label_set_text(s_lbl_conn_hub_v, hub_str);
-    if (s_lbl_conn_url_v) lv_label_set_text(s_lbl_conn_url_v, hub_url[0] ? hub_url : (softap_on ? "192.168.4.1" : "-"));
-    if (s_lbl_conn_node_v) lv_label_set_text(s_lbl_conn_node_v, (node_id && node_id[0]) ? node_id : "-");
+    if (s_lbl_conn_url_v) lv_label_set_text(s_lbl_conn_url_v, hub_url[0] ? safe_url : (softap_on ? "192.168.4.1" : "-"));
+    if (s_lbl_conn_node_v) lv_label_set_text(s_lbl_conn_node_v, safe_node[0] ? safe_node : "-");
     if (s_lbl_dev_fw_v) lv_label_set_text(s_lbl_dev_fw_v, fw_str);
 
     /* 同步快捷面板 Wi-Fi 图标 */
@@ -5478,10 +6764,10 @@ void botbod_ui_menu_tick(uint64_t now_ms, bool asleep) {
 
     /* 5. 消费跨线程字幕 / 回复文本（自动按浅冰白回复卡展示，清空时恢复纯净精灵） */
     bool has_sub_update = false;
-    char sub_copy[192] = "";
+    char sub_copy[256] = "";
     sub_lock();
     if (s_subtitle_dirty) {
-        snprintf(sub_copy, sizeof(sub_copy), "%s", s_pending_subtitle);
+        (void)botbod_utf8_copy(sub_copy, sizeof(sub_copy), s_pending_subtitle);
         s_subtitle_dirty = false;
         has_sub_update = true;
     }
@@ -5503,6 +6789,11 @@ void botbod_ui_menu_tick(uint64_t now_ms, bool asleep) {
     /* 6. P2-3 思考态自动底部无框纯白短词 & P1-2 右上角贴边主题色声波双胶囊状态驱动 */
     uint8_t cur_mood = botbod_app_get_mood();
     bool is_talking_now = botbod_app_is_talking();
+    if (s_prev_talking_state && !is_talking_now) {
+        s_talk_ended_ms = now_ms;
+    }
+    s_prev_talking_state = is_talking_now;
+
     if (s_voice_arc_force_muted ||
         ((is_talking_now || cur_mood == 1u) && botbod_board_get_mic_gain() == 0) ||
         (cur_mood == 3u && !botbod_board_get_speaker_enabled())) {
@@ -5515,15 +6806,39 @@ void botbod_ui_menu_tick(uint64_t now_ms, bool asleep) {
         s_voice_arc_target_mode = BOTBOD_VOICE_ARC_MODE_NONE;
     }
 
-    if (cur_mood == 2u && !is_talking_now && !s_reply_card_mode &&
-        atomic_load(&s_on_home_page) && s_active_overlay_view == UI_VIEW_NONE) {
-        if (!s_thinking_auto_shown) {
-            s_thinking_auto_shown = true;
-            apply_home_subtitle_presentation_locked(ui_is_en() ? "Thinking..." : "思考中...", false);
-            s_sub_auto_hide_ms = 0;
-        }
-    } else if (s_thinking_auto_shown && (cur_mood != 2u || is_talking_now)) {
+    if (is_talking_now && s_reply_card_mode) {
+        /* 再次开启语音监听时自动平滑淡出旧回复卡并让精灵柔顺回中，绝不遮挡声波双胶囊 */
+        s_thinking_wait_start_ms = 0;
         hide_reply_card_locked();
+    } else if (cur_mood == 2u && !is_talking_now && !s_reply_card_mode && !s_sub_hiding &&
+               atomic_load(&s_on_home_page) && s_active_overlay_view == UI_VIEW_NONE &&
+               s_overlay_closing_view == UI_VIEW_NONE && !s_hw_trans_active) {
+        if (!s_thinking_auto_shown) {
+            /* 刚结束语音按停进入思考态时增加 130ms 防抖并等右上角声波淡出过半：
+             * 若空录秒回待机则精灵原地稳住绝不上下抽搐；正常思考则顺着声波退去优雅上浮 -34px */
+            bool just_ended_talk = (s_talk_ended_ms > 0 && now_ms >= s_talk_ended_ms &&
+                                    (now_ms - s_talk_ended_ms) < 500ULL);
+            bool ready_for_thinking = true;
+            if (just_ended_talk) {
+                if (s_thinking_wait_start_ms == 0) {
+                    s_thinking_wait_start_ms = now_ms;
+                }
+                if ((now_ms - s_thinking_wait_start_ms) < 130ULL || s_voice_arc_opa > 96u) {
+                    ready_for_thinking = false;
+                }
+            }
+            if (ready_for_thinking) {
+                s_thinking_wait_start_ms = 0;
+                s_thinking_auto_shown = true;
+                apply_home_subtitle_presentation_locked(ui_is_en() ? "Thinking..." : "思考中...", false);
+                s_sub_auto_hide_ms = 0;
+            }
+        }
+    } else {
+        s_thinking_wait_start_ms = 0;
+        if (s_thinking_auto_shown && (cur_mood != 2u || is_talking_now)) {
+            hide_reply_card_locked();
+        }
     }
 
     /* 7. P0-6 修复 4 秒二次轻点确认超时复原（严禁跳回旧版 Reboot Device / Unpair 文案） */
@@ -5560,9 +6875,11 @@ void botbod_ui_menu_tick(uint64_t now_ms, bool asleep) {
     char active_bname[BOTBOD_DISPLAY_NAME_MAX + 1] = "";
     botbod_ui_get_active_bot(active_bid, sizeof(active_bid), active_bname, sizeof(active_bname));
     if (strcmp(active_bid, s_seen_active_bot) != 0) {
-        snprintf(s_seen_active_bot, sizeof(s_seen_active_bot), "%s", active_bid);
-        snprintf(s_island_normal_text, sizeof(s_island_normal_text), "%s",
-                 active_bname[0] ? active_bname : "BotBod");
+        (void)botbod_utf8_copy(s_seen_active_bot, sizeof(s_seen_active_bot), active_bid);
+        char clean_bname[BOTBOD_DISPLAY_NAME_MAX + 1] = "";
+        ui_sanitize_display_text(clean_bname, sizeof(clean_bname), active_bname, false, true);
+        (void)botbod_utf8_copy(s_island_normal_text, sizeof(s_island_normal_text),
+                               clean_bname[0] ? clean_bname : "BotBod");
         uint32_t acc = ui_accent();
         for (size_t i = 0; i < s_bot_btn_count; ++i) {
             char bid[BOTBOD_BOT_ID_MAX + 1] = "";
@@ -5586,7 +6903,12 @@ void botbod_ui_menu_tick(uint64_t now_ms, bool asleep) {
     if (s_ui_tick_snap->toast_seq != s_seen_toast_seq) {
         s_seen_toast_seq = s_ui_tick_snap->toast_seq;
         if (s_ui_tick_snap->toast_text[0] != '\0') {
-            show_toast_animated(s_ui_tick_snap->toast_text, ui_accent(), now_ms);
+            char toast_clean[BOTBOD_DISPLAY_NAME_MAX + 32];
+            ui_sanitize_display_text(toast_clean, sizeof(toast_clean),
+                                     s_ui_tick_snap->toast_text, false, true);
+            if (toast_clean[0] != '\0') {
+                show_toast_animated(toast_clean, ui_accent(), now_ms);
+            }
         }
     }
     if (s_toast_visible && s_toast_hide_ms > 0 && now_ms >= s_toast_hide_ms && !s_pill_anim_hiding) {
@@ -5609,11 +6931,17 @@ void botbod_ui_menu_tick(uint64_t now_ms, bool asleep) {
             s_seen_remain_s = remain_s;
             s_approval_relocalize_pending = false;
 
-            if (s_active_overlay_view != UI_VIEW_NONE) {
-                close_overlay_view_locked();
+            if (s_active_overlay_view != UI_VIEW_NONE || s_overlay_closing_view != UI_VIEW_NONE ||
+                s_hw_trans_active) {
+                close_overlay_view_ex_locked(false);
             }
-            if (s_reply_card_mode || s_thinking_auto_shown) {
-                hide_reply_card_locked();
+            if (s_reply_card_mode || s_thinking_auto_shown || s_sub_hiding) {
+                /* 保留当前精灵构图位移拍入弹窗压暗背景（退场后再平滑归零），彻底消除审批弹入瞬间精灵 1 帧硬跳 */
+                if (s_comp_buf_a && s_comp_buf_b && s_active_page_idx == 0) {
+                    clear_reply_card_keep_shift_locked();
+                } else {
+                    hide_reply_card_ex_locked(true);
+                }
             }
             render_approval_card_locked(ap, remain_s);
             if (s_overlay) {
@@ -5644,12 +6972,8 @@ void botbod_ui_menu_tick(uint64_t now_ms, bool asleep) {
     } else if (s_seen_approval_id[0] != '\0') {
         s_seen_approval_id[0] = '\0';
         s_seen_remain_s = -1;
-        stop_modal_anim_locked(false);
-        if (s_overlay) lv_obj_add_flag(s_overlay, LV_OBJ_FLAG_HIDDEN);
         botbod_avatar_set_approval(false);
-        s_comp_home_force_full = true;
-        update_on_home_atomic_locked();
-        if (lv_screen_active()) lv_obj_invalidate(lv_screen_active());
+        animate_modal_pop_out(s_overlay, s_approval_card, false);
     }
 
     /* 11. 80 MHz 试运行倒计时弹窗（15 秒未确认自动安全回退 40 MHz） */
@@ -5677,9 +7001,7 @@ void botbod_ui_menu_tick(uint64_t now_ms, bool asleep) {
         }
         if (rem_ms <= 0 && !s_trial_reverted) {
             s_trial_reverted = true;
-            stop_modal_anim_locked(false);
-            lv_obj_add_flag(s_trial_overlay, LV_OBJ_FLAG_HIDDEN);
-            update_on_home_atomic_locked();
+            animate_modal_pop_out(s_trial_overlay, s_trial_card, false);
             /* botbod_disp_revert_40mhz 内部已触发异步安全重启，避免重复调用 */
             botbod_disp_revert_40mhz();
         }
@@ -5689,11 +7011,12 @@ void botbod_ui_menu_tick(uint64_t now_ms, bool asleep) {
 /* ---------------- 仿真器与自动化测试专用受控调试接口 ---------------- */
 
 void botbod_ui_menu_debug_goto_page(int page_index, bool animated) {
-    if (s_active_overlay_view != UI_VIEW_NONE) {
-        close_overlay_view_locked();
+    stop_hw_transition_locked(false);
+    if (s_active_overlay_view != UI_VIEW_NONE || s_overlay_closing_view != UI_VIEW_NONE) {
+        close_overlay_view_ex_locked(false);
     }
     if (page_index == 1) {
-        set_settings_subpage_locked(SETTINGS_SUB_ROOT);
+        set_settings_subpage_ex_locked(SETTINGS_SUB_ROOT, false);
     }
     goto_page_index(page_index, animated ? LV_ANIM_ON : LV_ANIM_OFF);
 }
@@ -5730,56 +7053,56 @@ void botbod_ui_menu_debug_open_view(const char *view_name) {
     }
     s_voice_arc_force_muted = false;
     if (strcmp(view_name, "home") == 0) {
-        close_overlay_view_locked();
-        hide_reply_card_locked();
+        close_overlay_view_ex_locked(false);
+        hide_reply_card_ex_locked(true);
         goto_page_index(0, LV_ANIM_OFF);
     } else if (strcmp(view_name, "shortcuts") == 0) {
         goto_page_index(0, LV_ANIM_OFF);
-        open_overlay_view_locked(UI_VIEW_SHORTCUTS);
+        open_overlay_view_ex_locked(UI_VIEW_SHORTCUTS, false);
     } else if (strcmp(view_name, "chats") == 0) {
         goto_page_index(0, LV_ANIM_OFF);
-        open_overlay_view_locked(UI_VIEW_CHATS);
+        open_overlay_view_ex_locked(UI_VIEW_CHATS, false);
     } else if (strcmp(view_name, "notes") == 0) {
         s_notes_recording = false;
         s_notes_elapsed_sec = 0;
-        open_overlay_view_locked(UI_VIEW_NOTES);
+        open_overlay_view_ex_locked(UI_VIEW_NOTES, false);
     } else if (strcmp(view_name, "notes_rec") == 0) {
         s_notes_recording = true;
         s_notes_start_ms = (uint64_t)(esp_timer_get_time() / 1000LL) - 74000ULL;
         s_notes_elapsed_sec = 74;
-        open_overlay_view_locked(UI_VIEW_NOTES);
+        open_overlay_view_ex_locked(UI_VIEW_NOTES, false);
     } else if (strcmp(view_name, "slide_reboot") == 0) {
-        open_slide_confirm_locked(false);
+        open_slide_confirm_ex_locked(false, false);
     } else if (strcmp(view_name, "slide_reset") == 0) {
-        open_slide_confirm_locked(true);
+        open_slide_confirm_ex_locked(true, false);
     } else if (strcmp(view_name, "settings_root") == 0) {
-        close_overlay_view_locked();
+        close_overlay_view_ex_locked(false);
         goto_page_index(1, LV_ANIM_OFF);
-        set_settings_subpage_locked(SETTINGS_SUB_ROOT);
+        set_settings_subpage_ex_locked(SETTINGS_SUB_ROOT, false);
     } else if (strcmp(view_name, "settings_conn") == 0) {
-        close_overlay_view_locked();
+        close_overlay_view_ex_locked(false);
         goto_page_index(1, LV_ANIM_OFF);
-        set_settings_subpage_locked(SETTINGS_SUB_CONN);
+        set_settings_subpage_ex_locked(SETTINGS_SUB_CONN, false);
     } else if (strcmp(view_name, "settings_display") == 0) {
-        close_overlay_view_locked();
+        close_overlay_view_ex_locked(false);
         goto_page_index(1, LV_ANIM_OFF);
-        set_settings_subpage_locked(SETTINGS_SUB_DISPLAY);
+        set_settings_subpage_ex_locked(SETTINGS_SUB_DISPLAY, false);
     } else if (strcmp(view_name, "settings_personal") == 0) {
-        close_overlay_view_locked();
+        close_overlay_view_ex_locked(false);
         goto_page_index(1, LV_ANIM_OFF);
-        set_settings_subpage_locked(SETTINGS_SUB_PERSONAL);
+        set_settings_subpage_ex_locked(SETTINGS_SUB_PERSONAL, false);
     } else if (strcmp(view_name, "settings_device") == 0) {
-        close_overlay_view_locked();
+        close_overlay_view_ex_locked(false);
         goto_page_index(1, LV_ANIM_OFF);
-        set_settings_subpage_locked(SETTINGS_SUB_DEVICE);
+        set_settings_subpage_ex_locked(SETTINGS_SUB_DEVICE, false);
     } else if (strcmp(view_name, "voice_muted") == 0) {
-        close_overlay_view_locked();
-        hide_reply_card_locked();
+        close_overlay_view_ex_locked(false);
+        hide_reply_card_ex_locked(true);
         goto_page_index(0, LV_ANIM_OFF);
         s_voice_arc_force_muted = true;
     } else if (strcmp(view_name, "thinking") == 0) {
-        close_overlay_view_locked();
-        hide_reply_card_locked();
+        close_overlay_view_ex_locked(false);
+        hide_reply_card_ex_locked(true);
         goto_page_index(0, LV_ANIM_OFF);
         s_thinking_auto_shown = true;
         apply_home_subtitle_presentation_locked(ui_is_en() ? "Thinking..." : "思考中...", false);
@@ -5802,11 +7125,10 @@ static void stop_bench_locked(void) {
     s_tile_scrolling = false;
     botbod_disp_set_comp_pill_overlay(NULL, 0, 0, 0, 0);
     botbod_avatar_set_bench_active(false);
-    hide_reply_card_locked();
+    hide_reply_card_ex_locked(true);
     if (done_mode == BENCH_MODAL) {
         botbod_ui_core_reset();
-        stop_modal_anim_locked(false);
-        if (s_overlay) lv_obj_add_flag(s_overlay, LV_OBJ_FLAG_HIDDEN);
+        animate_modal_pop_out(s_overlay, s_approval_card, true);
     } else if (done_mode == BENCH_VOICE) {
         botbod_app_set_mood(0u);
         voice_arc_release_locked();
@@ -5818,7 +7140,7 @@ static void stop_bench_locked(void) {
             botbod_avatar_set_pack(s_bench_prev_pack);
         }
     }
-    set_settings_subpage_locked(SETTINGS_SUB_ROOT);
+    set_settings_subpage_ex_locked(SETTINGS_SUB_ROOT, false);
     goto_page_index(0, LV_ANIM_OFF);
     s_comp_home_force_full = true;
     if (lv_screen_active()) lv_obj_invalidate(lv_screen_active());
@@ -5951,18 +7273,18 @@ bool botbod_ui_menu_start_bench(const char *scene) {
         lv_timer_delete(s_bench_timer);
         s_bench_timer = NULL;
     }
-    if (s_active_overlay_view != UI_VIEW_NONE) {
-        close_overlay_view_locked();
+    stop_hw_transition_locked(false);
+    if (s_active_overlay_view != UI_VIEW_NONE || s_overlay_closing_view != UI_VIEW_NONE) {
+        close_overlay_view_ex_locked(false);
     }
     if (s_bench_mode == BENCH_MODAL || (s_overlay && !lv_obj_has_flag(s_overlay, LV_OBJ_FLAG_HIDDEN))) {
         botbod_ui_core_reset();
-        stop_modal_anim_locked(false);
         s_seen_approval_id[0] = '\0';
         s_seen_remain_s = -1;
-        if (s_overlay) lv_obj_add_flag(s_overlay, LV_OBJ_FLAG_HIDDEN);
+        animate_modal_pop_out(s_overlay, s_approval_card, true);
         botbod_avatar_set_approval(false);
     }
-    hide_reply_card_locked();
+    hide_reply_card_ex_locked(true);
     s_comp_mode = COMP_NONE;
     s_tile_scrolling = false;
     s_bench_mode = mode;
@@ -5979,7 +7301,7 @@ bool botbod_ui_menu_start_bench(const char *scene) {
     if (mode == BENCH_LIST || mode == BENCH_SLIDER) {
         /* 切入二级显示与声音长列表子页，既有充足滚动行程又有亮度滑块 */
         goto_page_index(1, LV_ANIM_OFF);
-        set_settings_subpage_locked(SETTINGS_SUB_DISPLAY);
+        set_settings_subpage_ex_locked(SETTINGS_SUB_DISPLAY, false);
         s_comp_snap_settings_dirty = true;
     } else if (mode == BENCH_SWIPE) {
         goto_page_index(0, LV_ANIM_OFF);
@@ -5987,9 +7309,8 @@ bool botbod_ui_menu_start_bench(const char *scene) {
         s_comp_snap_bots_dirty = true;
     } else {
         goto_page_index(0, LV_ANIM_OFF);
-        if (mode == BENCH_EXPR) {
-            botbod_avatar_set_demo_mode(true);
-        } else if (mode == BENCH_PIXEL) {
+        botbod_avatar_set_demo_mode(mode == BENCH_EXPR ? true : s_bench_prev_demo);
+        if (mode == BENCH_PIXEL) {
             botbod_avatar_set_pack("botbod-pixel");
         } else if (mode == BENCH_BOD3D) {
             botbod_avatar_set_pack("starling-fluff");
