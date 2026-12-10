@@ -324,8 +324,14 @@ static uint32_t s_qspi_mhz = 80u;
 static bool s_trial_80mhz = false;
 static unsigned s_restart_req_count = 0u;
 static int32_t s_last_compose_shift_y = 0;
+static uint32_t s_compose_shift_steps = 0u;
+static int32_t s_compose_shift_max_jump = 0;
+static uint8_t s_last_sub_opa = 255u;
+static bool s_sub_opa_saw_mid = false;
 static bool s_last_reply_chrome_vis = false;
 static uint8_t s_last_reply_audio_q8 = 0u;
+static uint8_t s_last_reply_chrome_opa = 255u;
+static uint8_t s_last_voice_arc_opa = 0u;
 
 static const char *const k_node_id = "bb-175c-a1b2c3";
 static const char *const k_fw_version = UI_SIM_FW_VERSION;
@@ -1398,6 +1404,21 @@ bool botbod_disp_present_home(const void *avatar_buf, int32_t offset_y,
     return false;
 }
 
+bool botbod_disp_present_bg_pill(const void *bg_buf,
+                                 int32_t req_y0, int32_t req_y1,
+                                 const void *pill_buf, int32_t pill_x, int32_t pill_y,
+                                 int32_t pill_w, int32_t pill_h) {
+    (void)bg_buf;
+    (void)req_y0;
+    (void)req_y1;
+    (void)pill_buf;
+    (void)pill_x;
+    (void)pill_y;
+    (void)pill_w;
+    (void)pill_h;
+    return false;
+}
+
 bool botbod_disp_present_modal(const void *bg_buf, const void *card_buf,
                                int32_t card_x, int32_t card_y,
                                int32_t card_w, int32_t card_h,
@@ -1412,6 +1433,35 @@ bool botbod_disp_present_modal(const void *bg_buf, const void *card_buf,
     (void)card_radius;
     (void)req_y0;
     (void)req_y1;
+    return false;
+}
+
+bool botbod_disp_present_modal_ex(const void *bg_buf, const void *card_buf,
+                                  int32_t card_x, int32_t card_y,
+                                  int32_t card_w, int32_t card_h,
+                                  int32_t card_radius,
+                                  uint8_t card_opa, uint8_t bg_dim_q8,
+                                  int32_t req_y0, int32_t req_y1) {
+    (void)bg_buf;
+    (void)card_buf;
+    (void)card_x;
+    (void)card_y;
+    (void)card_w;
+    (void)card_h;
+    (void)card_radius;
+    (void)card_opa;
+    (void)bg_dim_q8;
+    (void)req_y0;
+    (void)req_y1;
+    return false;
+}
+
+bool botbod_disp_present_transition(const void *from_buf, const void *to_buf,
+                                    int kind, uint8_t prog_q8) {
+    (void)from_buf;
+    (void)to_buf;
+    (void)kind;
+    (void)prog_q8;
     return false;
 }
 
@@ -1458,7 +1508,7 @@ void botbod_disp_set_home_voice_arc(const void *argb8888,
     (void)y;
     (void)w;
     (void)h;
-    (void)opa;
+    s_last_voice_arc_opa = opa;
     (void)row_x0;
     (void)row_x1;
 }
@@ -1471,13 +1521,32 @@ void botbod_disp_set_home_sub_mode(uint8_t mode) {
     (void)mode;
 }
 
+void botbod_disp_set_home_sub_opa(uint8_t opa) {
+    s_last_sub_opa = opa;
+    if (opa > 0u && opa < 255u) {
+        s_sub_opa_saw_mid = true;
+    }
+}
+
 void botbod_disp_set_home_compose_shift(int32_t shift_y) {
+    int32_t diff = shift_y - s_last_compose_shift_y;
+    if (diff < 0) diff = -diff;
+    if (diff > 0) {
+        s_compose_shift_steps++;
+        if (diff > s_compose_shift_max_jump) {
+            s_compose_shift_max_jump = diff;
+        }
+    }
     s_last_compose_shift_y = shift_y;
 }
 
 void botbod_disp_set_home_reply_chrome(bool visible, uint8_t audio_lvl_q8) {
     s_last_reply_chrome_vis = visible;
     s_last_reply_audio_q8 = audio_lvl_q8;
+}
+
+void botbod_disp_set_home_reply_chrome_opa(uint8_t opa) {
+    s_last_reply_chrome_opa = opa;
 }
 
 /* ====================================================================== */
@@ -1582,7 +1651,7 @@ static int32_t sim_max_visible_scroll_y(lv_obj_t *obj) {
 }
 
 /* 先滚到底，再读出实际滚动量，得到这一页最多能滚多少像素 */
-static int32_t sim_page_scroll_max(int page_index) {
+static SIM_MAYBE_UNUSED int32_t sim_page_scroll_max(int page_index) {
     sim_scroll_page_to(page_index, SIM_SCROLL_TO_END, false);
     sim_advance(SIM_STEP_MS * 2u);
     return sim_max_visible_scroll_y(lv_screen_active());
@@ -1701,7 +1770,7 @@ static void sim_scroll_page_to(int page_index, int32_t scroll_y, bool animated) 
 }
 
 /* 先滚到底，再读出实际滚动量，得到这一页最多能滚多少像素 */
-static int32_t sim_page_scroll_max(int page_index) {
+static SIM_MAYBE_UNUSED int32_t sim_page_scroll_max(int page_index) {
     sim_scroll_page_to(page_index, SIM_SCROLL_TO_END, false);
     sim_advance(SIM_STEP_MS * 2u);
     lv_obj_t *list = sim_page_list(page_index);
@@ -1755,7 +1824,7 @@ static void scene_home_toast(void) {
     botbod_ui_show_toast("扬声器已静音");
 }
 
-/* 主页按住物理按键说话态（圆屏极简有机风格）：全屏零文字 + 右上角贴弧磨砂声波与麦克风小圆胶囊 */
+/* 主页按住物理按键说话态：全屏零文字 + 右上角贴弧主题色声波与麦克风小圆胶囊 */
 static void scene_home_ptt_listen(void) {
     s_mood_state = 1u;
     s_talking = true;
@@ -1770,7 +1839,7 @@ static void scene_home_voice_sub(void) {
     botbod_app_show_subtitle("已检查生产数据库备份状态，服务运行正常，等待指令。");
 }
 
-/* 未连 Wi-Fi 且开启 SoftAP 配网：验证第 3 页状态卡居中清晰显示配网热点名与 192.168.4.1 */
+/* 未连 Wi-Fi 且开启 SoftAP 配网：验证第 3 页状态卡完整清晰显示配网热点名与 192.168.4.1 */
 static void scene_bots_softap(void) {
     s_wifi_connected = false;
     s_ws_connected = false;
@@ -1778,9 +1847,7 @@ static void scene_bots_softap(void) {
     s_softap_active = true;
     sim_goto_page(SIM_PAGE_BOTS, false);
     sim_advance(1600u);
-    int32_t max_scroll = sim_page_scroll_max(SIM_PAGE_BOTS);
-    int32_t target = max_scroll > 170 ? max_scroll - 170 : max_scroll / 2;
-    sim_scroll_page_to(SIM_PAGE_BOTS, target, false);
+    sim_scroll_page_to(SIM_PAGE_BOTS, SIM_SCROLL_TO_END, false);
 }
 
 static void scene_settings(void) {
@@ -1884,6 +1951,57 @@ static void scene_slide_reboot(void) {
 /* P2-5B 官方同款重置设备滑动确认条 */
 static void scene_slide_reset(void) {
     botbod_ui_menu_debug_open_view("slide_reset");
+}
+
+/* 高频中文长对话 + UTF-8 截断与 Emoji 清洗回归场景（覆盖北京/上海/深圳/云/伞/咖啡/高铁等高频常用汉字） */
+static void scene_zh_long_chat(void) {
+    botbod_ui_menu_record_chat(
+        true,
+        "明天从北京飞上海再转高铁去深圳出差，帮我查一下三地天气预报，要不要带雨伞？");
+    botbod_ui_menu_record_chat(
+        false,
+        "北京晴转多云 18℃，上海阵雨 21℃，深圳多云微风 26℃。建议随身携带折叠雨伞并预留机场安检时间。");
+    /* 注入含 4 字节 Emoji、零宽变体符与超长字节（触发 UTF-8 完整码点边界截断）的真实大模型长回复 */
+    botbod_ui_menu_record_chat(
+        false,
+        "\xF0\x9F\x8C\xA4\xEF\xB8\x8F已同步整理深圳出差清单：高铁票、会议纪要、咖啡券、充电宝与雨伞全部备齐。"
+        "此外还为你预约了明早七点半的机场快线与早餐提醒，如果航班延误或天气突变会立刻通过语音播报通知你，"
+        "同时自动更新日程与团队群聊状态，确保全天行程从容顺畅不误事。");
+    botbod_ui_menu_debug_open_view("chats");
+}
+
+/* 复杂超长中文智能体名 + UTF-8 64 字节极限截断与非法残缺字节清洗回归场景 */
+static void scene_zh_complex_bots(void) {
+    static botbod_ui_bot_entry_t entries[5];
+    memset(entries, 0, sizeof(entries));
+
+    snprintf(entries[0].id, sizeof(entries[0].id), "shenzhen-travel");
+    (void)botbod_utf8_copy(entries[0].display_name, sizeof(entries[0].display_name),
+                           "深圳商旅天气雨伞规划小管家");
+
+    snprintf(entries[1].id, sizeof(entries[1].id), "long-zh-trunc");
+    /* 刻意构造超过 64 字节（30 个汉字 = 90 字节）触发 botbod_utf8_copy 完整码点边界截断，绝不产生半字乱码 */
+    (void)botbod_utf8_copy(
+        entries[1].display_name, sizeof(entries[1].display_name),
+        "北京上海深圳广州杭州成都重庆武汉南京西安架构评审与自动化运维助手");
+
+    snprintf(entries[2].id, sizeof(entries[2].id), "emoji-dirty");
+    /* 刻意混入 4 字节 Emoji、变体选择符与尾部非法残缺 UTF-8 字节 \xE6\xB7 验证自动清洗零方块 */
+    (void)botbod_utf8_copy(entries[2].display_name, sizeof(entries[2].display_name),
+                           "\xF0\x9F\xA4\x96\xEF\xB8\x8F咖啡早餐提醒官\xE6\xB7");
+
+    snprintf(entries[3].id, sizeof(entries[3].id), "docs-summary");
+    (void)botbod_utf8_copy(entries[3].display_name, sizeof(entries[3].display_name),
+                           "文档翻译与会议纪要秘书");
+
+    snprintf(entries[4].id, sizeof(entries[4].id), "code-review");
+    (void)botbod_utf8_copy(entries[4].display_name, sizeof(entries[4].display_name),
+                           "全栈代码审计架构师");
+
+    (void)botbod_ui_update_bots(entries, 5u, "long-zh-trunc");
+    (void)botbod_ui_set_active_bot("long-zh-trunc", entries[1].display_name);
+    sim_goto_page(SIM_PAGE_BOTS, false);
+    sim_advance(SIM_STEP_MS * 6u);
 }
 
 /* P0-8 满 16 个智能体列表压测场景 */
@@ -2010,16 +2128,18 @@ static bool sim_tree_has_label_substr(lv_obj_t *obj, const char *needle) {
     return false;
 }
 
-static bool sim_find_label_center(lv_obj_t *obj, const char *exact_or_sub,
-                                  int32_t *out_x, int32_t *out_y) {
-    if (!obj || !exact_or_sub) {
+static bool sim_find_button_label_center(lv_obj_t *obj, const char *exact_text,
+                                         int32_t *out_x, int32_t *out_y) {
+    if (!obj || !exact_text) {
         return false;
     }
     if (lv_obj_check_type(obj, &lv_label_class) && lv_obj_is_visible(obj)) {
+        lv_obj_t *parent = lv_obj_get_parent(obj);
         const char *t = lv_label_get_text(obj);
-        if (t && strstr(t, exact_or_sub) != NULL) {
+        if (parent && lv_obj_has_flag(parent, LV_OBJ_FLAG_CLICKABLE) &&
+            t && strcmp(t, exact_text) == 0) {
             lv_area_t a;
-            lv_obj_get_coords(obj, &a);
+            lv_obj_get_coords(parent, &a);
             if (out_x) *out_x = (a.x1 + a.x2) / 2;
             if (out_y) *out_y = (a.y1 + a.y2) / 2;
             return true;
@@ -2027,7 +2147,7 @@ static bool sim_find_label_center(lv_obj_t *obj, const char *exact_or_sub,
     }
     uint32_t cnt = lv_obj_get_child_count(obj);
     for (uint32_t i = 0; i < cnt; ++i) {
-        if (sim_find_label_center(lv_obj_get_child(obj, (int32_t)i), exact_or_sub, out_x, out_y)) {
+        if (sim_find_button_label_center(lv_obj_get_child(obj, (int32_t)i), exact_text, out_x, out_y)) {
             return true;
         }
     }
@@ -2051,49 +2171,149 @@ static void scene_interactive_audit(void) {
         sim_fatal("主页小幅往返揉脸误触发了非主页视图");
     }
 
-    /* 2. 主页单向上滑呼出快捷面板，再从上半屏精灵区下滑丝滑收起 */
+    /* 2. 主页单向上滑呼出快捷面板（含平滑滑入），再从上半屏精灵区下滑平滑收起并验证可重入 */
     sim_touch_drag(233, 340, 233, 180, 10, true);
-    sim_advance(SIM_STEP_MS * 6u);
+    sim_advance(320u);
     if (botbod_ui_menu_is_main_page()) {
         sim_fatal("主页单向上滑未能打开快捷控制面板");
     }
     sim_touch_drag(233, 85, 233, 195, 10, true);
-    sim_advance(SIM_STEP_MS * 6u);
+    sim_advance(320u);
     if (!botbod_ui_menu_is_main_page()) {
         sim_fatal("快捷控制面板上半屏精灵区下滑未能收起回到主页");
     }
 
-    /* 3. 主页单向下滑呼出历史对话，再短按 PWR 返回主页且绝不偷开录音 */
+    /* 3. 主页单向下滑呼出历史对话（含平滑滑入），再短按 PWR 平滑退回主页且绝不偷开录音 */
     sim_touch_drag(233, 120, 233, 285, 10, true);
-    sim_advance(SIM_STEP_MS * 6u);
+    sim_advance(320u);
     if (botbod_ui_menu_is_main_page()) {
         sim_fatal("主页单向下滑未能打开历史对话页");
     }
     if (!botbod_ui_menu_handle_back_button()) {
         sim_fatal("历史对话页短按 PWR 返回接口返回了假");
     }
-    sim_advance(SIM_STEP_MS * 6u);
+    sim_advance(320u);
     if (!botbod_ui_menu_is_main_page() || s_talking) {
         sim_fatal("历史对话页返回主页失败或异常开启了后台录音");
     }
 
-    /* 4. 核验思考短词与浅冰白回复卡硬件直出位移与顶栏律动同步 */
+    /* 4. 核验思考短词与浅冰白回复卡 60 FPS 平滑构图位移、淡入淡出及顶栏微光律动（严禁 1 帧大跳变） */
+    s_compose_shift_steps = 0u;
+    s_compose_shift_max_jump = 0;
+    s_sub_opa_saw_mid = false;
     s_mood_state = 2u;
-    sim_advance(SIM_STEP_MS * 8u);
+    sim_advance(420u);
     if (s_last_compose_shift_y != -34) {
         sim_fatal("思考态未同步硬件合成器精灵上移偏移 -34（实际=%d）", (int)s_last_compose_shift_y);
     }
+    if (s_compose_shift_steps < 5u || s_compose_shift_max_jump > 16 || !s_sub_opa_saw_mid || s_last_sub_opa != 255u) {
+        sim_fatal("思考态构图位移或短词淡入存在硬跳（steps=%u, max_jump=%d, mid_opa=%d, opa=%u）",
+                  (unsigned)s_compose_shift_steps, (int)s_compose_shift_max_jump,
+                  s_sub_opa_saw_mid ? 1 : 0, (unsigned)s_last_sub_opa);
+    }
+
+    s_compose_shift_steps = 0u;
+    s_compose_shift_max_jump = 0;
+    s_sub_opa_saw_mid = false;
     s_mood_state = 3u;
     s_audio_level = 0.65f;
     botbod_app_show_subtitle("硬件直出浅冰白回复卡与顶栏微光测试。");
-    sim_advance(SIM_STEP_MS * 8u);
-    if (s_last_compose_shift_y != 128 || !s_last_reply_chrome_vis || s_last_reply_audio_q8 == 0u) {
-        sim_fatal("回复态未同步硬件直出位移(+128)或顶部微光律动（shift=%d, vis=%d, audio=%u）",
+    sim_advance(460u);
+    if (s_last_compose_shift_y != 128 || !s_last_reply_chrome_vis ||
+        s_last_reply_audio_q8 == 0u || s_last_reply_chrome_opa != 255u) {
+        sim_fatal("回复态未同步硬件直出位移(+128)或顶部微光律动（shift=%d, vis=%d, audio=%u, copa=%u）",
                   (int)s_last_compose_shift_y, s_last_reply_chrome_vis ? 1 : 0,
-                  (unsigned)s_last_reply_audio_q8);
+                  (unsigned)s_last_reply_audio_q8, (unsigned)s_last_reply_chrome_opa);
+    }
+    if (s_compose_shift_steps < 6u || s_compose_shift_max_jump > 32 || !s_sub_opa_saw_mid || s_last_sub_opa != 255u) {
+        sim_fatal("回复态精灵下沉或回复卡淡入存在硬跳（steps=%u, max_jump=%d, mid_opa=%d, opa=%u）",
+                  (unsigned)s_compose_shift_steps, (int)s_compose_shift_max_jump,
+                  s_sub_opa_saw_mid ? 1 : 0, (unsigned)s_last_sub_opa);
     }
 
-    /* 5. 录音笔记卡翻转控录 -> 录制 1.5s -> 高危审批抢占（须停录、归位精灵、防拖动误触、轻点提交） */
+    /* 4B. 回复卡展示期间再次启动语音监听 -> 须双向错峰（回复卡退清前声波不得叠字撞车）且精灵丝滑归位 0 */
+    s_compose_shift_steps = 0u;
+    s_compose_shift_max_jump = 0;
+    s_sub_opa_saw_mid = false;
+    s_talking = true;
+    s_mood_state = 1u;
+    bool arc_collided = false;
+    for (int st = 0; st < 30; ++st) {
+        sim_advance(SIM_STEP_MS);
+        if (s_last_sub_opa > 0u && s_last_voice_arc_opa > 0u) {
+            arc_collided = true;
+        }
+    }
+    if (arc_collided) {
+        sim_fatal("回复卡退场期间声波双胶囊提前抢显产生叠字穿帮");
+    }
+    if (s_last_compose_shift_y != 0 || s_last_sub_opa != 0u || s_last_reply_chrome_vis) {
+        sim_fatal("语音启听未平滑收起回复卡或归位精灵（shift=%d, opa=%u, chrome=%d）",
+                  (int)s_last_compose_shift_y, (unsigned)s_last_sub_opa,
+                  s_last_reply_chrome_vis ? 1 : 0);
+    }
+    if (s_compose_shift_steps < 6u || s_compose_shift_max_jump > 28 || !s_sub_opa_saw_mid) {
+        sim_fatal("回复卡收起归位过程存在单帧硬跳（steps=%u, max_jump=%d, mid_opa=%d）",
+                  (unsigned)s_compose_shift_steps, (int)s_compose_shift_max_jump,
+                  s_sub_opa_saw_mid ? 1 : 0);
+    }
+    if (s_last_voice_arc_opa < 200u) {
+        sim_fatal("回复卡清退后右上角语音声波未能正常淡入（arc_opa=%u）", (unsigned)s_last_voice_arc_opa);
+    }
+
+    /* 4C. 刚结束语音监听遇到空录秒回待机（mood: 1 -> 2 仅 90ms -> 0）-> 130ms 防抖保护，精灵全程稳守 0 零上下抽搐 */
+    s_talking = false;
+    s_mood_state = 2u;
+    sim_advance(90u);
+    if (s_last_compose_shift_y != 0) {
+        sim_fatal("空录秒停 90ms 内误触发思考态上浮抽搐（shift=%d）", (int)s_last_compose_shift_y);
+    }
+    s_mood_state = 0u;
+    sim_advance(260u);
+    if (s_last_compose_shift_y != 0 || s_last_sub_opa != 0u) {
+        sim_fatal("空录秒回待机后构图偏移或字幕未保持归零（shift=%d, opa=%u）",
+                  (int)s_last_compose_shift_y, (unsigned)s_last_sub_opa);
+    }
+
+    /* 4D. 正常停录持续思考（mood: 1 -> 2 保持 600ms）-> 声波淡出后平滑上浮 -34 并显现思考短词 */
+    s_talking = true;
+    s_mood_state = 1u;
+    sim_advance(240u);
+    s_talking = false;
+    s_mood_state = 2u;
+    sim_advance(620u);
+    if (s_last_compose_shift_y != -34 || s_last_sub_opa != 255u) {
+        sim_fatal("正常语音停录后未能平滑衔接至思考态（shift=%d, opa=%u）",
+                  (int)s_last_compose_shift_y, (unsigned)s_last_sub_opa);
+    }
+    s_mood_state = 0u;
+    sim_advance(420u);
+    if (s_last_compose_shift_y != 0) {
+        sim_fatal("思考态退回待机后精灵未能平滑归零（shift=%d）", (int)s_last_compose_shift_y);
+    }
+
+    /* 4E. 快捷控制面板直切录音笔记卡：过渡期间旧面板保底不闪主页，落定后干净切入笔记卡 */
+    sim_touch_drag(233, 340, 233, 180, 10, true);
+    sim_advance(320u);
+    int32_t nx = 0, ny = 0;
+    if (sim_find_button_label_center(lv_layer_top(), "笔记", &nx, &ny)) {
+        sim_touch_tap(nx, ny);
+        sim_advance(48u);
+        if (!sim_tree_has_label_substr(lv_layer_top(), "设置")) {
+            sim_fatal("快捷面板直切录音笔记卡过渡初期提前隐藏旧面板导致闪现主页");
+        }
+        sim_advance(320u);
+        if (!sim_tree_has_label_substr(lv_layer_top(), "翻转控录")) {
+            sim_fatal("快捷面板直切录音笔记卡过渡完成后未呈现笔记卡");
+        }
+        (void)botbod_ui_menu_handle_back_button();
+        sim_advance(320u);
+    } else {
+        (void)botbod_ui_menu_handle_back_button();
+        sim_advance(320u);
+    }
+
+    /* 5. 录音笔记卡翻转控录 -> 录制 1.5s -> 高危审批抢占（须停录、归位精灵、防拖动误触、轻点提交并平滑退场） */
     s_mood_state = 0u;
     s_audio_level = 0.45f;
     botbod_ui_menu_debug_open_view("notes");
@@ -2104,12 +2324,12 @@ static void scene_interactive_audit(void) {
         sim_fatal("录音笔记卡翻转手势未能启动录音");
     }
     scene_approval();
-    sim_advance(SIM_STEP_MS * 10u);
+    sim_advance(320u);
     if (s_talking || s_last_compose_shift_y != 0) {
         sim_fatal("高危审批抢占录音笔记卡后未停止采音或未归位精灵偏移");
     }
     int32_t ax = 0, ay = 0;
-    if (!sim_find_label_center(lv_layer_top(), "允许执行", &ax, &ay)) {
+    if (!sim_find_button_label_center(lv_layer_top(), "允许执行", &ax, &ay)) {
         sim_fatal("未在高危审批浮层找到“允许执行”按钮");
     }
     /* 在按钮上按下并拖动 26px 松手，必须被防拖动误触拦截 */
@@ -2118,18 +2338,24 @@ static void scene_interactive_audit(void) {
     if (!botbod_ui_has_approval()) {
         sim_fatal("高危审批按钮未拦截手指滑动拖动误触");
     }
-    /* 正常轻点允许执行 */
+    /* 正常轻点允许执行并等待 180ms 弹窗平滑退场完全闭环，核验主页原子态恢复 */
     sim_touch_tap(ax, ay);
-    sim_advance(SIM_STEP_MS * 8u);
-    if (botbod_ui_has_approval()) {
-        sim_fatal("高危审批轻点“允许执行”后未提交裁决");
+    sim_advance(320u);
+    if (botbod_ui_has_approval() || !botbod_ui_menu_is_main_page()) {
+        sim_fatal("高危审批轻点“允许执行”后未完成裁决和平滑退场归位主页");
     }
 
-    /* 6. 个性化子页真实点击主题色球，核验“当前配色”副标题实时更新不再死锁 */
-    botbod_ui_menu_debug_open_view("settings_personal");
-    sim_advance(SIM_STEP_MS * 6u);
+    /* 6. 一级设置主目录 -> 点击进入“个性化”二级纯黑子页（含 220ms 滑入动画）-> 点色球 -> 短按 PWR 滑回主目录 */
+    botbod_ui_menu_debug_open_view("settings_root");
+    sim_advance(SIM_STEP_MS * 4u);
+    int32_t sx = 0, sy = 0;
+    if (!sim_find_button_label_center(lv_screen_active(), "个性化", &sx, &sy)) {
+        sim_fatal("设置一级主目录未找到“个性化”入口药丸");
+    }
+    sim_touch_tap(sx, sy);
+    sim_advance(360u);
     if (!sim_tree_has_label_substr(lv_screen_active(), "当前配色：琥珀金")) {
-        sim_fatal("个性化子页初始未显示“当前配色：琥珀金”");
+        sim_fatal("点击进入个性化二级子页动画完成后未显示“当前配色：琥珀金”");
     }
     /* 主题色球行位于屏幕中部偏上（slot 3 紫罗兰大约在 x=278, y=195），点击切换 */
     sim_touch_tap(278, 195);
@@ -2137,19 +2363,27 @@ static void scene_interactive_audit(void) {
     if (sim_tree_has_label_substr(lv_screen_active(), "当前配色：琥珀金")) {
         sim_fatal("真实点击主题色球后“当前配色”副标题仍死锁在旧主题“琥珀金”");
     }
+    /* 短按返回键平滑退回设置一级主目录，再验证一级主目录完整可见 */
+    if (!botbod_ui_menu_handle_back_button()) {
+        sim_fatal("个性化二级子页短按 PWR 返回失败");
+    }
+    sim_advance(360u);
+    if (!sim_find_button_label_center(lv_screen_active(), "显示与声音", &sx, &sy)) {
+        sim_fatal("二级子页平滑退回一级设置主目录后未正确恢复目录列表");
+    }
 
-    /* 7. 电源滑动确认条：半途 45% 拖放必须回弹不重启，拖至 92% 必须触发重启 */
+    /* 7. 电源滑动确认条：半途 45% 拖放必须回弹不重启，拖至 92% 必须触发重启并平滑收起 */
     s_restart_req_count = 0u;
     botbod_ui_menu_debug_open_view("slide_reboot");
     sim_advance(SIM_STEP_MS * 6u);
     /* 滑块轨宽 288 居中（x=89..377），初始圆形滑块中心约在 x=120, y=274 */
     sim_touch_drag(120, 274, 215, 274, 8, true);
-    sim_advance(SIM_STEP_MS * 16u);
+    sim_advance(300u);
     if (s_restart_req_count != 0u) {
         sim_fatal("滑动确认条仅拖动至半途即误触发了设备重启");
     }
     sim_touch_drag(120, 274, 360, 274, 12, true);
-    sim_advance(SIM_STEP_MS * 10u);
+    sim_advance(320u);
     if (s_restart_req_count != 1u) {
         sim_fatal("滑动确认条拖动到底(>=82%%)未能触发设备重启");
     }
@@ -2197,6 +2431,8 @@ static const sim_scene_t k_scenes[] = {
     {"shortcuts", "主页上滑快捷控制面板（琥珀金）", false, false, scene_shortcuts, 400u},
     {"shortcuts_sky", "主页上滑快捷控制面板（晴空蓝）", false, false, scene_shortcuts_sky, 400u},
     {"past_chats", "主页下滑历史对话气泡页", false, false, scene_past_chats, 400u},
+    {"zh_long_chat", "高频中文长对话与 UTF-8 截断清洗回归", false, false, scene_zh_long_chat, 400u},
+    {"zh_complex_bots", "复杂超长中文智能体名与截断清洗回归", false, false, scene_zh_complex_bots, 400u},
     {"voice_notes", "全主题色录音笔记卡", false, false, scene_voice_notes, 400u},
     {"slide_reboot", "电源重启滑动确认条", false, false, scene_slide_reboot, 400u},
     {"slide_reset", "重置设备滑动确认条", false, false, scene_slide_reset, 400u},

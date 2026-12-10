@@ -1488,7 +1488,7 @@ static void align_frame_start_to_te(bool fast_60hz, uint16_t y_min, uint16_t y_m
         }
     }
 
-    /* 清除陈旧信号量后阻塞等待下一次消隐起点中断；若离下次消隐 > 420us，开放闪存安全窗白捡 ~2.5ms 预读带宽 */
+    /* 清除陈旧信号量后阻塞等待下一次消隐起点中断；若离下次消隐 > 460us，开放闪存安全窗白捡 ~2.5ms 预读带宽 */
     (void)xSemaphoreTake(s_te.blank_sem, 0);
     int64_t rem_to_next = (blank_ts > 0 && period_us > 4000u)
                               ? ((blank_ts + (int64_t)period_us) - esp_timer_get_time())
@@ -1835,7 +1835,10 @@ static void disp_refr_start_cb(lv_event_t *e) {
     if (!s_compositor_cb) {
         return;
     }
-    /* 先刷新顶层待决布局，杜绝合成器直出清零 inv_p 后由 lv_obj_update_layout 补脏触发二次 LVGL 软渲染 */
+    /* 先刷新活动屏与顶层待决布局，杜绝合成器直出清零 inv_p 后由 lv_obj_update_layout 补脏触发二次 LVGL 软渲染 */
+    if (disp->act_scr) {
+        lv_obj_update_layout(disp->act_scr);
+    }
     if (disp->top_layer) {
         lv_obj_update_layout(disp->top_layer);
     }
@@ -1859,9 +1862,11 @@ static int32_t s_sub_sparse_h = 0;
 static bool s_sub_sparse_valid = false;
 static uint32_t s_theme_accent_hex = 0xF4C430u;
 static uint8_t s_home_sub_mode = 1u; /* 0 = 无框纯白思考短词，1 = 浅冰白 r=28 实心大圆角回复卡 */
-static int32_t s_home_compose_shift_y = 0; /* 硬件直出精灵垂直构图偏移（常态 0，思考 -34，回复 +128） */
+static uint8_t s_home_sub_opa = 255u; /* 0..255 字幕/回复卡透明度，255 走原 128 位矢量极速直出 */
+static int32_t s_home_compose_shift_y = 0; /* 硬件直出精灵垂直构图偏移（支持 60 FPS 平滑插值） */
 static bool s_home_reply_chrome_vis = false;
 static uint8_t s_home_reply_audio_q8 = 0u;
+static uint8_t s_home_reply_chrome_opa = 255u;
 
 void botbod_disp_set_theme_accent(uint32_t hex_rgb) {
     s_theme_accent_hex = hex_rgb & 0xFFFFFFu;
@@ -1869,6 +1874,10 @@ void botbod_disp_set_theme_accent(uint32_t hex_rgb) {
 
 void botbod_disp_set_home_sub_mode(uint8_t mode) {
     s_home_sub_mode = mode;
+}
+
+void botbod_disp_set_home_sub_opa(uint8_t opa) {
+    s_home_sub_opa = opa;
 }
 
 void botbod_disp_set_home_compose_shift(int32_t shift_y) {
@@ -1880,6 +1889,10 @@ void botbod_disp_set_home_compose_shift(int32_t shift_y) {
 void botbod_disp_set_home_reply_chrome(bool visible, uint8_t audio_lvl_q8) {
     s_home_reply_chrome_vis = visible;
     s_home_reply_audio_q8 = audio_lvl_q8;
+}
+
+void botbod_disp_set_home_reply_chrome_opa(uint8_t opa) {
+    s_home_reply_chrome_opa = opa;
 }
 
 void botbod_disp_set_compositor(botbod_disp_compositor_fn fn) {
@@ -2086,12 +2099,14 @@ static void draw_page_dots_in_stripe(uint16_t *stripe, int32_t stripe_x0,
 /* 在内部 SRAM 条带中直接绘制回复态顶部主题微光条（随实时语音电平柔和律动）与 3 枚分页小圆点（< 3us, 0 额外 RAM） */
 static void draw_reply_chrome_in_stripe(uint16_t *stripe, int32_t stripe_w,
                                         int32_t stripe_y0, int32_t stripe_y1) {
-    if (!s_home_reply_chrome_vis || stripe_y1 < 22 || stripe_y0 > 40) {
+    uint8_t opa = s_home_reply_chrome_opa;
+    if (!s_home_reply_chrome_vis || opa == 0u || stripe_y1 < 22 || stripe_y0 > 40) {
         return;
     }
     const uint16_t col_act = rgb888_to_rgb565_le(s_theme_accent_hex);
     const uint16_t col_glow = lerp_rgb565_q8(0x000000u, s_theme_accent_hex, 214);
     const uint16_t col_dim = rgb888_to_rgb565_le(0x484B56u);
+    const uint32_t glow_x = ((uint32_t)col_glow | ((uint32_t)col_glow << 16)) & 0x07E0F81Fu;
 
     /* 1. 顶部主题微光条：y=22..25，宽 96..152 px 随语音实时电平优雅伸缩 */
     int32_t bar_w = 96 + ((56 * (int32_t)s_home_reply_audio_q8) >> 8);
@@ -2106,8 +2121,14 @@ static void draw_reply_chrome_in_stripe(uint16_t *stripe, int32_t stripe_w,
         if (x0 < 0) x0 = 0;
         if (x1 >= stripe_w) x1 = stripe_w - 1;
         uint16_t *row = stripe + (size_t)(y - stripe_y0) * (size_t)stripe_w;
-        for (int32_t x = x0; x <= x1; ++x) {
-            row[x] = col_glow;
+        if (opa >= 250u) {
+            for (int32_t x = x0; x <= x1; ++x) {
+                row[x] = col_glow;
+            }
+        } else {
+            for (int32_t x = x0; x <= x1; ++x) {
+                row[x] = mix_rgb565_swar(glow_x, row[x], opa);
+            }
         }
     }
 
@@ -2122,6 +2143,7 @@ static void draw_reply_chrome_in_stripe(uint16_t *stripe, int32_t stripe_w,
         int32_t dy1 = dy0 + sz - 1;
         int32_t ry0 = (stripe_y0 > dy0) ? stripe_y0 : dy0;
         int32_t ry1 = (stripe_y1 < dy1) ? stripe_y1 : dy1;
+        uint32_t col_x = ((uint32_t)cols[i] | ((uint32_t)cols[i] << 16)) & 0x07E0F81Fu;
         for (int32_t y = ry0; y <= ry1; ++y) {
             int32_t ly = y - dy0;
             int32_t trim = (ly == 0 || ly == sz - 1) ? 1 : 0;
@@ -2130,8 +2152,14 @@ static void draw_reply_chrome_in_stripe(uint16_t *stripe, int32_t stripe_w,
             if (x0 < 0) x0 = 0;
             if (x1 >= stripe_w) x1 = stripe_w - 1;
             uint16_t *row = stripe + (size_t)(y - stripe_y0) * (size_t)stripe_w;
-            for (int32_t x = x0; x <= x1; ++x) {
-                row[x] = cols[i];
+            if (opa >= 250u) {
+                for (int32_t x = x0; x <= x1; ++x) {
+                    row[x] = cols[i];
+                }
+            } else {
+                for (int32_t x = x0; x <= x1; ++x) {
+                    row[x] = mix_rgb565_swar(col_x, row[x], opa);
+                }
             }
         }
         cx += sz + 7;
@@ -2612,68 +2640,49 @@ static inline void IRAM_ATTR overlay_voice_arc_row_fast(uint16_t *drow, int32_t 
             if (sa == 0u) {
                 continue;
             }
+            uint32_t src565 = ((px >> 8) & 0xF800u) | ((px >> 5) & 0x07E0u) | ((px >> 3) & 0x001Fu);
             if (sa == 255u) {
-                dptr[i] = (uint16_t)(((px >> 8) & 0xF800u) | ((px >> 5) & 0x07E0u) | ((px >> 3) & 0x001Fu));
+                dptr[i] = (uint16_t)src565;
                 continue;
             }
-            uint32_t sr5 = (px >> 19) & 0x1Fu;
-            uint32_t sg6 = (px >> 10) & 0x3Fu;
-            uint32_t sb5 = (px >> 3) & 0x1Fu;
-            uint32_t a256 = sa + (sa >> 7);
-            uint16_t bg = dptr[i];
-            if (bg == 0u) {
-                uint32_t rr = (sr5 * a256 + 128u) >> 8;
-                uint32_t rg = (sg6 * a256 + 128u) >> 8;
-                uint32_t rb = (sb5 * a256 + 128u) >> 8;
-                dptr[i] = (uint16_t)((rr << 11) | (rg << 5) | rb);
-            } else {
-                uint32_t inv256 = 256u - a256;
-                uint32_t dr5 = (uint32_t)(bg >> 11);
-                uint32_t dg6 = (uint32_t)((bg >> 5) & 0x3Fu);
-                uint32_t db5 = (uint32_t)(bg & 0x1Fu);
-                uint32_t rr = (sr5 * a256 + dr5 * inv256 + 128u) >> 8;
-                uint32_t rg = (sg6 * a256 + dg6 * inv256 + 128u) >> 8;
-                uint32_t rb = (sb5 * a256 + db5 * inv256 + 128u) >> 8;
-                dptr[i] = (uint16_t)((rr << 11) | (rg << 5) | rb);
+            uint32_t w32 = (sa + 4u) >> 3;
+            if (w32 == 0u) {
+                continue;
             }
+            if (w32 >= 32u) {
+                dptr[i] = (uint16_t)src565;
+                continue;
+            }
+            uint32_t bg = (uint32_t)dptr[i];
+            uint32_t sx = (src565 | (src565 << 16)) & 0x07E0F81Fu;
+            uint32_t dx = (bg | (bg << 16)) & 0x07E0F81Fu;
+            uint32_t res = ((dx * (32u - w32) + sx * w32) >> 5) & 0x07E0F81Fu;
+            dptr[i] = (uint16_t)(res | (res >> 16));
         }
         return;
     }
 
+    /* 淡入/淡出阶段采用无分支 SWAR 5-bit 三通道并发混色，比逐通道拆包快 2 倍以上，压低过渡期峰值 */
     for (int32_t i = 0; i < count; ++i) {
         uint32_t px = sptr[i];
         uint32_t sa = px >> 24;
         if (sa == 0u) {
             continue;
         }
-        sa = (sa * g_opa + 128u) >> 8;
-        if (sa == 0u) {
+        uint32_t w32 = (sa * g_opa + 1024u) >> 11;
+        if (w32 == 0u) {
             continue;
         }
-        uint32_t sr5 = (px >> 19) & 0x1Fu;
-        uint32_t sg6 = (px >> 10) & 0x3Fu;
-        uint32_t sb5 = (px >> 3) & 0x1Fu;
-        if (sa >= 255u) {
-            dptr[i] = (uint16_t)((sr5 << 11) | (sg6 << 5) | sb5);
+        uint32_t src565 = ((px >> 8) & 0xF800u) | ((px >> 5) & 0x07E0u) | ((px >> 3) & 0x001Fu);
+        if (w32 >= 32u) {
+            dptr[i] = (uint16_t)src565;
             continue;
         }
-        uint32_t a256 = sa + (sa >> 7); /* 映射 0..255 -> 0..256，满不透明零暗偏 */
-        uint16_t bg = dptr[i];
-        if (bg == 0u) {
-            uint32_t rr = (sr5 * a256 + 128u) >> 8;
-            uint32_t rg = (sg6 * a256 + 128u) >> 8;
-            uint32_t rb = (sb5 * a256 + 128u) >> 8;
-            dptr[i] = (uint16_t)((rr << 11) | (rg << 5) | rb);
-        } else {
-            uint32_t inv256 = 256u - a256;
-            uint32_t dr5 = (uint32_t)(bg >> 11);
-            uint32_t dg6 = (uint32_t)((bg >> 5) & 0x3Fu);
-            uint32_t db5 = (uint32_t)(bg & 0x1Fu);
-            uint32_t rr = (sr5 * a256 + dr5 * inv256 + 128u) >> 8;
-            uint32_t rg = (sg6 * a256 + dg6 * inv256 + 128u) >> 8;
-            uint32_t rb = (sb5 * a256 + db5 * inv256 + 128u) >> 8;
-            dptr[i] = (uint16_t)((rr << 11) | (rg << 5) | rb);
-        }
+        uint32_t bg = (uint32_t)dptr[i];
+        uint32_t sx = (src565 | (src565 << 16)) & 0x07E0F81Fu;
+        uint32_t dx = (bg | (bg << 16)) & 0x07E0F81Fu;
+        uint32_t res = ((dx * (32u - w32) + sx * w32) >> 5) & 0x07E0F81Fu;
+        dptr[i] = (uint16_t)(res | (res >> 16));
     }
 }
 
@@ -2926,7 +2935,7 @@ bool botbod_disp_snapshot_modal_bg(lv_obj_t *bg_tile,
         if (off_q8 < -4096) off_q8 = -4096;
         if (off_q8 > 4096) off_q8 = 4096;
         int32_t shifted = 4096 - off_q8;
-        int32_t base_delta = (shifted >> 8) - 16;
+        int32_t base_delta = (shifted >> 8) - 16 - s_home_compose_shift_y;
         uint32_t w32 = (uint32_t)(((shifted & 255) + 4) >> 3);
         if (w32 == 32u) {
             base_delta += 1;
@@ -3018,13 +3027,19 @@ bool botbod_disp_snapshot_modal_bg(lv_obj_t *bg_tile,
     return true;
 }
 
-/* 抗锯齿纯白字幕像素预乘混合至已压暗底条：95% 透明黑像素瞬间跳过，零锯齿高锐度 */
-static inline void IRAM_ATTR blend_sub_text_row(uint16_t *dst, const uint16_t *src, int32_t w) {
+/* 抗锯齿纯白字幕像素预乘混合至已压暗底条：支持 0..255 平滑淡入淡出，95% 透明黑像素瞬间跳过 */
+static inline void IRAM_ATTR blend_sub_text_row(uint16_t *dst, const uint16_t *src, int32_t w, uint8_t opa) {
+    if (opa == 0u) return;
+    const bool full = (opa >= 250u);
     for (int32_t x = 0; x < w; ++x) {
         uint16_t s = src[x];
         if (s == 0u) continue;
         uint32_t a = (uint32_t)(s >> 11); /* 纯白抗锯齿字形的 5-bit 覆盖率 (0..31) */
-        if (a >= 29u) {
+        if (!full) {
+            a = (a * (uint32_t)opa) >> 8;
+            if (a == 0u) continue;
+        }
+        if (a >= 29u && full) {
             dst[x] = s;
         } else {
             uint16_t d = dst[x];
@@ -3032,9 +3047,12 @@ static inline void IRAM_ATTR blend_sub_text_row(uint16_t *dst, const uint16_t *s
             uint32_t dr = ((uint32_t)(d >> 11) * inv) >> 5;
             uint32_t dg = ((uint32_t)((d >> 5) & 0x3Fu) * inv) >> 5;
             uint32_t db = ((uint32_t)(d & 0x1Fu) * inv) >> 5;
-            uint32_t r = dr + a;
-            uint32_t g = dg + ((uint32_t)(s >> 5) & 0x3Fu);
-            uint32_t b = db + (uint32_t)(s & 0x1Fu);
+            uint32_t sr = a;
+            uint32_t sg = full ? ((uint32_t)(s >> 5) & 0x3Fu) : ((((uint32_t)(s >> 5) & 0x3Fu) * (uint32_t)opa) >> 8);
+            uint32_t sb = full ? ((uint32_t)(s & 0x1Fu)) : ((((uint32_t)(s & 0x1Fu)) * (uint32_t)opa) >> 8);
+            uint32_t r = dr + sr;
+            uint32_t g = dg + sg;
+            uint32_t b = db + sb;
             if (r > 31u) r = 31u;
             if (g > 63u) g = 63u;
             if (b > 31u) b = 31u;
@@ -3087,42 +3105,131 @@ static void prepare_sub_sparse_table(const uint16_t *sub_buf, int32_t sub_w, int
 
 static inline void IRAM_ATTR blend_sub_sparse_row(uint16_t *drow, int32_t sub_x,
                                                   int32_t clip_x0, int32_t clip_x1,
-                                                  int32_t by) {
+                                                  int32_t by, uint8_t opa) {
+    if (opa == 0u) return;
     uint16_t i0 = s_sub_row_off[by];
     uint16_t i1 = s_sub_row_off[by + 1];
     if (i0 == i1) return;
-    for (uint16_t i = i0; i < i1; ++i) {
-        int32_t sx = sub_x + (int32_t)s_sub_sparse[i].x;
-        if (sx < clip_x0 || sx >= clip_x1) continue;
-        uint16_t s = s_sub_sparse[i].px;
-        uint32_t a = (uint32_t)(s >> 11);
-        if (a >= 29u) {
-            drow[sx] = s;
-        } else {
-            uint16_t d = drow[sx];
-            uint32_t inv = 31u - a;
-            uint32_t dr = ((uint32_t)(d >> 11) * inv) >> 5;
-            uint32_t dg = ((uint32_t)((d >> 5) & 0x3Fu) * inv) >> 5;
-            uint32_t db = ((uint32_t)(d & 0x1Fu) * inv) >> 5;
-            uint32_t r = dr + a;
-            uint32_t g = dg + ((uint32_t)(s >> 5) & 0x3Fu);
-            uint32_t b = db + (uint32_t)(s & 0x1Fu);
-            if (r > 31u) r = 31u;
-            if (g > 63u) g = 63u;
-            if (b > 31u) b = 31u;
-            drow[sx] = (uint16_t)((r << 11) | (g << 5) | b);
+    const bool full = (opa >= 250u);
+    /* 将本行稀疏非零字形点一次性突发拉入内部 SRAM，彻底消除 PSRAM 逐点随机读缓存抖动 */
+    botbod_sub_sparse_px_t local_pts[128];
+    uint16_t cur = i0;
+    while (cur < i1) {
+        uint16_t cnt = (uint16_t)(i1 - cur);
+        if (cnt > 128u) cnt = 128u;
+        pie_copy_bytes_fast((uint8_t *)local_pts, (const uint8_t *)(s_sub_sparse + cur),
+                            (size_t)cnt * sizeof(botbod_sub_sparse_px_t));
+        for (uint16_t k = 0; k < cnt; ++k) {
+            int32_t sx = sub_x + (int32_t)local_pts[k].x;
+            if (sx < clip_x0 || sx >= clip_x1) continue;
+            uint16_t s = local_pts[k].px;
+            uint32_t a = (uint32_t)(s >> 11);
+            if (!full) {
+                a = (a * (uint32_t)opa) >> 8;
+                if (a == 0u) continue;
+            }
+            if (a >= 29u && full) {
+                drow[sx] = s;
+            } else {
+                uint16_t d = drow[sx];
+                uint32_t inv = 31u - a;
+                uint32_t dr = ((uint32_t)(d >> 11) * inv) >> 5;
+                uint32_t dg = ((uint32_t)((d >> 5) & 0x3Fu) * inv) >> 5;
+                uint32_t db = ((uint32_t)(d & 0x1Fu) * inv) >> 5;
+                uint32_t sr = a;
+                uint32_t sg = full ? ((uint32_t)(s >> 5) & 0x3Fu)
+                                   : ((((uint32_t)(s >> 5) & 0x3Fu) * (uint32_t)opa) >> 8);
+                uint32_t sb = full ? ((uint32_t)(s & 0x1Fu))
+                                   : ((((uint32_t)(s & 0x1Fu)) * (uint32_t)opa) >> 8);
+                uint32_t r = dr + sr;
+                uint32_t g = dg + sg;
+                uint32_t b = db + sb;
+                if (r > 31u) r = 31u;
+                if (g > 63u) g = 63u;
+                if (b > 31u) b = 31u;
+                drow[sx] = (uint16_t)((r << 11) | (g << 5) | b);
+            }
         }
+        cur = (uint16_t)(cur + cnt);
+    }
+}
+
+/* 128 位 PIE 硬件 8 像素并发 32 级混色（复用空闲 16B 对齐内部 SRAM s_pie_row[0..1]，0 栈占用，比标量快 ~8 倍） */
+static inline void IRAM_ATTR blend_row_sram_w32_fast(uint16_t *dst, const uint16_t *src_psram,
+                                                     int32_t count, uint32_t w32) {
+#if CONFIG_IDF_TARGET_ESP32S3
+    if (s_pie_blend32_ok && count > 0 && count <= 472) {
+        size_t bytes = (size_t)count * sizeof(uint16_t);
+        size_t blocks8 = (size_t)((count + 7) >> 3);
+        pie_copy_bytes_fast((uint8_t *)s_pie_row[1], (const uint8_t *)src_psram, bytes);
+        if ((((uintptr_t)dst) & 15u) == 0u && ((count & 7) == 0)) {
+            /* 16B 对齐整块原地零拷贝 8 像素并发硬件混色 */
+            pie_blend32_aligned16(dst, dst, s_pie_row[1], blocks8, w32);
+            return;
+        }
+        /* 内部 SRAM 偶对齐行极速 32 位 4 字展开拉取与写回，避开库函数调用开销 */
+        if ((((uintptr_t)dst) & 3u) == 0u) {
+            const uint32_t *d32_in = (const uint32_t *)dst;
+            uint32_t *s32_a = (uint32_t *)s_pie_row[0];
+            int32_t n32 = count >> 1;
+            int32_t k = 0;
+            for (; k + 4 <= n32; k += 4) {
+                s32_a[k + 0] = d32_in[k + 0];
+                s32_a[k + 1] = d32_in[k + 1];
+                s32_a[k + 2] = d32_in[k + 2];
+                s32_a[k + 3] = d32_in[k + 3];
+            }
+            for (; k < n32; ++k) s32_a[k] = d32_in[k];
+            if ((count & 1) != 0) s_pie_row[0][count - 1] = dst[count - 1];
+            pie_blend32_aligned16(s_pie_row[0], s_pie_row[0], s_pie_row[1], blocks8, w32);
+            uint32_t *d32_out = (uint32_t *)dst;
+            k = 0;
+            for (; k + 4 <= n32; k += 4) {
+                d32_out[k + 0] = s32_a[k + 0];
+                d32_out[k + 1] = s32_a[k + 1];
+                d32_out[k + 2] = s32_a[k + 2];
+                d32_out[k + 3] = s32_a[k + 3];
+            }
+            for (; k < n32; ++k) d32_out[k] = s32_a[k];
+            if ((count & 1) != 0) dst[count - 1] = s_pie_row[0][count - 1];
+        } else {
+            memcpy(s_pie_row[0], dst, bytes);
+            pie_blend32_aligned16(s_pie_row[0], s_pie_row[0], s_pie_row[1], blocks8, w32);
+            memcpy(dst, s_pie_row[0], bytes);
+        }
+        return;
+    }
+#endif
+    uint16_t __attribute__((aligned(16))) tmp_sram[320];
+    const uint32_t inv = 32u - w32;
+    int32_t pos = 0;
+    while (pos < count) {
+        int32_t chunk = count - pos;
+        if (chunk > 320) chunk = 320;
+        pie_copy_bytes_fast((uint8_t *)tmp_sram, (const uint8_t *)(src_psram + pos),
+                            (size_t)chunk * sizeof(uint16_t));
+        uint16_t *d = dst + pos;
+        for (int32_t i = 0; i < chunk; ++i) {
+            uint32_t a = d[i];
+            uint32_t b = tmp_sram[i];
+            uint32_t ax = (a | (a << 16)) & 0x07E0F81Fu;
+            uint32_t bx = (b | (b << 16)) & 0x07E0F81Fu;
+            uint32_t res = ((ax * inv + bx * w32) >> 5) & 0x07E0F81Fu;
+            d[i] = (uint16_t)(res | (res >> 16));
+        }
+        pos += chunk;
     }
 }
 
 /* 主页字幕/回复卡统一行叠加：
- * - mode == 1（浅冰白 r=28 大圆角回复卡）：按 k_card_r28_trim 裁剪外角并跳过纯黑外角像素，128 位 PIE 整行直出，零灰雾零黑框割裂；
- * - mode == 0（思考态无框纯白短词）：不绘制黑底框，直接将透明底抗锯齿纯白字叠于精灵下方。 */
+ * - mode == 1（浅冰白 r=28 大圆角回复卡）：按 k_card_r28_trim 裁剪外角并跳过纯黑外角像素，全不透明走 128 位矢量极速直出，过渡期走内部 SRAM 突发 + SWAR 极速混色；
+ * - mode == 0（思考态无框纯白短词）：不绘制黑底框，直接将透明底抗锯齿纯白字按 s_home_sub_opa 丝滑叠于精灵下方。 */
 static inline void IRAM_ATTR overlay_home_sub_row_fast(uint16_t *drow, int32_t w, int32_t sy,
                                                        const uint16_t *sub_buf,
                                                        int32_t sub_x, int32_t sub_y,
                                                        int32_t sub_w, int32_t sub_h) {
-    if (!sub_buf || sub_w <= 0 || sub_h <= 0 || sy < sub_y || sy >= sub_y + sub_h) {
+    uint8_t opa = s_home_sub_opa;
+    if (opa == 0u || !sub_buf || sub_w <= 0 || sub_h <= 0 || sy < sub_y || sy >= sub_y + sub_h) {
         return;
     }
     int32_t by = sy - sub_y;
@@ -3150,9 +3257,17 @@ static inline void IRAM_ATTR overlay_home_sub_row_fast(uint16_t *drow, int32_t w
             }
         }
         if (x_end > x_start) {
-            const uint8_t *csrc = (const uint8_t *)(crow + (size_t)(x_start - sub_x));
-            pie_copy_bytes_fast((uint8_t *)(drow + x_start), csrc,
-                                (size_t)(x_end - x_start) * sizeof(uint16_t));
+            const uint16_t *csrc16 = crow + (size_t)(x_start - sub_x);
+            if (opa >= 250u) {
+                pie_copy_bytes_fast((uint8_t *)(drow + x_start), (const uint8_t *)csrc16,
+                                    (size_t)(x_end - x_start) * sizeof(uint16_t));
+            } else {
+                uint32_t w32 = ((uint32_t)opa + 4u) >> 3;
+                if (w32 > 31u) w32 = 31u;
+                if (w32 > 0u) {
+                    blend_row_sram_w32_fast(drow + x_start, csrc16, x_end - x_start, w32);
+                }
+            }
         }
         return;
     }
@@ -3165,10 +3280,10 @@ static inline void IRAM_ATTR overlay_home_sub_row_fast(uint16_t *drow, int32_t w
         return;
     }
     if (s_sub_sparse_valid) {
-        blend_sub_sparse_row(drow, sub_x, x_start, x_end, by);
+        blend_sub_sparse_row(drow, sub_x, x_start, x_end, by, opa);
     } else {
         const uint16_t *tsrc = sub_buf + (size_t)by * (size_t)sub_w + (size_t)(x_start - sub_x);
-        blend_sub_text_row(drow + x_start, tsrc, x_end - x_start);
+        blend_sub_text_row(drow + x_start, tsrc, x_end - x_start, opa);
     }
 }
 
@@ -3342,21 +3457,24 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
     uint32_t total_bytes = (uint32_t)w * (uint32_t)req_h * 2u;
     uint32_t first_lines = (req_h < (int32_t)BOTBOD_DISP_STRIPE_H) ? (uint32_t)req_h : BOTBOD_DISP_STRIPE_H;
     const bool has_voice_arc = (s_home_arc_buf && s_home_arc_opa > 0u && s_home_arc_w > 0 && s_home_arc_h > 0);
-    const bool has_sub_ov = (sub_buf && sub_w > 0 && sub_h > 0);
+    const bool has_sub_ov = (sub_buf && sub_w > 0 && sub_h > 0 && s_home_sub_opa > 0u);
+    const bool has_sub_fade = has_sub_ov && (s_home_sub_opa < 250u);
+    const bool has_chrome_ov = (s_home_reply_chrome_vis && s_home_reply_chrome_opa > 0u);
     uint64_t est_tx_us = ((uint64_t)total_bytes * 2440000ULL) / (uint64_t)qhz;
     if (has_xfade) {
-        /* 双槽 1D 整条带融合 PIE+Swap + Core 0 MMU 光栅追尾并发 + 可选指尖星芒/胶囊叠层，留足 +2400us 裕量确保 0.00% 撕裂 */
-        est_tx_us += 2400ULL;
+        /* 双槽 1D 融合大端 PIE 混色留足 +2000us 墙钟裕量（仍远小于 80 MHz 60 Hz 门限），含叠层时 +2400us 稳保 0.00% 撕裂 */
+        est_tx_us += (has_voice_arc || has_sub_ov || has_chrome_ov) ? 2400ULL : 2000ULL;
     }
     if (has_voice_arc) {
-        /* 内部 SRAM 行突发 + 实心 sa==255 直写后，声波双胶囊整帧额外墙钟仅约 +450us，防止误踢出 fast_60 */
+        /* 内部 SRAM 行突发 + SWAR 并发混色后，声波双胶囊整帧额外墙钟 < 450us */
         est_tx_us += 450ULL;
     }
     if (has_sub_ov) {
-        est_tx_us += 350ULL;
+        /* 128 位 PIE 8 像素并发混色 + 稀疏点内部 SRAM 突发后，卡片淡入淡出额外耗时已降至 < 500us */
+        est_tx_us += has_sub_fade ? 500ULL : 320ULL;
     }
-    if (s_home_reply_chrome_vis) {
-        est_tx_us += 80ULL;
+    if (has_chrome_ov) {
+        est_tx_us += 100ULL;
     }
     uint64_t first_tx_us = ((uint64_t)w * first_lines * 2ULL * 2440000ULL) / (uint64_t)qhz +
                            ((qhz >= 60000000u) ? 80ULL : 180ULL);
@@ -3381,15 +3499,16 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
         int64_t scan_ymin = (int64_t)blank_us + ((int64_t)req_y0 * (int64_t)active_us) / (int64_t)h;
         int64_t scan_fend = (int64_t)blank_us + ((int64_t)y_first_end * (int64_t)active_us) / (int64_t)h;
         int64_t scan_ymax = (int64_t)blank_us + ((int64_t)req_y1 * (int64_t)active_us) / (int64_t)h;
+        int64_t first_prep_us = has_xfade ? 500LL : 0LL;
         bool can_use_cur = fresh_cycle &&
-                           (age + 140LL < scan_ymin) &&
-                           (age + (int64_t)first_tx_us + 200LL < scan_fend) &&
-                           (age + (int64_t)est_tx_us + 500LL < scan_ymax);
+                           (age + first_prep_us + 140LL < scan_ymin) &&
+                           (age + first_prep_us + (int64_t)first_tx_us + 200LL < scan_fend) &&
+                           (age + first_prep_us + (int64_t)est_tx_us + 500LL < scan_ymax);
         if (!can_use_cur && period_us > 4000u) {
             int64_t next_blank_us = blank_ts + (int64_t)period_us;
             int64_t rem_us = next_blank_us - now_us;
-            int64_t wake_lead = has_xfade ? 1050LL : (has_voice_arc ? 960LL : 520LL);
-            int64_t flash_close_lead = wake_lead + 340LL;
+            int64_t wake_lead = has_xfade ? 1150LL : ((has_voice_arc || has_sub_fade) ? 980LL : (has_sub_ov ? 760LL : 520LL));
+            int64_t flash_close_lead = wake_lead + (has_xfade ? 520LL : 340LL);
             if (rem_us > (wake_lead + 160LL) && rem_us < (int64_t)period_us) {
                 /* TE 等待纯空窗保持 always_safe=true 让 Core 0 用 4KB 静态内部缓冲满速预读，至起飞前提前 240us 关闸零撞车 */
                 if (rem_us > (flash_close_lead + 220LL)) {
@@ -3518,8 +3637,8 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
                 (s_home_arc_buf && s_home_arc_opa > 0u && s_home_arc_w > 0 && s_home_arc_h > 0 &&
                  y1 >= s_home_arc_y && y0 < s_home_arc_y + s_home_arc_h);
             const bool sub_hit =
-                (sub_buf && sub_w > 0 && sub_h > 0 && y1 >= sub_y && y0 < sub_y + sub_h);
-            const bool chrome_hit = (s_home_reply_chrome_vis && y1 >= 22 && y0 <= 40);
+                (has_sub_ov && y1 >= sub_y && y0 < sub_y + sub_h);
+            const bool chrome_hit = (has_chrome_ov && y1 >= 22 && y0 <= 40);
             const bool has_overlays = tap_hit || pill_hit || arc_hit || sub_hit || chrome_hit;
             const size_t stripe_bytes = (size_t)sh * row_bytes;
             const size_t total_px = (size_t)sh * (size_t)w;
@@ -3608,8 +3727,8 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
                 (s_home_arc_buf && s_home_arc_opa > 0u && s_home_arc_w > 0 && s_home_arc_h > 0 &&
                  y1 >= s_home_arc_y && y0 < s_home_arc_y + s_home_arc_h);
             const bool sub_hit =
-                (sub_buf && sub_w > 0 && sub_h > 0 && y1 >= sub_y && y0 < sub_y + sub_h);
-            const bool chrome_hit = (s_home_reply_chrome_vis && y1 >= 22 && y0 <= 40);
+                (has_sub_ov && y1 >= sub_y && y0 < sub_y + sub_h);
+            const bool chrome_hit = (has_chrome_ov && y1 >= 22 && y0 <= 40);
             const bool has_overlays = tap_hit || pill_hit || arc_hit || sub_hit || chrome_hit;
 
             if (w32 == 0u && (y0 + base_delta >= 0) && (y1 + base_delta < h)) {
@@ -3755,8 +3874,8 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
             align_frame_start_to_te(fast_60, (uint16_t)req_y0, (uint16_t)req_y1,
                                     (uint32_t)first_tx_us, (uint32_t)est_tx_us);
         } else {
-            /* 仅在等待上一条 DMA 完成的安全余量窗口内开放 Core 0 3KB Flash 预读（~185us），提前 210us 自动关闸数学保零撞车 */
-            if (s_fctx.dma_inflight && y1 < req_y1) {
+            /* 仅在非叠化帧的 DMA 传输空窗开放 Core 0 3KB Flash 预读；双槽叠化期间禁开条带间隙 Flash 窗，根治 expr 0.96% 撕裂 */
+            if (!has_xfade && s_fctx.dma_inflight && y1 < req_y1) {
                 int32_t inf_h = s_fctx.inflight_y2 - s_fctx.inflight_y1 + 1;
                 uint32_t inf_tx = (inf_h > 0)
                                       ? (uint32_t)(((uint64_t)w * (uint64_t)inf_h * 2ULL * 2440000ULL) / (uint64_t)qhz)
@@ -3871,12 +3990,40 @@ bool botbod_disp_present_home(const uint16_t *avatar_buf, int32_t offset_y,
                                        sub_buf, sub_x, sub_y, sub_w, sub_h);
 }
 
-/* 顶层模态弹窗（高危审批卡 / 80 MHz 试运行框）60 FPS 弹簧弹入硬件双条带直出合成器 */
-bool botbod_disp_present_modal(const uint16_t *bg_buf, const uint16_t *card_buf,
-                               int32_t card_x, int32_t card_y,
-                               int32_t card_w, int32_t card_h,
-                               int32_t card_radius,
-                               int32_t req_y0, int32_t req_y1) {
+/* 非主页纯净背景 + 顶部胶囊 60 FPS 直出：严格屏蔽主页构图偏移、声波双胶囊与顶栏微光条，彻底杜绝跨页泄漏 */
+bool botbod_disp_present_bg_pill(const uint16_t *bg_buf,
+                                 int32_t req_y0, int32_t req_y1,
+                                 const uint16_t *pill_buf, int32_t pill_x, int32_t pill_y,
+                                 int32_t pill_w, int32_t pill_h) {
+    int32_t saved_shift = s_home_compose_shift_y;
+    uint8_t saved_arc_opa = s_home_arc_opa;
+    bool saved_chrome_vis = s_home_reply_chrome_vis;
+    uint8_t saved_chrome_opa = s_home_reply_chrome_opa;
+    uint8_t saved_sub_opa = s_home_sub_opa;
+    s_home_compose_shift_y = 0;
+    s_home_arc_opa = 0u;
+    s_home_reply_chrome_vis = false;
+    s_home_reply_chrome_opa = 0u;
+    s_home_sub_opa = 0u;
+    bool ok = botbod_disp_present_home_blend_q8(bg_buf, 0, NULL, 0, 32u,
+                                                req_y0, req_y1,
+                                                pill_buf, pill_x, pill_y, pill_w, pill_h,
+                                                NULL, 0, 0, 0, 0);
+    s_home_compose_shift_y = saved_shift;
+    s_home_arc_opa = saved_arc_opa;
+    s_home_reply_chrome_vis = saved_chrome_vis;
+    s_home_reply_chrome_opa = saved_chrome_opa;
+    s_home_sub_opa = saved_sub_opa;
+    return ok;
+}
+
+/* 顶层模态弹窗（高危审批卡 / 80 MHz 试运行框）60 FPS 双程入场/退场硬件双条带直出合成器 */
+bool botbod_disp_present_modal_ex(const uint16_t *bg_buf, const uint16_t *card_buf,
+                                  int32_t card_x, int32_t card_y,
+                                  int32_t card_w, int32_t card_h,
+                                  int32_t card_radius,
+                                  uint8_t card_opa, uint8_t bg_dim_q8,
+                                  int32_t req_y0, int32_t req_y1) {
     if (!bg_buf || !card_buf || card_w <= 0 || card_h <= 0 ||
         !s_panel || !s_stripe_buf[0] || !s_stripe_buf[1]) {
         return false;
@@ -3894,6 +4041,8 @@ bool botbod_disp_present_modal(const uint16_t *bg_buf, const uint16_t *card_buf,
         req_y1 = h - 1;
     }
     const int32_t req_h = req_y1 - req_y0 + 1;
+    const uint32_t card_w32 = (card_opa >= 250u) ? 32u : (((uint32_t)card_opa * 32u + 128u) >> 8);
+    const uint32_t dim_w32 = (bg_dim_q8 <= 4u) ? 0u : (((uint32_t)bg_dim_q8 * 32u + 128u) >> 8);
 
     wait_compositor_dma_idle();
 
@@ -3905,6 +4054,9 @@ bool botbod_disp_present_modal(const uint16_t *bg_buf, const uint16_t *card_buf,
     uint32_t total_bytes = (uint32_t)w * (uint32_t)req_h * 2u;
     uint32_t first_lines = (req_h < (int32_t)BOTBOD_DISP_STRIPE_H) ? (uint32_t)req_h : BOTBOD_DISP_STRIPE_H;
     uint64_t est_tx_us = ((uint64_t)total_bytes * 2440000ULL) / (uint64_t)qhz;
+    if (dim_w32 > 0u || (card_w32 > 0u && card_w32 < 32u)) {
+        est_tx_us += 900ULL;
+    }
     uint64_t first_tx_us = ((uint64_t)w * first_lines * 2ULL * 2440000ULL) / (uint64_t)qhz +
                            ((qhz >= 60000000u) ? 80ULL : 180ULL);
     int64_t scan_reach_first = (int64_t)blank_us +
@@ -3940,7 +4092,7 @@ bool botbod_disp_present_modal(const uint16_t *bg_buf, const uint16_t *card_buf,
             uint16_t *drow = dst_stripe + (size_t)ly * (size_t)w;
             const uint16_t *bg_row = bg_buf + (size_t)sy * (size_t)w;
 
-            if (sy >= card_y && sy < card_y + card_h) {
+            if (card_w32 > 0u && sy >= card_y && sy < card_y + card_h) {
                 int32_t cy = sy - card_y;
                 int32_t trim = 0;
                 if (card_radius >= 30) {
@@ -3972,25 +4124,48 @@ bool botbod_disp_present_modal(const uint16_t *bg_buf, const uint16_t *card_buf,
                         x_end--;
                     }
                 }
-                /* 三段无重叠 128 位 PIE 拷贝：左背景 + 中卡片 + 右背景，直接砍掉 66% PSRAM 重复读 */
                 if (x_end > x_start) {
-                    if (x_start > 0) {
-                        pie_copy_bytes_fast((uint8_t *)drow, (const uint8_t *)bg_row,
-                                            (size_t)x_start * sizeof(uint16_t));
-                    }
-                    const uint8_t *csrc = (const uint8_t *)(crow + (size_t)(x_start - card_x));
-                    pie_copy_bytes_fast((uint8_t *)(drow + x_start), csrc,
-                                        (size_t)(x_end - x_start) * sizeof(uint16_t));
-                    if (x_end < w) {
-                        pie_copy_bytes_fast((uint8_t *)(drow + x_end),
-                                            (const uint8_t *)(bg_row + x_end),
-                                            (size_t)(w - x_end) * sizeof(uint16_t));
+                    if (card_w32 >= 32u) {
+                        /* 全不透明卡片三段无重叠拷贝（仅对两侧背景按需压暗），零额外开销 */
+                        if (x_start > 0) {
+                            pie_copy_bytes_fast((uint8_t *)drow, (const uint8_t *)bg_row,
+                                                (size_t)x_start * sizeof(uint16_t));
+                            if (dim_w32 > 0u) {
+                                blend_row_sram_w32_fast(drow, s_zero_row, x_start, dim_w32);
+                            }
+                        }
+                        const uint8_t *csrc = (const uint8_t *)(crow + (size_t)(x_start - card_x));
+                        pie_copy_bytes_fast((uint8_t *)(drow + x_start), csrc,
+                                            (size_t)(x_end - x_start) * sizeof(uint16_t));
+                        if (x_end < w) {
+                            pie_copy_bytes_fast((uint8_t *)(drow + x_end),
+                                                (const uint8_t *)(bg_row + x_end),
+                                                (size_t)(w - x_end) * sizeof(uint16_t));
+                            if (dim_w32 > 0u) {
+                                blend_row_sram_w32_fast(drow + x_end, s_zero_row, w - x_end, dim_w32);
+                            }
+                        }
+                    } else {
+                        /* 半透明淡入/淡出：整行背景先同步压暗/亮回，再 128 位 PIE 将卡片混入圆角区间 */
+                        pie_copy_bytes_fast((uint8_t *)drow, (const uint8_t *)bg_row, row_bytes);
+                        if (dim_w32 > 0u) {
+                            blend_row_sram_w32_fast(drow, s_zero_row, w, dim_w32);
+                        }
+                        blend_row_sram_w32_fast(drow + x_start,
+                                                crow + (size_t)(x_start - card_x),
+                                                x_end - x_start, card_w32);
                     }
                 } else {
                     pie_copy_bytes_fast((uint8_t *)drow, (const uint8_t *)bg_row, row_bytes);
+                    if (dim_w32 > 0u) {
+                        blend_row_sram_w32_fast(drow, s_zero_row, w, dim_w32);
+                    }
                 }
             } else {
                 pie_copy_bytes_fast((uint8_t *)drow, (const uint8_t *)bg_row, row_bytes);
+                if (dim_w32 > 0u) {
+                    blend_row_sram_w32_fast(drow, s_zero_row, w, dim_w32);
+                }
             }
         }
         int64_t tr1 = esp_timer_get_time();
@@ -4007,6 +4182,331 @@ bool botbod_disp_present_modal(const uint16_t *bg_buf, const uint16_t *card_buf,
         uint32_t prev_te = s_fctx.te_wait_us;
         if (s_fctx.stripe_idx == 0u) {
             align_frame_start_to_te(fast_60, (uint16_t)req_y0, (uint16_t)req_y1,
+                                    (uint32_t)first_tx_us, (uint32_t)est_tx_us);
+        } else {
+            wait_compositor_dma_idle();
+        }
+        if (!fast_60 && s_te.enabled) {
+            te_read_snapshot(&blank_ts, &seq, &period_us, &blank_us);
+            active_us = (period_us > blank_us + 1000u) ? (period_us - blank_us) : (period_us - 500u);
+            int32_t guard_y = y1 + BOTBOD_CHASE_MARGIN_LINES;
+            if (guard_y > h) guard_y = h;
+            int64_t target_us = s_fctx.frame_te_base_us + (int64_t)blank_us +
+                                ((int64_t)guard_y * (int64_t)active_us) / (int64_t)h;
+            int64_t now_us = esp_timer_get_time();
+            if (now_us < target_us && (target_us - now_us) < (int64_t)period_us) {
+                wait_until_us(target_us);
+                int64_t wdt = esp_timer_get_time() - now_us;
+                if (wdt > 0) s_fctx.te_wait_us += (uint32_t)wdt;
+            }
+        }
+        s_fctx.stripe_idx++;
+
+        uint32_t tidx = s_fctx.cur_stripe_cnt;
+        if (tidx < BOTBOD_DISP_MAX_TRACE_STRIPES) {
+            botbod_stripe_trace_t *tr = &s_fctx.cur_stripes[tidx];
+            tr->x1 = 0;
+            tr->y1 = (int16_t)y0;
+            tr->x2 = (int16_t)(w - 1);
+            tr->y2 = (int16_t)y1;
+            tr->render_us = seg_r;
+            tr->fwait_us = 0u;
+            tr->swap_us = seg_sw;
+            tr->te_us = s_fctx.te_wait_us - prev_te;
+            tr->tx_us = 0u;
+            tr->tear = 0u;
+            s_fctx.cur_stripe_cnt = tidx + 1u;
+        }
+        (void)xSemaphoreTake(s_dma_done_sem, 0);
+        s_fctx.inflight_y1 = y0;
+        s_fctx.inflight_y2 = y1;
+        s_fctx.inflight_trace_idx = tidx;
+        s_fctx.inflight_start_us = esp_timer_get_time();
+        if (s_fctx.first_tx_start_us == 0) {
+            s_fctx.first_tx_start_us = s_fctx.inflight_start_us;
+        }
+        s_fctx.dma_inflight = true;
+
+        esp_err_t ret = esp_lcd_panel_draw_bitmap(s_panel, 0, y0, w, y1 + 1, dst_stripe);
+        if (ret != ESP_OK) {
+            s_fctx.dma_inflight = false;
+            xSemaphoreGive(s_dma_done_sem);
+        }
+        cur_buf ^= 1;
+    }
+
+    finish_compositor_frame(pure_render_us, false);
+    return true;
+}
+
+bool botbod_disp_present_modal(const uint16_t *bg_buf, const uint16_t *card_buf,
+                               int32_t card_x, int32_t card_y,
+                               int32_t card_w, int32_t card_h,
+                               int32_t card_radius,
+                               int32_t req_y0, int32_t req_y1) {
+    return botbod_disp_present_modal_ex(bg_buf, card_buf, card_x, card_y, card_w, card_h,
+                                        card_radius, 255u, 0u, req_y0, req_y1);
+}
+
+/* 全屏 60 FPS 硬件双条带转场合成器（上滑快捷面板 / 下滑历史对话 / 笔记与滑条淡入淡出 / 设置一二级子页视差推拉）：
+ * 完全复用现成双页 PSRAM 快照池与 128 位 PIE 引擎，彻底告别 LVGL 466x466 全屏离屏透明软混低帧跳动！ */
+bool botbod_disp_present_transition(const uint16_t *from_buf, const uint16_t *to_buf,
+                                    botbod_disp_trans_kind_t kind, uint8_t prog_q8) {
+    if (!from_buf || !to_buf || !s_panel || !s_stripe_buf[0] || !s_stripe_buf[1]) {
+        return false;
+    }
+    const int32_t w = (int32_t)s_hor_res;
+    const int32_t h = (int32_t)s_ver_res;
+    if (w <= 0 || h <= 0 || w > (int32_t)BOTBOD_DISP_HOR_RES) {
+        return false;
+    }
+
+    wait_compositor_dma_idle();
+
+    int64_t blank_ts = 0;
+    uint32_t seq = 0, period_us = 0, blank_us = 0;
+    te_read_snapshot(&blank_ts, &seq, &period_us, &blank_us);
+    uint32_t active_us = (period_us > blank_us + 1000u) ? (period_us - blank_us) : (period_us - 500u);
+    uint32_t qhz = s_qspi_hz ? s_qspi_hz : 40000000u;
+    uint32_t total_bytes = (uint32_t)w * (uint32_t)h * 2u;
+    uint64_t est_tx_us = ((uint64_t)total_bytes * 2440000ULL) / (uint64_t)qhz + 950ULL;
+    uint64_t first_tx_us = ((uint64_t)BOTBOD_DISP_STRIPE_BYTES * 2440000ULL) / (uint64_t)qhz + 180ULL;
+    int64_t scan_reach_first = (int64_t)blank_us +
+                               ((int64_t)(BOTBOD_DISP_STRIPE_H - 1u) * (int64_t)active_us) / (int64_t)h;
+    bool fast_60 = (est_tx_us * 100ULL < (uint64_t)period_us * 88ULL) &&
+                   ((int64_t)first_tx_us + 200LL < scan_reach_first);
+
+    uint32_t saved_seq = s_fctx.last_used_te_seq;
+    uint32_t saved_ema = s_fctx.ema_wall_per_kb_us;
+    memset(&s_fctx, 0, sizeof(s_fctx));
+    s_fctx.last_used_te_seq = saved_seq;
+    s_fctx.ema_wall_per_kb_us = saved_ema;
+    s_fctx.active = true;
+    s_fctx.fast_60hz = fast_60;
+    s_fctx.est_bytes = total_bytes;
+    s_fctx.y_min = 0u;
+    s_fctx.y_max = (uint16_t)(h - 1);
+    s_compositor_dma_mode = true;
+
+    const size_t row_bytes = (size_t)w * 2u;
+    const int32_t p = (int32_t)prog_q8;
+    const int32_t inv_p = 255 - p;
+    uint32_t pure_render_us = 0u;
+    int cur_buf = 0;
+
+    /* 预计算各转场模式的几何边界与 32 级 PIE 权重 */
+    int32_t split_y = 0;
+    int32_t split_x = 0;
+    int32_t par_x = 0;
+    int32_t lift_dy = 0;
+    uint32_t dim_w32 = 0u;
+    uint32_t fade_w32 = 0u;
+
+    switch (kind) {
+        case BOTBOD_TRANS_SLIDE_UP:
+            split_y = h - ((p * h + 128) >> 8);
+            if (split_y < 0) split_y = 0;
+            if (split_y > h) split_y = h;
+            dim_w32 = (uint32_t)((p * 16) >> 8);
+            break;
+        case BOTBOD_TRANS_EXIT_DOWN:
+            split_y = (p * h + 128) >> 8;
+            if (split_y < 0) split_y = 0;
+            if (split_y > h) split_y = h;
+            dim_w32 = (uint32_t)((inv_p * 16) >> 8);
+            break;
+        case BOTBOD_TRANS_SLIDE_DOWN:
+            split_y = (p * h + 128) >> 8;
+            if (split_y < 0) split_y = 0;
+            if (split_y > h) split_y = h;
+            dim_w32 = (uint32_t)((p * 16) >> 8);
+            break;
+        case BOTBOD_TRANS_EXIT_UP:
+            split_y = h - ((p * h + 128) >> 8);
+            if (split_y < 0) split_y = 0;
+            if (split_y > h) split_y = h;
+            dim_w32 = (uint32_t)((inv_p * 16) >> 8);
+            break;
+        case BOTBOD_TRANS_PUSH_LEFT:
+            split_x = (w - ((p * w + 128) >> 8)) & ~1;
+            if (split_x < 0) split_x = 0;
+            if (split_x > w) split_x = w;
+            par_x = (p * w) >> 10;
+            if (par_x + split_x > w) par_x = w - split_x;
+            dim_w32 = (uint32_t)((p * 18) >> 8);
+            break;
+        case BOTBOD_TRANS_POP_RIGHT:
+            split_x = ((p * w + 128) >> 8) & ~1;
+            if (split_x < 0) split_x = 0;
+            if (split_x > w) split_x = w;
+            par_x = (inv_p * w) >> 10;
+            if (par_x + split_x > w) par_x = w - split_x;
+            dim_w32 = (uint32_t)((inv_p * 18) >> 8);
+            break;
+        case BOTBOD_TRANS_FADE_LIFT:
+            fade_w32 = (p >= 251) ? 32u : (uint32_t)((p * 32 + 128) >> 8);
+            lift_dy = (inv_p * 28 + 128) >> 8;
+            break;
+        case BOTBOD_TRANS_FADE_DROP:
+            fade_w32 = (p >= 251) ? 0u : (uint32_t)((inv_p * 32 + 128) >> 8);
+            lift_dy = (p * 28 + 128) >> 8;
+            break;
+        default:
+            break;
+    }
+
+    for (int32_t y0 = 0; y0 < h; y0 += (int32_t)BOTBOD_DISP_STRIPE_H) {
+        int32_t y1 = y0 + (int32_t)BOTBOD_DISP_STRIPE_H - 1;
+        if (y1 >= h) y1 = h - 1;
+        int32_t sh = y1 - y0 + 1;
+        uint16_t *dst_stripe = (uint16_t *)s_stripe_buf[cur_buf];
+
+        int64_t tr0 = esp_timer_get_time();
+        for (int32_t ly = 0; ly < sh; ++ly) {
+            int32_t sy = y0 + ly;
+            uint16_t *drow = dst_stripe + (size_t)ly * (size_t)w;
+            switch (kind) {
+                case BOTBOD_TRANS_SLIDE_UP:
+                    if (sy < split_y) {
+                        pie_copy_bytes_fast((uint8_t *)drow,
+                                            (const uint8_t *)(from_buf + (size_t)sy * (size_t)w),
+                                            row_bytes);
+                        if (dim_w32 > 0u) {
+                            blend_row_sram_w32_fast(drow, s_zero_row, w, dim_w32);
+                        }
+                    } else {
+                        int32_t ty = sy - split_y;
+                        pie_copy_bytes_fast((uint8_t *)drow,
+                                            (const uint8_t *)(to_buf + (size_t)ty * (size_t)w),
+                                            row_bytes);
+                    }
+                    break;
+                case BOTBOD_TRANS_EXIT_DOWN:
+                    if (sy < split_y) {
+                        pie_copy_bytes_fast((uint8_t *)drow,
+                                            (const uint8_t *)(to_buf + (size_t)sy * (size_t)w),
+                                            row_bytes);
+                        if (dim_w32 > 0u) {
+                            blend_row_sram_w32_fast(drow, s_zero_row, w, dim_w32);
+                        }
+                    } else {
+                        int32_t fy = sy - split_y;
+                        pie_copy_bytes_fast((uint8_t *)drow,
+                                            (const uint8_t *)(from_buf + (size_t)fy * (size_t)w),
+                                            row_bytes);
+                    }
+                    break;
+                case BOTBOD_TRANS_SLIDE_DOWN:
+                    if (sy < split_y) {
+                        int32_t ty = sy + (h - split_y);
+                        pie_copy_bytes_fast((uint8_t *)drow,
+                                            (const uint8_t *)(to_buf + (size_t)ty * (size_t)w),
+                                            row_bytes);
+                    } else {
+                        pie_copy_bytes_fast((uint8_t *)drow,
+                                            (const uint8_t *)(from_buf + (size_t)sy * (size_t)w),
+                                            row_bytes);
+                        if (dim_w32 > 0u) {
+                            blend_row_sram_w32_fast(drow, s_zero_row, w, dim_w32);
+                        }
+                    }
+                    break;
+                case BOTBOD_TRANS_EXIT_UP:
+                    if (sy < split_y) {
+                        int32_t fy = sy + (h - split_y);
+                        pie_copy_bytes_fast((uint8_t *)drow,
+                                            (const uint8_t *)(from_buf + (size_t)fy * (size_t)w),
+                                            row_bytes);
+                    } else {
+                        pie_copy_bytes_fast((uint8_t *)drow,
+                                            (const uint8_t *)(to_buf + (size_t)sy * (size_t)w),
+                                            row_bytes);
+                        if (dim_w32 > 0u) {
+                            blend_row_sram_w32_fast(drow, s_zero_row, w, dim_w32);
+                        }
+                    }
+                    break;
+                case BOTBOD_TRANS_PUSH_LEFT:
+                    if (split_x > 0) {
+                        pie_copy_bytes_fast((uint8_t *)drow,
+                                            (const uint8_t *)(from_buf + (size_t)sy * (size_t)w + par_x),
+                                            (size_t)split_x * sizeof(uint16_t));
+                        if (dim_w32 > 0u) {
+                            blend_row_sram_w32_fast(drow, s_zero_row, split_x, dim_w32);
+                        }
+                    }
+                    if (split_x < w) {
+                        pie_copy_bytes_fast((uint8_t *)(drow + split_x),
+                                            (const uint8_t *)(to_buf + (size_t)sy * (size_t)w),
+                                            (size_t)(w - split_x) * sizeof(uint16_t));
+                    }
+                    break;
+                case BOTBOD_TRANS_POP_RIGHT:
+                    if (split_x > 0) {
+                        pie_copy_bytes_fast((uint8_t *)drow,
+                                            (const uint8_t *)(to_buf + (size_t)sy * (size_t)w + par_x),
+                                            (size_t)split_x * sizeof(uint16_t));
+                        if (dim_w32 > 0u) {
+                            blend_row_sram_w32_fast(drow, s_zero_row, split_x, dim_w32);
+                        }
+                    }
+                    if (split_x < w) {
+                        pie_copy_bytes_fast((uint8_t *)(drow + split_x),
+                                            (const uint8_t *)(from_buf + (size_t)sy * (size_t)w),
+                                            (size_t)(w - split_x) * sizeof(uint16_t));
+                    }
+                    break;
+                case BOTBOD_TRANS_FADE_LIFT: {
+                    int32_t ty = sy - lift_dy;
+                    if (fade_w32 >= 32u && ty >= 0 && ty < h) {
+                        pie_copy_bytes_fast((uint8_t *)drow,
+                                            (const uint8_t *)(to_buf + (size_t)ty * (size_t)w),
+                                            row_bytes);
+                    } else {
+                        pie_copy_bytes_fast((uint8_t *)drow,
+                                            (const uint8_t *)(from_buf + (size_t)sy * (size_t)w),
+                                            row_bytes);
+                        if (fade_w32 > 0u && ty >= 0 && ty < h) {
+                            blend_row_sram_w32_fast(drow, to_buf + (size_t)ty * (size_t)w, w, fade_w32);
+                        }
+                    }
+                    break;
+                }
+                case BOTBOD_TRANS_FADE_DROP: {
+                    int32_t fy = sy - lift_dy;
+                    pie_copy_bytes_fast((uint8_t *)drow,
+                                        (const uint8_t *)(to_buf + (size_t)sy * (size_t)w),
+                                        row_bytes);
+                    if (fade_w32 >= 32u && fy >= 0 && fy < h) {
+                        pie_copy_bytes_fast((uint8_t *)drow,
+                                            (const uint8_t *)(from_buf + (size_t)fy * (size_t)w),
+                                            row_bytes);
+                    } else if (fade_w32 > 0u && fy >= 0 && fy < h) {
+                        blend_row_sram_w32_fast(drow, from_buf + (size_t)fy * (size_t)w, w, fade_w32);
+                    }
+                    break;
+                }
+                default:
+                    pie_copy_bytes_fast((uint8_t *)drow,
+                                        (const uint8_t *)(to_buf + (size_t)sy * (size_t)w),
+                                        row_bytes);
+                    break;
+            }
+        }
+        int64_t tr1 = esp_timer_get_time();
+        uint32_t seg_r = (tr1 > tr0) ? (uint32_t)(tr1 - tr0) : 0u;
+        pure_render_us += seg_r;
+
+        size_t pixels = (size_t)w * (size_t)sh;
+        swap_rgb565_sram_fast((uint8_t *)dst_stripe, pixels);
+        int64_t ts1 = esp_timer_get_time();
+        uint32_t seg_sw = (ts1 > tr1) ? (uint32_t)(ts1 - tr1) : 0u;
+        s_fctx.swap_us += seg_sw;
+        s_fctx.actual_bytes += (uint32_t)(pixels * 2u);
+
+        uint32_t prev_te = s_fctx.te_wait_us;
+        if (s_fctx.stripe_idx == 0u) {
+            align_frame_start_to_te(fast_60, 0u, (uint16_t)(h - 1),
                                     (uint32_t)first_tx_us, (uint32_t)est_tx_us);
         } else {
             wait_compositor_dma_idle();

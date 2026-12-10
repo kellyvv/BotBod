@@ -1119,6 +1119,156 @@ int main(int argc, char **argv) {
         assert(strcmp(preply, "@portal.stop ok") == 0 && !s_stub_softap_active);
     }
 
+    /* 10. 验证全链路 UTF-8 多字节完整边界拷贝/尾部修剪与超长中文 UI 字段防半字乱码 */
+    {
+        /* 本地严格 RFC 3629 UTF-8 合法性验证（检查无孤立续字节、无残缺尾字节、无代理区/过长编码） */
+        const char *utf8_cases[16];
+        size_t utf8_case_n = 0u;
+
+        char buf[32];
+        assert(botbod_utf8_copy(NULL, 0u, "abc") == 0u);
+        buf[0] = 'X';
+        assert(botbod_utf8_copy(buf, 1u, "北京") == 0u && buf[0] == '\0');
+
+        const char *zh8 = "北京上海深圳云伞"; /* 8 字 × 3 字节 = 24 字节 */
+        for (size_t cap = 2u; cap <= 12u; ++cap) {
+            size_t written = botbod_utf8_copy(buf, cap, zh8);
+            assert(written < cap);
+            assert((written % 3u) == 0u);
+            assert(written == ((cap - 1u) / 3u) * 3u);
+            assert(buf[written] == '\0');
+            assert(memcmp(buf, zh8, written) == 0);
+        }
+
+        /* 含非法孤立续字节、0xFF、过长编码 \xC0\xAF、代理区 \xED\xA0\x80 与尾部半字 \xE6\xB7 */
+        const char dirty_utf8[] =
+            "\x80\xFF\xE5\x8C\x97\xC0\xAF\xE6\xB7\xB1\xED\xA0\x80\xE5\x9C\xB3\xE6\xB7";
+        size_t clean_len = botbod_utf8_copy(buf, sizeof(buf), dirty_utf8);
+        assert(strcmp(buf, "北深圳") == 0 && clean_len == strlen("北深圳"));
+
+        /* 4 字节 Emoji + 中文在任意极窄缓冲下截断均不得残留残缺字节 */
+        const char *emoji_zh = "A\xF0\x9F\x9A\x80深";
+        assert(botbod_utf8_copy(buf, 5u, emoji_zh) == 1u && strcmp(buf, "A") == 0);
+        assert(botbod_utf8_copy(buf, 6u, emoji_zh) == 5u && strcmp(buf, "A\xF0\x9F\x9A\x80") == 0);
+        assert(botbod_utf8_copy(buf, 8u, emoji_zh) == 5u && strcmp(buf, "A\xF0\x9F\x9A\x80") == 0);
+        assert(botbod_utf8_copy(buf, 9u, emoji_zh) == 8u && strcmp(buf, emoji_zh) == 0);
+
+        /* 模拟 snprintf 强行截断 3 字节汉字后通过 botbod_utf8_trim_tail_inplace 恢复完整码点 */
+        char raw_trunc[10];
+        memcpy(raw_trunc, zh8, 8u);
+        raw_trunc[8] = '\0'; /* 第 3 字“上”被截成 2 字节残片 */
+        assert(botbod_utf8_trim_tail_inplace(raw_trunc, sizeof(raw_trunc)) == 6u);
+        assert(strcmp(raw_trunc, "北京") == 0);
+        memcpy(raw_trunc, zh8, 7u);
+        raw_trunc[7] = '\0'; /* 第 3 字“上”被截成 1 字节残片 */
+        assert(botbod_utf8_trim_tail_inplace(raw_trunc, sizeof(raw_trunc)) == 6u);
+        assert(strcmp(raw_trunc, "北京") == 0);
+
+        /* 验证超长中文智能体名、Toast 与审批字段经 UI 核心截断后仍 100% 为合法 UTF-8 */
+        botbod_ui_core_reset();
+        botbod_ui_set_lang_en(false);
+        botbod_ui_bot_entry_t long_bots[1];
+        memset(long_bots, 0, sizeof(long_bots));
+        strcpy(long_bots[0].id, "long-zh-bot");
+        botbod_utf8_copy(long_bots[0].display_name, sizeof(long_bots[0].display_name),
+                         "北京上海深圳广州杭州成都重庆武汉西安南京苏州咖啡雨伞超级助手");
+        assert(botbod_ui_update_bots(long_bots, 1u, "long-zh-bot"));
+        assert(botbod_ui_set_active_bot("long-zh-bot", NULL));
+
+        botbod_ui_snapshot_t zsnap;
+        botbod_ui_get_snapshot(&zsnap);
+        utf8_cases[utf8_case_n++] = zsnap.active_bot_display;
+        utf8_cases[utf8_case_n++] = zsnap.toast_text;
+
+        botbod_ui_show_toast("超长中文提示北京上海深圳广州杭州成都重庆武汉西安南京苏州雨伞云朵测试");
+        botbod_ui_get_snapshot(&zsnap);
+        utf8_cases[utf8_case_n++] = zsnap.toast_text;
+
+        botbod_ui_approval_item_t zapp;
+        memset(&zapp, 0, sizeof(zapp));
+        strcpy(zapp.approval_id, "apr-utf8-01");
+        strcpy(zapp.risk_level, "high");
+        botbod_utf8_copy(zapp.title, sizeof(zapp.title),
+                         "超长高危审批标题北京上海深圳广州杭州成都重庆武汉西安南京苏州雨伞云朵");
+        botbod_utf8_copy(zapp.summary, sizeof(zapp.summary),
+                         "超长高危审批说明包含北京上海深圳天气晴转多云雨伞咖啡高铁票会议纪要与系统配置确认");
+        zapp.option_count = 2u;
+        botbod_utf8_copy(zapp.options[0], sizeof(zapp.options[0]), "允许立即执行全部同步操作任务");
+        botbod_utf8_copy(zapp.options[1], sizeof(zapp.options[1]), "拒绝执行并保留现有历史数据");
+        zapp.ttl_seconds = 30;
+        zapp.deadline_ms = 31000ULL;
+        zapp.has_remote_options = true;
+        assert(botbod_ui_enqueue_approval(&zapp));
+        botbod_ui_get_snapshot(&zsnap);
+        assert(zsnap.has_approval);
+        utf8_cases[utf8_case_n++] = zsnap.current.title;
+        utf8_cases[utf8_case_n++] = zsnap.current.summary;
+        utf8_cases[utf8_case_n++] = zsnap.current.options[0];
+        utf8_cases[utf8_case_n++] = zsnap.current.options[1];
+
+        /* 直接向 botbod_ui_enqueue_approval 注入含残缺 UTF-8 字节与越界 option_count 的原始审批体，验证防御清洗 */
+        botbod_ui_core_reset();
+        botbod_ui_approval_item_t bad_app;
+        memset(&bad_app, 0, sizeof(bad_app));
+        strcpy(bad_app.approval_id, "apr-bad-utf8-02");
+        strcpy(bad_app.risk_level, "high");
+        static const char k_bad_title[] = "北京\xE4\xB8安全\xFF核验";
+        static const char k_bad_summary[] = "上海\x80\xC0深圳\xE6\x9C";
+        static const char k_bad_opt0[] = "允许\xE5\x90执行";
+        static const char k_bad_opt1[] = "拒绝\xF0\x9F";
+        memcpy(bad_app.title, k_bad_title, sizeof(k_bad_title) - 1u);
+        memcpy(bad_app.summary, k_bad_summary, sizeof(k_bad_summary) - 1u);
+        bad_app.option_count = 99u;
+        memcpy(bad_app.options[0], k_bad_opt0, sizeof(k_bad_opt0) - 1u);
+        memcpy(bad_app.options[1], k_bad_opt1, sizeof(k_bad_opt1) - 1u);
+        bad_app.ttl_seconds = 30;
+        bad_app.deadline_ms = 32000ULL;
+        assert(botbod_ui_enqueue_approval(&bad_app));
+        botbod_ui_snapshot_t bsnap;
+        botbod_ui_get_snapshot(&bsnap);
+        assert(bsnap.has_approval);
+        assert(bsnap.current.option_count == BOTBOD_OPTIONS_MAX);
+        assert(strcmp(bsnap.current.title, "北京安全核验") == 0);
+        assert(strcmp(bsnap.current.summary, "上海深圳") == 0);
+        assert(strcmp(bsnap.current.options[0], "允许执行") == 0);
+        assert(strcmp(bsnap.current.options[1], "拒绝") == 0);
+        utf8_cases[utf8_case_n++] = bsnap.current.title;
+        utf8_cases[utf8_case_n++] = bsnap.current.summary;
+        utf8_cases[utf8_case_n++] = bsnap.current.options[0];
+        utf8_cases[utf8_case_n++] = bsnap.current.options[1];
+
+        for (size_t ci = 0u; ci < utf8_case_n; ++ci) {
+            const unsigned char *p = (const unsigned char *)utf8_cases[ci];
+            assert(p != NULL && p[0] != '\0');
+            while (*p != '\0') {
+                if (p[0] < 0x80u) {
+                    p += 1;
+                } else if (p[0] >= 0xC2u && p[0] <= 0xDFu) {
+                    assert((p[1] & 0xC0u) == 0x80u);
+                    p += 2;
+                } else if (p[0] >= 0xE0u && p[0] <= 0xEFu) {
+                    assert((p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u);
+                    uint32_t cp = ((uint32_t)(p[0] & 0x0Fu) << 12) |
+                                  ((uint32_t)(p[1] & 0x3Fu) << 6) |
+                                  (uint32_t)(p[2] & 0x3Fu);
+                    assert(cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu));
+                    p += 3;
+                } else if (p[0] >= 0xF0u && p[0] <= 0xF4u) {
+                    assert((p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u &&
+                           (p[3] & 0xC0u) == 0x80u);
+                    uint32_t cp = ((uint32_t)(p[0] & 0x07u) << 18) |
+                                  ((uint32_t)(p[1] & 0x3Fu) << 12) |
+                                  ((uint32_t)(p[2] & 0x3Fu) << 6) |
+                                  (uint32_t)(p[3] & 0x3Fu);
+                    assert(cp >= 0x10000u && cp <= 0x10FFFFu);
+                    p += 4;
+                } else {
+                    assert(!"检测到非法或半字截断 UTF-8 字节流");
+                }
+            }
+        }
+    }
+
     printf("PASS: botbod-esp32 host C99 harness (all checks + concurrency)\n");
     return 0;
 }

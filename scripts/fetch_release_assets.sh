@@ -3,7 +3,7 @@
 set -euo pipefail
 
 REPO="${BOTBOD_REPO:-kellyvv/BotBod}"
-TAG="${BOTBOD_RELEASE_TAG:-v0.1.0}"
+TAG="${BOTBOD_RELEASE_TAG:-v0.2.0}"
 WITH_SF32=0
 WITH_SOURCES=0
 
@@ -31,7 +31,7 @@ while [ $# -gt 0 ]; do
 
 选项：
   --repo <owner/name>   指定 GitHub 仓库（默认：kellyvv/BotBod）
-  --tag <release-tag>   指定 Release 标签（默认：v0.1.0）
+  --tag <release-tag>   指定 Release 标签（默认：v0.2.0）
   --with-sf32           同时拉取立创·黄山派 SF32 388P 60 FPS 媒体流至 var/sf32/
   --with-sources        同时拉取 9 套原创角色底图压缩包并解压至 firmware/assets/src/
 EOF

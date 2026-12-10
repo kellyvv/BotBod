@@ -94,9 +94,11 @@ static uint32_t s_bbdv_blink_rng = 0x5A17C391u;
 static botbod_life_director_t s_life_dir;
 static atomic_bool s_bench_active = ATOMIC_VAR_INIT(false);
 
-/* 第二层：外部紧急打断序列号、三段式优雅收势意图队列、物理隔离双槽 8 帧 PIE 叠化与微呼吸平滑状态 */
-#define BOTBOD_XFADE_FRAMES 8u
-static const uint8_t k_xfade_w32[BOTBOD_XFADE_FRAMES] = {4u, 7u, 11u, 16u, 22u, 27u, 30u, 32u};
+/* 第二层：外部紧急打断序列号、三段式优雅收势意图队列、物理隔离双槽 15 帧 S 曲线 PIE 叠化与微呼吸平滑状态 */
+#define BOTBOD_XFADE_FRAMES 15u
+static const uint8_t k_xfade_w32[BOTBOD_XFADE_FRAMES] = {
+    1u, 2u, 4u, 6u, 9u, 12u, 16u, 20u, 23u, 26u, 28u, 30u, 31u, 31u, 32u
+};
 static atomic_uint_fast32_t s_interrupt_seq = ATOMIC_VAR_INIT(0u);
 static uint32_t s_seen_interrupt_seq = 0u;
 static bool s_bbdv_exiting_to_outro = false;
@@ -109,6 +111,12 @@ static bool s_bbdv_prefetch_start_xfade = false;
 static uint8_t s_bbdv_prefetch_xfade_w32 = 32u;
 static int8_t s_bbdv_prefetch_xfade_old_slot = -1;
 static int s_bbdv_prefetch_xfade_old_off_y_q8 = 0;
+/* 叠化中途二次打断视觉烘焙请求：在覆写新槽前先将上一帧真实混合画面原地烘焙入旧槽，消除 1 帧闪回倒跳 */
+static bool s_bbdv_prefetch_bake_xfade = false;
+static int8_t s_bbdv_prefetch_bake_cur_slot = -1;
+static int s_bbdv_prefetch_bake_old_off_q8 = 0;
+static int s_bbdv_prefetch_bake_cur_off_q8 = 0;
+static uint8_t s_bbdv_prefetch_bake_w32 = 0u;
 
 /* 第二层 + 第三层：待机微呼吸平滑归零（150ms）、零相位起振与拟人化收尾余韵（0.65s 回气 + 顺势自然眨眼） */
 static int s_breath_cur_off_y_q8 = 0;
@@ -639,6 +647,11 @@ static void reset_all_surfaces_locked(void) {
     s_bbdv_prefetch_xfade_w32 = 32u;
     s_bbdv_prefetch_xfade_old_slot = -1;
     s_bbdv_prefetch_xfade_old_off_y_q8 = 0;
+    s_bbdv_prefetch_bake_xfade = false;
+    s_bbdv_prefetch_bake_cur_slot = -1;
+    s_bbdv_prefetch_bake_old_off_q8 = 0;
+    s_bbdv_prefetch_bake_cur_off_q8 = 0;
+    s_bbdv_prefetch_bake_w32 = 0u;
     s_breath_cur_off_y_q8 = 0;
     s_breath_phase_start_ms = 0;
     s_breath_in_idle = false;
@@ -687,6 +700,11 @@ static void bbdv_invalidate_prefetch(void) {
     s_bbdv_prefetch_xfade_w32 = 32u;
     s_bbdv_prefetch_xfade_old_slot = -1;
     s_bbdv_prefetch_xfade_old_off_y_q8 = 0;
+    s_bbdv_prefetch_bake_xfade = false;
+    s_bbdv_prefetch_bake_cur_slot = -1;
+    s_bbdv_prefetch_bake_old_off_q8 = 0;
+    s_bbdv_prefetch_bake_cur_off_q8 = 0;
+    s_bbdv_prefetch_bake_w32 = 0u;
     s_bbdv_buf_fidx[0] = 0xFFFFFFFFu;
     s_bbdv_buf_fidx[1] = 0xFFFFFFFFu;
     s_bbdv_buf_gen[0] = 0u;
@@ -869,7 +887,18 @@ bool botbod_avatar_is_starling_60fps_active(void) {
 }
 
 static void bbdv_lookup_fidx_y_bounds(uint32_t fidx, int32_t *io_y0, int32_t *io_y1) {
-    if (!s_bbdv_ready || fidx >= s_bbdv_hdr.frame_count) {
+    if (!s_bbdv_ready) {
+        return;
+    }
+    if (fidx == 0xFFFFFFFEu) {
+        /* 叠化中途二次打断烘焙旧槽可能跨剪辑高度，保守并入全包所有剪辑的垂直活跃包络杜绝高处边带残影 */
+        for (uint32_t c = 0u; c < s_bbdv_hdr.clip_count && c < BOTBOD_BBDV_MAX_CLIPS; ++c) {
+            if (s_bbdv_clip_y0[c] < *io_y0) *io_y0 = s_bbdv_clip_y0[c];
+            if (s_bbdv_clip_y1[c] > *io_y1) *io_y1 = s_bbdv_clip_y1[c];
+        }
+        return;
+    }
+    if (fidx >= s_bbdv_hdr.frame_count) {
         return;
     }
     for (uint32_t c = 0u; c < s_bbdv_hdr.clip_count && c < BOTBOD_BBDV_MAX_CLIPS; ++c) {
@@ -1839,13 +1868,23 @@ static bool bbdv_prefetch_next_frame(uint8_t mood_state, uint8_t cur_front_idx) 
                      (s_bbdv_buf_gen[cur_front_idx] == s_bbdv_reset_gen) &&
                      (s_bbdv_buf_fidx[cur_front_idx] != 0xFFFFFFFFu);
 
+    /* 若此前在双槽叠化中途因关键帧重对齐置位 s_bbdv_need_keyframe，只要旧槽仍有效即保留叠化上下文平滑续接，绝不 1 帧硬跳 */
+    bool resume_xfade_kf = !switched && s_xfade_active && s_bbdv_need_keyframe &&
+                           (s_xfade_old_slot < 2u) &&
+                           (s_bbdv_buf_gen[s_xfade_old_slot] == s_bbdv_reset_gen) &&
+                           (s_bbdv_buf_fidx[s_xfade_old_slot] != 0xFFFFFFFFu);
+    if (switched) {
+        s_xfade_active = false;
+        s_xfade_step = 0u;
+    }
+
     const botbod_bbdv_clip_desc_t *idle_clip = botbod_bbdv_find_clip(&s_bbdv_hdr, 0u);
     uint32_t idle_center_fidx =
         (idle_clip && (idle_clip->flags & BOTBOD_BBDV_CLIP_POSE_AXIS) != 0u)
             ? (idle_clip->start_frame + ((idle_clip->frame_count > 1u) ? ((idle_clip->frame_count - 1u) / 2u) : 0u))
             : (idle_clip ? idle_clip->start_frame : 0u);
 
-    /* 解析实际执行状态（支持三段式剪辑优雅走完 Outro 与单次欢呼完整落地收势） */
+    /* 解析实际执行状态（支持三段式剪辑优雅走完 Outro、单次欢呼完整落地与全路径 15 帧平滑叠化） */
     uint16_t eff_state = want_state;
     bool start_xfade = false;
     bool outro_just_finished = false;
@@ -1856,6 +1895,7 @@ static bool bbdv_prefetch_next_frame(uint8_t mood_state, uint8_t cur_front_idx) 
 
     if (prev_valid) {
         const botbod_bbdv_clip_desc_t *prev_clip = botbod_bbdv_find_clip(&s_bbdv_hdr, prev_state);
+        const botbod_bbdv_clip_desc_t *want_clip = botbod_bbdv_find_clip(&s_bbdv_hdr, want_state);
         if (prev_state != want_state) {
             if (prev_clip && bbdv_clip_is_three_stage(prev_clip)) {
                 uint32_t rel = (prev_frame >= prev_clip->start_frame)
@@ -1864,20 +1904,26 @@ static bool bbdv_prefetch_next_frame(uint8_t mood_state, uint8_t cur_front_idx) 
                 bool graceful_exit = !urgent_interrupt &&
                                      (want_state == 0u || atomic_load(&s_demo_mode));
                 if (rel + 1u >= prev_clip->frame_count) {
-                    /* Outro 已精确播至末帧（idle #30），零跳变直接接入下一态 */
+                    /* Outro 已精确播至末帧（待机枢纽帧）：目标若是待机或枢纽兼容剪辑则零跳变直切，否则柔和叠化 */
                     s_bbdv_exiting_to_outro = false;
                     s_bbdv_queued_state = 0xFFFFu;
                     outro_just_finished = true;
-                } else if (graceful_exit && rel >= 3u) {
-                    /* 常规退场不腰斩：继续留在当前剪辑直至 loop_end_rel 自动顺滑走完 Outro */
+                    bool want_hub_aligned = (want_state == 0u) ||
+                                            (want_clip != NULL && bbdv_clip_is_three_stage(want_clip));
+                    if (can_xfade && !want_hub_aligned) {
+                        start_xfade = true;
+                    }
+                } else if (graceful_exit && rel >= prev_clip->loop_start_rel) {
+                    /* 已进入核心工作循环后的常规退场不腰斩：继续留在当前剪辑直至 loop_end_rel 自动顺滑走完 Outro 摘耳机收势；
+                     * 若仍处于 Intro 起势前半段即切回待机（如误点语音键空录秒停），直接走 15 帧硬件叠化优雅回待机，避免空演 1 秒多！ */
                     s_bbdv_exiting_to_outro = true;
                     s_bbdv_queued_state = want_state;
                     eff_state = prev_state;
                 } else {
-                    /* 中途紧急打断（快速连点/审批切入/翻转彩蛋/活跃态直切）-> 启动 8 帧硬件双槽叠化 */
+                    /* 中途紧急打断（语音启停/快速连点/审批切入/翻转彩蛋/活跃态直切）-> 一律启动 15 帧硬件双槽叠化（哪怕 rel==0） */
                     s_bbdv_exiting_to_outro = false;
                     s_bbdv_queued_state = 0xFFFFu;
-                    if (can_xfade && rel > 0u) {
+                    if (can_xfade) {
                         start_xfade = true;
                     }
                 }
@@ -1888,28 +1934,41 @@ static bool bbdv_prefetch_next_frame(uint8_t mood_state, uint8_t cur_front_idx) 
                                    : 0u;
                 if (rel + 1u >= prev_clip->frame_count) {
                     outro_just_finished = true;
+                    if (can_xfade && want_state != 0u &&
+                        !(want_clip != NULL && bbdv_clip_is_three_stage(want_clip))) {
+                        start_xfade = true;
+                    }
                 } else if (!urgent_interrupt && want_state == 0u) {
-                    /* 欢呼纵跃常规回待机不半空腰斩，让它完整落地回正至 idle #30 */
+                    /* 欢呼纵跃常规回待机不半空腰斩，让它完整落地回正至待机枢纽帧 */
                     eff_state = prev_state;
-                } else if (can_xfade && rel > 0u) {
+                } else if (can_xfade) {
                     start_xfade = true;
                 }
             } else if (prev_state == 6u) {
-                /* 静置眨眼中途切出到新活跃态：启动双槽叠化，若恰好已停在首/尾基准帧则免叠化 */
+                /* 静置眨眼中途切出到新活跃态：非枢纽兼容剪辑一律启动双槽叠化，杜绝首帧瞬切 */
                 bool at_neutral = (prev_clip != NULL) &&
                                   (prev_frame == prev_clip->start_frame ||
                                    prev_frame + 1u >= prev_clip->start_frame + prev_clip->frame_count);
-                if (want_state != 0u && can_xfade && !at_neutral) {
+                bool want_hub_aligned = (want_state == 0u) ||
+                                        (want_clip != NULL && bbdv_clip_is_three_stage(want_clip));
+                if (can_xfade && (!at_neutral || !want_hub_aligned)) {
                     start_xfade = true;
                 }
             } else if (prev_state == 0u) {
-                /* 从待机进入活跃态：若当前在枢纽基准帧零跳变无缝起势；若处于动作中段则双槽叠化 */
+                /* 从待机进入活跃态：仅当位于待机枢纽帧且目标为三段式或枢纽自发小动作时免叠化；
+                 * 进入聆听(1)/说话(3)/审批(4)等独立循环剪辑或非枢纽帧切出，一律走 15 帧 S 曲线平滑双槽叠化！ */
                 bool at_idle_hub = (prev_frame == idle_center_fidx) ||
                                    (prev_clip != NULL &&
                                     ((prev_clip->flags & BOTBOD_BBDV_CLIP_POSE_AXIS) == 0u) &&
                                     (prev_frame == prev_clip->start_frame ||
                                      prev_frame + 1u >= prev_clip->start_frame + prev_clip->frame_count));
-                if (can_xfade && !at_idle_hub) {
+                bool want_hub_aligned = (want_clip != NULL) &&
+                                        (bbdv_clip_is_three_stage(want_clip) ||
+                                         want_state == (uint16_t)BOTBOD_BBDV_CLIP_IDLE_BLINK ||
+                                         (want_state >= (uint16_t)BOTBOD_BBDV_CLIP_IDLE_WAVE &&
+                                          want_state <= (uint16_t)BOTBOD_BBDV_CLIP_FLIP_DIZZY) ||
+                                         want_state == 5u);
+                if (can_xfade && (!at_idle_hub || !want_hub_aligned)) {
                     start_xfade = true;
                 }
             } else if (can_xfade) {
@@ -2121,6 +2180,12 @@ static bool bbdv_prefetch_next_frame(uint8_t mood_state, uint8_t cur_front_idx) 
                         } else {
                             s_bbdv_cur_frame = next_clip->start_frame;
                         }
+                        bool next_hub_aligned = (next_clip->state_id == 0u) ||
+                                                bbdv_clip_is_three_stage(next_clip);
+                        if (can_xfade && !next_hub_aligned) {
+                            /* Outro 末帧位于待机枢纽帧；若随后衔接独立循环剪辑（聆听/说话/审批等），必须启动 15 帧叠化杜绝 1 帧硬切 */
+                            start_xfade = true;
+                        }
                         state_changed = true;
                     }
                 }
@@ -2188,6 +2253,9 @@ static bool bbdv_prefetch_next_frame(uint8_t mood_state, uint8_t cur_front_idx) 
                         } else {
                             s_bbdv_cur_frame = ret_clip->start_frame;
                         }
+                        if (can_xfade && ret_clip->state_id != 0u && !bbdv_clip_is_three_stage(ret_clip)) {
+                            start_xfade = true;
+                        }
                         state_changed = true;
                     }
                 }
@@ -2195,20 +2263,44 @@ static bool bbdv_prefetch_next_frame(uint8_t mood_state, uint8_t cur_front_idx) 
         }
     }
 
-    /* 更新物理隔离双槽 8 帧 PIE 硬件实时叠化过渡状态（含极速连点二次打断重入保护） */
+    /* 更新物理隔离双槽 15 帧 S 曲线 PIE 硬件实时叠化过渡状态（含叠化中途打断视觉帧烘焙与关键帧重同步保护） */
+    s_bbdv_prefetch_bake_xfade = false;
+    s_bbdv_prefetch_bake_cur_slot = -1;
+    s_bbdv_prefetch_bake_old_off_q8 = 0;
+    s_bbdv_prefetch_bake_cur_off_q8 = 0;
+    s_bbdv_prefetch_bake_w32 = 0u;
+
     if (start_xfade && can_xfade) {
-        if (s_xfade_active && s_xfade_step <= 3u && s_xfade_old_slot < 2u &&
-            s_bbdv_buf_gen[s_xfade_old_slot] == s_bbdv_reset_gen &&
-            s_bbdv_buf_fidx[s_xfade_old_slot] != 0xFFFFFFFFu) {
-            /* 二次紧急打断发生在前半程（w32 <= 11/32，视觉仍以原旧槽为主）：
-             * 保留原冻结旧槽不动，直接在另一槽重新解码最新动作并从低权重接续淡入，杜绝画面跳亮与旧槽竞态！ */
+        uint8_t prev_w32 = (s_xfade_active && s_xfade_step > 0u && s_xfade_step <= BOTBOD_XFADE_FRAMES)
+                               ? k_xfade_w32[s_xfade_step - 1u]
+                               : 0u;
+        bool old_slot_valid = (s_xfade_old_slot < 2u) &&
+                              (s_bbdv_buf_gen[s_xfade_old_slot] == s_bbdv_reset_gen) &&
+                              (s_bbdv_buf_fidx[s_xfade_old_slot] != 0xFFFFFFFFu);
+        bool mid_xfade_interrupt = s_xfade_active && old_slot_valid &&
+                                   (prev_w32 >= 2u && prev_w32 <= 30u) &&
+                                   (cur_front_idx < 2u) && (s_xfade_old_slot != cur_front_idx) &&
+                                   (s_worker_bufs[0] != NULL) && (s_worker_bufs[1] != NULL);
+        if (mid_xfade_interrupt) {
+            /* 叠化进行中（权重 2..30/32）被紧急打断（如快按语音键开启又立刻结束）：
+             * 将当前屏幕真实混合画面 blend(old_slot, cur_front_idx, prev_w32) 原地烘焙回 old_slot，
+             * 新目标剪辑在 1 - old_slot 解码并从 w32=1/32 起接续淡入，数学保证 C0 逐像素连续、绝无 1 帧闪回倒跳！ */
+            s_bbdv_prefetch_bake_xfade = true;
+            s_bbdv_prefetch_bake_cur_slot = (int8_t)cur_front_idx;
+            s_bbdv_prefetch_bake_old_off_q8 = s_xfade_old_off_y_q8;
+            s_bbdv_prefetch_bake_cur_off_q8 = prev_breath_q8;
+            s_bbdv_prefetch_bake_w32 = prev_w32;
+            s_xfade_old_off_y_q8 = 0;
+            s_bbdv_buf_fidx[s_xfade_old_slot] = 0xFFFFFFFEu;
+        } else if (s_xfade_active && old_slot_valid && prev_w32 <= 1u) {
+            /* 刚启动第 0 帧即被打断，视觉几乎完全等于原旧槽，直接沿用原冻结旧槽零烘焙开销 */
         } else {
             s_xfade_old_slot = cur_front_idx;
             s_xfade_old_off_y_q8 = prev_breath_q8;
         }
         s_xfade_active = true;
         if (!is_pose_axis_mode) {
-            /* 旧槽已定格切出瞬间的真实呼吸偏移，新槽直接零偏移淡入，由 8 帧叠化自然消融并立即开启光栅追尾 */
+            /* 旧槽已定格切出瞬间的真实呼吸偏移，新槽直接零偏移淡入，由 15 帧 S 曲线叠化自然消融并立即开启光栅追尾 */
             s_breath_in_idle = false;
             s_breath_decay_from_q8 = 0;
             s_breath_cur_off_y_q8 = 0;
@@ -2221,6 +2313,17 @@ static bool bbdv_prefetch_next_frame(uint8_t mood_state, uint8_t cur_front_idx) 
         s_xfade_step = 1u;
         state_changed = true;
         reuse_front = false;
+    } else if (resume_xfade_kf) {
+        /* 叠化中途触发关键帧重同步：维持冻结旧槽与当前步进权重不回弹、不暴力清零，待关键帧解完顺滑续播 */
+        uint8_t hold_idx = (s_xfade_step > 0u && s_xfade_step < BOTBOD_XFADE_FRAMES)
+                               ? (uint8_t)(s_xfade_step - 1u)
+                               : 0u;
+        s_bbdv_prefetch_start_xfade = true;
+        s_bbdv_prefetch_xfade_old_slot = (int8_t)s_xfade_old_slot;
+        s_bbdv_prefetch_xfade_old_off_y_q8 = s_xfade_old_off_y_q8;
+        s_bbdv_prefetch_xfade_w32 = k_xfade_w32[hold_idx];
+        state_changed = true;
+        reuse_front = false;
     } else if (s_xfade_active) {
         if (s_xfade_step < BOTBOD_XFADE_FRAMES && k_xfade_w32[s_xfade_step] < 32u) {
             s_bbdv_prefetch_start_xfade = false;
@@ -2230,7 +2333,7 @@ static bool bbdv_prefetch_next_frame(uint8_t mood_state, uint8_t cur_front_idx) 
             s_xfade_step++;
             state_changed = true;
         } else {
-            /* 第 8 帧（32/32）完成叠化，整屏直出新槽并释放旧槽 */
+            /* 第 15 帧（32/32）完成叠化，整屏直出新槽并释放旧槽 */
             s_xfade_active = false;
             s_xfade_step = 0u;
             s_bbdv_prefetch_start_xfade = false;
@@ -2379,7 +2482,7 @@ static bool bbdv_decode_prefetched_slot(uint8_t slot_idx, bool yield_bus, bool u
     }
     if (!is_kf && !seq_ok) {
         s_bbdv_need_keyframe = true;
-        s_xfade_active = false;
+        /* 叠化进行中严禁暴力清空 s_xfade_active 引发 1 帧硬跳，保留旧槽待下一拍关键帧无缝续接 */
         avatar_unlock();
         return false;
     }
@@ -2448,6 +2551,61 @@ static bool bbdv_decode_prefetched_slot(uint8_t slot_idx, bool yield_bus, bool u
         }
     }
     return true;
+}
+
+/* 叠化中途紧急打断视觉帧原地烘焙：将上一帧真实混合画面 blend(old_slot, cur_slot, w32) 写入 old_slot，
+ * 根据 old_delta 符号选择升/降序扫描行避免原地踩踏，并周期礼让 Core 1 PSRAM 总线确保 60 FPS 零抖动。 */
+static void bbdv_bake_xfade_into_old_slot(uint8_t old_slot, uint8_t cur_slot,
+                                          int old_off_q8, int cur_off_q8, uint8_t w32) {
+    if (old_slot >= 2u || cur_slot >= 2u || old_slot == cur_slot || w32 == 0u || w32 >= 32u) {
+        return;
+    }
+    uint16_t *dst_buf = s_worker_bufs[old_slot];
+    const uint16_t *src_buf = s_worker_bufs[cur_slot];
+    if (!dst_buf || !src_buf || s_worker_w == 0u || s_worker_h == 0u) {
+        return;
+    }
+    const int32_t w = (int32_t)s_worker_w;
+    const int32_t h = (int32_t)s_worker_h;
+    if (old_off_q8 < -4096) old_off_q8 = -4096;
+    if (old_off_q8 > 4096) old_off_q8 = 4096;
+    if (cur_off_q8 < -4096) cur_off_q8 = -4096;
+    if (cur_off_q8 > 4096) cur_off_q8 = 4096;
+    const int32_t old_delta = (((4096 - old_off_q8) + 128) >> 8) - 16;
+    const int32_t cur_delta = (((4096 - cur_off_q8) + 128) >> 8) - 16;
+    const uint32_t inv = 32u - (uint32_t)w32;
+    const uint32_t wf = (uint32_t)w32;
+    const bool reverse_y = (old_delta < 0);
+
+    for (int32_t step = 0; step < h; ++step) {
+        if ((step & 15) == 0) {
+            display_bus_yield_hook();
+        }
+        int32_t y = reverse_y ? (h - 1 - step) : step;
+        int32_t ya = y + old_delta;
+        int32_t yb = y + cur_delta;
+        uint16_t *drow = dst_buf + (size_t)y * (size_t)w;
+        const uint16_t *arow = (ya >= 0 && ya < h) ? (dst_buf + (size_t)ya * (size_t)w) : NULL;
+        const uint16_t *brow = (yb >= 0 && yb < h) ? (src_buf + (size_t)yb * (size_t)w) : NULL;
+        if (!arow && !brow) {
+            memset(drow, 0, (size_t)w * sizeof(uint16_t));
+            continue;
+        }
+        for (int32_t x = 0; x < w; ++x) {
+            uint16_t a = arow ? arow[x] : 0u;
+            uint16_t b = brow ? brow[x] : 0u;
+            if (a == b) {
+                drow[x] = a;
+                continue;
+            }
+            uint32_t ra = (a >> 11) & 31u, ga = (a >> 5) & 63u, ba = a & 31u;
+            uint32_t rb = (b >> 11) & 31u, gb = (b >> 5) & 63u, bb = b & 31u;
+            uint32_t r = (ra * inv + rb * wf) >> 5;
+            uint32_t g = (ga * inv + gb * wf) >> 5;
+            uint32_t bl = (ba * inv + bb * wf) >> 5;
+            drow[x] = (uint16_t)((r << 11) | (g << 5) | bl);
+        }
+    }
 }
 
 static bool bbdv_is_prefetch_ready(bool *out_state_changed, bool *out_is_keyframe,
@@ -2659,7 +2817,42 @@ static void avatar_worker_core0_task(void *arg) {
                 continue;
             }
 
-            /* 阶段 2A：关键帧直接走隔离槽 1-front 礼让后台并行解码（叠化进行中仅第 0 帧走隔离槽，第 1..6 帧保护冻结旧槽） */
+            /* 若叠化中途触发二次紧急打断：在解码覆写新槽（原 cur_slot）前，先等显示释放旧槽并把真实混合画面烘焙入旧槽 */
+            bool do_bake = false;
+            int8_t bake_old = -1;
+            int8_t bake_cur = -1;
+            int bake_old_off = 0;
+            int bake_cur_off = 0;
+            uint8_t bake_w32 = 0u;
+            avatar_lock();
+            if (s_bbdv_prefetch_bake_xfade && pf_xfade_old_slot >= 0 && pf_xfade_old_slot < 2) {
+                do_bake = true;
+                bake_old = pf_xfade_old_slot;
+                bake_cur = s_bbdv_prefetch_bake_cur_slot;
+                bake_old_off = s_bbdv_prefetch_bake_old_off_q8;
+                bake_cur_off = s_bbdv_prefetch_bake_cur_off_q8;
+                bake_w32 = s_bbdv_prefetch_bake_w32;
+                s_bbdv_prefetch_bake_xfade = false;
+            }
+            avatar_unlock();
+            if (do_bake && bake_old >= 0 && bake_cur >= 0 && bake_old != bake_cur) {
+                if (atomic_load_explicit(&s_disp_reading_buf[bake_old], memory_order_acquire)) {
+                    for (int w_ms = 0;
+                         w_ms < 40 && atomic_load_explicit(&s_disp_reading_buf[bake_old], memory_order_acquire);
+                         ++w_ms) {
+                        vTaskDelay(1);
+                    }
+                    if (atomic_load(&s_worker_paused) || botbod_board_is_display_asleep() ||
+                        !bbdv_is_active_selected()) {
+                        bbdv_invalidate_prefetch();
+                        continue;
+                    }
+                }
+                bbdv_bake_xfade_into_old_slot((uint8_t)bake_old, (uint8_t)bake_cur,
+                                              bake_old_off, bake_cur_off, bake_w32);
+            }
+
+            /* 阶段 2A：关键帧直接走隔离槽 1-front 礼让后台并行解码（叠化进行中仅第 0 帧走隔离槽，第 1..14 帧保护冻结旧槽） */
             bool allow_alt_slot = (pf_xfade_old_slot < 0) || pf_start_xfade;
             if (pf_is_keyframe && s_worker_bufs[1] != NULL && allow_alt_slot) {
                 uint8_t back_idx = pf_start_xfade
@@ -2673,6 +2866,7 @@ static void avatar_worker_core0_task(void *arg) {
                     }
                     if (atomic_load(&s_worker_paused) || botbod_board_is_display_asleep() ||
                         !bbdv_is_active_selected()) {
+                        bbdv_invalidate_prefetch();
                         continue;
                     }
                 }
@@ -2725,11 +2919,14 @@ static void avatar_worker_core0_task(void *arg) {
                 continue;
             }
 
-            /* 阶段 2B：差分帧（或叠化期内保护旧槽的连续关键帧）在 cur_front_idx 原地解码 */
+            /* 阶段 2B：差分帧（或叠化期内保护旧槽的连续关键帧）解码，严格避开冻结旧槽防止双槽混色污染 */
+            uint8_t dec_slot = (pf_xfade_old_slot >= 0 && pf_xfade_old_slot < 2 && s_worker_bufs[1] != NULL)
+                                   ? (uint8_t)(1u - (uint8_t)pf_xfade_old_slot)
+                                   : cur_front_idx;
             if (!was_single &&
-                atomic_load_explicit(&s_disp_reading_buf[cur_front_idx], memory_order_acquire)) {
+                atomic_load_explicit(&s_disp_reading_buf[dec_slot], memory_order_acquire)) {
                 for (int w_ms = 0;
-                     w_ms < 40 && atomic_load_explicit(&s_disp_reading_buf[cur_front_idx], memory_order_acquire);
+                     w_ms < 40 && atomic_load_explicit(&s_disp_reading_buf[dec_slot], memory_order_acquire);
                      ++w_ms) {
                     vTaskDelay(1);
                 }
@@ -2750,9 +2947,12 @@ static void avatar_worker_core0_task(void *arg) {
             }
             botbod_avatar_rect_t r3d = {0, 0, s_worker_w, s_worker_h};
             bool full3d = false;
-            /* 当本帧携带非零亚像素呼吸偏移（例如静置眨眼或切出待机 150ms 归零期）时，Core 1 走整帧锁并在尾条放锁唤醒 */
-            bool use_fence = !first_3d_frame && (pf_off_y_q8 == 0);
-            bool dec_ok = bbdv_decode_prefetched_slot(cur_front_idx, false, use_fence, &r3d, &full3d);
+            /* 与 botbod_disp.c Core 1 的 beam_chase 判定严格对称：
+             * 凡 dec_slot == cur_front_idx 且处于双槽叠化（has_xfade）或零亚像素偏移（pf_off_y_q8 == 0）时，
+             * Core 1 走无整帧锁的光栅追尾直出，因此 Core 0 必须强制开启逐行光栅追尾栅栏，彻底杜绝跨核写穿竞态。 */
+            bool use_fence = !first_3d_frame && (dec_slot == cur_front_idx) &&
+                             ((pf_xfade_old_slot >= 0 && pf_xfade_w32 < 32u) || (pf_off_y_q8 == 0));
+            bool dec_ok = bbdv_decode_prefetched_slot(dec_slot, false, use_fence, &r3d, &full3d);
             if (dec_ok) {
                 if (first_3d_frame) {
                     full3d = true;
@@ -2784,9 +2984,9 @@ static void avatar_worker_core0_task(void *arg) {
                     s_bbdv_next_frame_us = 0;
                 }
                 pub_lock();
-                s_pub_buf_idx = cur_front_idx;
+                s_pub_buf_idx = dec_slot;
                 s_pub_is_3d = true;
-                s_pub_fidx = s_bbdv_buf_fidx[cur_front_idx];
+                s_pub_fidx = s_bbdv_buf_fidx[dec_slot];
                 s_pub_blend_fidx = (pf_xfade_w32 < 32u && pf_xfade_old_slot >= 0 && pf_xfade_old_slot < 2)
                                        ? s_bbdv_buf_fidx[pf_xfade_old_slot]
                                        : 0xFFFFFFFFu;
