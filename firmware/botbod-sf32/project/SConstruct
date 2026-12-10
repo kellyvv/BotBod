@@ -1,0 +1,22 @@
+import os
+import rtconfig
+
+SIFLI_SDK = os.getenv('SIFLI_SDK')
+if not SIFLI_SDK:
+    print("请先执行 source ~/OpenSiFli/SiFli-SDK/export.sh 初始化思澈构建环境。")
+    exit(1)
+
+from building import *
+
+PrepareEnv()
+AddBootLoader(SIFLI_SDK, rtconfig.CHIP)
+SifliEnv()
+
+TARGET = rtconfig.OUTPUT_DIR + rtconfig.TARGET_NAME + '.' + rtconfig.TARGET_EXT
+
+objs = PrepareBuilding(None)
+env = GetCurrentEnv()
+
+DoBuilding(TARGET, objs)
+AddFTAB(SIFLI_SDK, rtconfig.CHIP)
+GenDownloadScript(env)

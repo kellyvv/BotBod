@@ -1,0 +1,33 @@
+id: open-webui
+name: Open WebUI
+driver: http-declarative
+preset: openai-chat
+icon: open-webui
+category: selfhost-workflow
+priority: 35
+suggested_bot_id: open-webui-bot
+description: 接入自托管 Open WebUI 平台（含知识库、预设模型与工具链），支持流式对话与自动端口探测。
+tags: [自托管, 流式, 多模型]
+discovery:
+  default_urls:
+    - http://127.0.0.1:3000
+  probe_path: /api/config
+  port_hints: [3000]
+fields:
+  - key: base_url
+    label: Open WebUI 地址
+    default: http://127.0.0.1:3000
+    required: true
+    placeholder: http://127.0.0.1:3000
+  - key: api_key
+    label: Open WebUI API Key
+    secret: true
+    required: true
+    placeholder: sk-xxxxxxxx
+    description: 在 Open WebUI 个人设置 → 账号 → API 密钥中获取
+  - key: model
+    label: 目标模型 / 预设名
+    default: llama3.2
+    required: true
+defaults:
+  chat_path: /api/chat/completions

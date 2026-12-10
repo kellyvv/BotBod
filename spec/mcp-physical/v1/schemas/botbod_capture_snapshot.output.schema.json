@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/mcp-physical/v1/schemas/botbod_capture_snapshot.output.schema.json",
+  "title": "botbod_capture_snapshot 出参契约",
+  "description": "返回静态照片摘要与 Base64 数据，强制要求硬件指示灯已点亮（led_indicator_lit=true）。",
+  "type": "object",
+  "required": [
+    "captured",
+    "mime_type",
+    "image_base64",
+    "byte_length",
+    "image_sha256",
+    "led_indicator_lit",
+    "audit_entry_hash"
+  ],
+  "properties": {
+    "captured": { "const": true },
+    "mime_type": { "type": "string", "enum": ["image/jpeg", "image/webp"] },
+    "image_base64": { "type": "string", "minLength": 4 },
+    "byte_length": { "type": "integer", "minimum": 1, "maximum": 2097152 },
+    "image_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "led_indicator_lit": { "const": true },
+    "audit_entry_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  },
+  "additionalProperties": false
+}

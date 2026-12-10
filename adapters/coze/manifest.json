@@ -1,0 +1,120 @@
+{
+  "schema_version": "1.0",
+  "id": "coze",
+  "display_name": "字节扣子（Coze）",
+  "version": "0.1.0",
+  "maturity": "native",
+  "compatible_hub": ">=0.1.0,<0.2.0",
+  "description": "字节扣子（Coze）OpenAPI v3 SSE 对话流与全双工实时语音对照适配器，支持工具续接、多会话隔离与百毫秒级语音打断。",
+  "entrypoint": "botbod_adapter_coze:CozeAdapter",
+  "capabilities": {
+    "async_task": true,
+    "realtime_voice": true,
+    "outbound_mcp": true,
+    "approval_native": true
+  },
+  "config_schema": {
+    "type": "object",
+    "required": [],
+    "properties": {
+      "bot_id": {
+        "type": "string",
+        "description": "BotBod 内部智能体标识（默认 coze）或扣子智能体标识"
+      },
+      "coze_bot_id": {
+        "type": "string",
+        "description": "扣子开放平台目标智能体编号"
+      },
+      "api_base": {
+        "type": "string",
+        "description": "扣子 OpenAPI HTTP 服务基础地址（默认 https://api.coze.cn）"
+      },
+      "api_base_url": {
+        "type": "string",
+        "description": "api_base 的兼容别名"
+      },
+      "ws_base": {
+        "type": "string",
+        "description": "扣子实时语音 WebSocket 基础地址（缺失时自动由 api_base 推导）"
+      },
+      "ws_base_url": {
+        "type": "string",
+        "description": "ws_base 的兼容别名"
+      },
+      "ws_path": {
+        "type": "string",
+        "default": "/v1/realtime",
+        "description": "实时语音 WebSocket 端点路径"
+      },
+      "chat_path": {
+        "type": "string",
+        "default": "/v3/chat",
+        "description": "OpenAPI v3 对话流式端点路径"
+      },
+      "submit_tool_outputs_path": {
+        "type": "string",
+        "default": "/v3/chat/submit_tool_outputs",
+        "description": "工具调用结果回传续接端点路径"
+      },
+      "health_path": {
+        "type": "string",
+        "description": "可选自定义健康检查路径，留空时探测根路径"
+      },
+      "access_token": {
+        "type": "string",
+        "minLength": 1,
+        "writeOnly": true,
+        "description": "扣子个人访问令牌（PAT）或 OAuth 访问令牌"
+      },
+      "refresh_token": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "可选 OAuth 刷新令牌"
+      },
+      "user_id": {
+        "type": "string",
+        "default": "botbod-user",
+        "description": "扣子会话请求携带的用户标识"
+      },
+      "echo_session": {
+        "type": "boolean",
+        "default": false,
+        "description": "是否在并发调试回放中透传 session_id 回显开关"
+      },
+      "request_timeout_s": {
+        "type": "number",
+        "minimum": 0.5,
+        "default": 30.0,
+        "description": "HTTP 与 SSE 流式读取超时时间（秒）"
+      },
+      "connect_timeout_s": {
+        "type": "number",
+        "minimum": 0.5,
+        "default": 10.0,
+        "description": "HTTP 与 WebSocket 建连超时时间（秒）"
+      },
+      "tool_wait_timeout_s": {
+        "type": "number",
+        "minimum": 0.5,
+        "default": 30.0,
+        "description": "等待外部工具或物理审批回传结果的超时时间（秒）"
+      },
+      "max_tool_rounds": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 16,
+        "default": 5,
+        "description": "单轮对话最大工具续接轮数"
+      },
+      "voice_uplink_mode": {
+        "type": "string",
+        "enum": ["binary", "json_base64"],
+        "default": "binary",
+        "description": "实时语音上行音频帧编码发送模式"
+      }
+    },
+    "additionalProperties": true
+  },
+  "author": "BotBod Contributors",
+  "license": "Apache-2.0"
+}

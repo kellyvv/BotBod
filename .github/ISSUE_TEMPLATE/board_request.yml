@@ -1,0 +1,30 @@
+name: Board Support Request (新开发板适配)
+description: Request or propose a new hardware board port for BotBod
+title: "[Board]: "
+labels: ["hardware", "board-port"]
+body:
+  - type: input
+    id: board_name
+    attributes:
+      label: Board Name & MCU / SoC
+      placeholder: "e.g., M5Stack CoreS3 (ESP32-S3) / Seeed SenseCAP Watcher"
+    validations:
+      required: true
+  - type: textarea
+    id: specs
+    attributes:
+      label: Hardware Specs (Display, Flash, PSRAM, Audio, Buttons, IMU)
+      placeholder: "Resolution, display driver, Flash/PSRAM size, mic/speaker codec, USB VID:PID..."
+    validations:
+      required: true
+  - type: input
+    id: link
+    attributes:
+      label: Official Product / Wiki Link
+      placeholder: "https://..."
+  - type: checkboxes
+    id: willing_to_test
+    attributes:
+      label: Hardware Testing
+      options:
+        - label: I own this board and can help test firmware builds / Web Serial flashing

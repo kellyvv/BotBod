@@ -1,0 +1,243 @@
+{
+  "schema_version": 1,
+  "format": "BBHD01",
+  "pack_id": "starling-fluff",
+  "display_name": "Starling Fluff 466 HD",
+  "pack_file": "starling_fluff_466.bbhd",
+  "pack_bytes": 228024,
+  "pack_sha256": "6681f20d47629d00d13d96631ff80359e8f2db0cface56c7d07f46ca04f7de67",
+  "source_sha256": "c57111be5e97e90d8be12cd05a652a6beaf9b649f3c64233a8f3cbcd1570b7b0",
+  "width": 466,
+  "height": 466,
+  "fps": 30,
+  "coverage": 63,
+  "layer_count": 13,
+  "psram_layers_bytes": 1967880,
+  "psram_double_buffer_bytes": 868624,
+  "psram_total_bytes": 2836504,
+  "seam_border_diff": {
+    "smile_deep": 0.121,
+    "blink_half": 0.067,
+    "blink": 0.033,
+    "work_left": 0.083,
+    "work_right": 0.107,
+    "speak_oh": 0.208,
+    "speak_ah": 0.13,
+    "approval": 0.119,
+    "celebrate": 0.064,
+    "waking_blink_half": 0.021,
+    "waking_blink": 0.023
+  },
+  "layers": [
+    {
+      "layer_id": 0,
+      "name": "base_master",
+      "full_frame": true,
+      "x": 0,
+      "y": 0,
+      "w": 466,
+      "h": 466,
+      "webp_bytes": 29716,
+      "psram_bytes": 434312,
+      "quality": 92
+    },
+    {
+      "layer_id": 1,
+      "name": "base_waking",
+      "full_frame": true,
+      "x": 0,
+      "y": 0,
+      "w": 466,
+      "h": 466,
+      "webp_bytes": 29828,
+      "psram_bytes": 434312,
+      "quality": 92
+    },
+    {
+      "layer_id": 2,
+      "name": "smile_deep",
+      "full_frame": false,
+      "x": 104,
+      "y": 168,
+      "w": 258,
+      "h": 252,
+      "webp_bytes": 20568,
+      "psram_bytes": 130032,
+      "quality": 94
+    },
+    {
+      "layer_id": 3,
+      "name": "blink_half",
+      "full_frame": false,
+      "x": 110,
+      "y": 154,
+      "w": 242,
+      "h": 112,
+      "webp_bytes": 8224,
+      "psram_bytes": 54208,
+      "quality": 94
+    },
+    {
+      "layer_id": 4,
+      "name": "blink",
+      "full_frame": false,
+      "x": 112,
+      "y": 152,
+      "w": 238,
+      "h": 112,
+      "webp_bytes": 6664,
+      "psram_bytes": 53312,
+      "quality": 94
+    },
+    {
+      "layer_id": 5,
+      "name": "work_left",
+      "full_frame": false,
+      "x": 108,
+      "y": 146,
+      "w": 252,
+      "h": 280,
+      "webp_bytes": 21312,
+      "psram_bytes": 141120,
+      "quality": 94
+    },
+    {
+      "layer_id": 6,
+      "name": "work_right",
+      "full_frame": false,
+      "x": 112,
+      "y": 148,
+      "w": 242,
+      "h": 280,
+      "webp_bytes": 21006,
+      "psram_bytes": 135520,
+      "quality": 94
+    },
+    {
+      "layer_id": 7,
+      "name": "speak_oh",
+      "full_frame": false,
+      "x": 126,
+      "y": 196,
+      "w": 218,
+      "h": 152,
+      "webp_bytes": 11106,
+      "psram_bytes": 66272,
+      "quality": 94
+    },
+    {
+      "layer_id": 8,
+      "name": "speak_ah",
+      "full_frame": false,
+      "x": 116,
+      "y": 192,
+      "w": 228,
+      "h": 150,
+      "webp_bytes": 11600,
+      "psram_bytes": 68400,
+      "quality": 94
+    },
+    {
+      "layer_id": 9,
+      "name": "approval",
+      "full_frame": false,
+      "x": 102,
+      "y": 148,
+      "w": 258,
+      "h": 290,
+      "webp_bytes": 23686,
+      "psram_bytes": 149640,
+      "quality": 94
+    },
+    {
+      "layer_id": 10,
+      "name": "celebrate",
+      "full_frame": false,
+      "x": 78,
+      "y": 142,
+      "w": 310,
+      "h": 292,
+      "webp_bytes": 26828,
+      "psram_bytes": 181040,
+      "quality": 94
+    },
+    {
+      "layer_id": 11,
+      "name": "waking_blink_half",
+      "full_frame": false,
+      "x": 112,
+      "y": 152,
+      "w": 258,
+      "h": 116,
+      "webp_bytes": 8980,
+      "psram_bytes": 59856,
+      "quality": 94
+    },
+    {
+      "layer_id": 12,
+      "name": "waking_blink",
+      "full_frame": false,
+      "x": 112,
+      "y": 150,
+      "w": 258,
+      "h": 116,
+      "webp_bytes": 8130,
+      "psram_bytes": 59856,
+      "quality": 94
+    }
+  ],
+  "states": [
+    {
+      "state_id": 0,
+      "name": "idle",
+      "preview_frames": 90,
+      "keyframe_index": 22
+    },
+    {
+      "state_id": 1,
+      "name": "waking",
+      "preview_frames": 60,
+      "keyframe_index": 22
+    },
+    {
+      "state_id": 2,
+      "name": "working",
+      "preview_frames": 96,
+      "keyframe_index": 62
+    },
+    {
+      "state_id": 3,
+      "name": "making_something",
+      "preview_frames": 72,
+      "keyframe_index": 24
+    },
+    {
+      "state_id": 4,
+      "name": "waiting_for_subagents",
+      "preview_frames": 72,
+      "keyframe_index": 24
+    },
+    {
+      "state_id": 5,
+      "name": "milestone_level_up",
+      "preview_frames": 48,
+      "keyframe_index": 22
+    }
+  ],
+  "preview": {
+    "total_preview_frames": 438,
+    "preview_fps": 30,
+    "host_c_engine_avg_us": 90.6,
+    "host_c_engine_peak_us": 231.0,
+    "max_corner_luma": 0,
+    "max_outer_ring_luma": 0,
+    "min_center_luma": 154.44,
+    "preview_mp4": "starling_fluff_466_preview.mp4",
+    "preview_mp4_bytes": 4146165,
+    "preview_gif": "starling_fluff_466_preview.gif",
+    "preview_gif_bytes": 11409489,
+    "contact_sheet_png": "starling_fluff_466_contact_sheet.png",
+    "contact_sheet_bytes": 683859,
+    "encoder_used": "h264_videotoolbox"
+  }
+}

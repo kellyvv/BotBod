@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "botbod-adapter-im-socket"
+version = "0.1.0"
+description = "BotBod 免公网穿透 IM 长连适配器（Telegram 长轮询与 Slack Socket Mode）"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "botbod-adapter-sdk>=0.1.0",
+    "httpx>=0.28.0",
+    "pydantic>=2.10.0",
+    "websockets>=14.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["botbod_adapter_im_socket*"]

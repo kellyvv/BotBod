@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "botbod-adapter-grok-bot"
+version = "0.1.0"
+description = "BotBod xAI Grok Bot 北向适配器（Standard Webhooks 与远端物理 MCP 闭环）"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "botbod-adapter-sdk>=0.1.0",
+    "httpx>=0.28.0",
+    "pydantic>=2.10.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["botbod_adapter_grok_bot*"]

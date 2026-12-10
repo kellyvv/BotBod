@@ -1,0 +1,159 @@
+# BotBod 容器编排配置（遵循非特权最小权限与持久化卷隔离基线）
+services:
+  botbod-hub:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        INSTALL_VOICE_DEPS: ${BOTBOD_INSTALL_VOICE_DEPS:-true}
+    image: botbod-hub:latest
+    container_name: botbod-hub
+    restart: unless-stopped
+    privileged: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      BOTBOD_CONFIG_FILE: ${BOTBOD_CONFIG_FILE:-}
+      # 容器内部固定监听 0.0.0.0:8080/8081 与容器内部挂载/代码路径，防止宿主机 .env 覆写导致不可达
+      BOTBOD_HTTP_HOST: "0.0.0.0"
+      BOTBOD_HTTP_PORT: "8080"
+      BOTBOD_MCP_PORT: "8081"
+      BOTBOD_DB_PATH: /var/lib/botbod/db/botbod.sqlite3
+      BOTBOD_AUDIT_LEDGER_PATH: /var/lib/botbod/audit/ledger.jsonl
+      BOTBOD_PLUGINS_DIR: /app/adapters
+      BOTBOD_PROVISIONING_HMAC_SECRET: ${BOTBOD_PROVISIONING_HMAC_SECRET:?必须设置配网 HMAC 签名密钥}
+      BOTBOD_OAUTH_PUBLIC_KEY: ${BOTBOD_OAUTH_PUBLIC_KEY:?必须设置 MCP OAuth 公钥或密钥路径}
+      BOTBOD_APPROVAL_TIMEOUT_S: ${BOTBOD_APPROVAL_TIMEOUT_S:-60}
+      BOTBOD_DND_ENABLED: ${BOTBOD_DND_ENABLED:-false}
+      BOTBOD_CAMERA_AUTHORIZED_NODES: ${BOTBOD_CAMERA_AUTHORIZED_NODES:-}
+      BOTBOD_MEDIA_STUB_MODE: ${BOTBOD_MEDIA_STUB_MODE:-false}
+      BOTBOD_STT_ENGINE: ${BOTBOD_STT_ENGINE:-faster-whisper}
+      BOTBOD_WHISPER_MODEL: ${BOTBOD_WHISPER_MODEL:-small}
+      BOTBOD_WHISPER_DEVICE: ${BOTBOD_WHISPER_DEVICE:-auto}
+      BOTBOD_WHISPER_COMPUTE_TYPE: ${BOTBOD_WHISPER_COMPUTE_TYPE:-int8}
+      BOTBOD_STT_LANGUAGE: ${BOTBOD_STT_LANGUAGE:-zh}
+      BOTBOD_STT_API_BASE: ${BOTBOD_STT_API_BASE:-}
+      BOTBOD_STT_API_KEY: ${BOTBOD_STT_API_KEY:-}
+      BOTBOD_STT_MODEL: ${BOTBOD_STT_MODEL:-whisper-1}
+      BOTBOD_TTS_ENGINE: ${BOTBOD_TTS_ENGINE:-edge-tts}
+      BOTBOD_TTS_VOICE: ${BOTBOD_TTS_VOICE:-zh-CN-XiaoxiaoNeural}
+      BOTBOD_PIPER_MODEL_PATH: ${BOTBOD_PIPER_MODEL_PATH:-}
+      BOTBOD_TTS_API_BASE: ${BOTBOD_TTS_API_BASE:-}
+      BOTBOD_TTS_API_KEY: ${BOTBOD_TTS_API_KEY:-}
+      BOTBOD_TTS_MODEL: ${BOTBOD_TTS_MODEL:-tts-1}
+      BOTBOD_AUTO_TTS_ON_BOT_REPLY: ${BOTBOD_AUTO_TTS_ON_BOT_REPLY:-true}
+      BOTBOD_MCP_BEARER_TOKEN: ${BOTBOD_MCP_BEARER_TOKEN:-}
+      BOTBOD_MCP_BEARER_BOT_ID: ${BOTBOD_MCP_BEARER_BOT_ID:-grok-bot}
+      BOTBOD_MDNS_ENABLED: ${BOTBOD_MDNS_ENABLED:-true}
+      BOTBOD_MDNS_HOSTNAME: ${BOTBOD_MDNS_HOSTNAME:-botbod.local}
+      HF_ENDPOINT: ${HF_ENDPOINT:-}
+      HF_HUB_DISABLE_XET: ${HF_HUB_DISABLE_XET:-1}
+      BOTBOD_DISABLE_PUBLIC_ENDPOINTS: ${BOTBOD_DISABLE_PUBLIC_ENDPOINTS:-0}
+      BOTBOD_AUTO_BOOTSTRAP: ${BOTBOD_AUTO_BOOTSTRAP:-false}
+      BOTBOD_PUBLIC_BASE_URL: ${BOTBOD_PUBLIC_BASE_URL:-}
+      BOTBOD_CONSOLE_ENABLED: ${BOTBOD_CONSOLE_ENABLED:-true}
+      BOTBOD_CONSOLE_ALLOW_REMOTE: ${BOTBOD_CONSOLE_ALLOW_REMOTE:-false}
+    ports:
+      - "${BOTBOD_BIND_ADDR:-127.0.0.1}:${BOTBOD_HTTP_PORT:-8080}:8080"
+      - "${BOTBOD_BIND_ADDR:-127.0.0.1}:${BOTBOD_MCP_PORT:-8081}:8081"
+    volumes:
+      - botbod_data:/var/lib/botbod
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys, urllib.request; resp = urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3); sys.exit(0 if resp.status == 200 else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  botbod-web:
+    profiles:
+      - web
+    image: python:3.12-slim
+    container_name: botbod-web
+    restart: unless-stopped
+    privileged: false
+    user: "10001:10001"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    working_dir: /srv/web
+    command: ["python", "-m", "http.server", "8090", "--bind", "0.0.0.0"]
+    ports:
+      - "${BOTBOD_BIND_ADDR:-127.0.0.1}:${BOTBOD_WEB_PORT:-8090}:8090"
+    volumes:
+      - ../web:/srv/web:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys, urllib.request; resp = urllib.request.urlopen('http://127.0.0.1:8090/', timeout=3); sys.exit(0 if resp.status == 200 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  botbod-tunnel:
+    profiles:
+      - tunnel
+    image: cloudflare/cloudflared:latest
+    container_name: botbod-tunnel
+    restart: unless-stopped
+    privileged: false
+    user: "65532:65532"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${BOTBOD_CLOUDFLARE_TUNNEL_TOKEN:?启用 tunnel 配置档时必须设置 Cloudflare 隧道令牌}
+    depends_on:
+      botbod-hub:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "cloudflared", "version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  botbod-quick-tunnel:
+    profiles:
+      - quick-tunnel
+    image: cloudflare/cloudflared:latest
+    container_name: botbod-quick-tunnel
+    restart: unless-stopped
+    privileged: false
+    user: "65532:65532"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command: ["tunnel", "--no-autoupdate", "--url", "http://botbod-hub:8080"]
+    depends_on:
+      botbod-hub:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "cloudflared", "version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  botbod_data: {}

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/mcp-physical/v1/schemas/botbod_read_sensors.output.schema.json",
+  "title": "botbod_read_sensors 出参契约",
+  "description": "返回结构化传感器读数与审计账本哈希摘要。",
+  "type": "object",
+  "required": ["node_id", "captured_at_ms", "readings", "audit_entry_hash"],
+  "properties": {
+    "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "captured_at_ms": { "type": "integer", "minimum": 0 },
+    "readings": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["value", "unit", "status"],
+        "properties": {
+          "value": { "type": ["number", "string", "boolean"] },
+          "unit": { "type": "string", "maxLength": 32 },
+          "status": { "type": "string", "enum": ["ok", "stale", "unavailable"] }
+        },
+        "additionalProperties": false
+      }
+    },
+    "audit_entry_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  },
+  "additionalProperties": false
+}

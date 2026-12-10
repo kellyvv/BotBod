@@ -1,0 +1,33 @@
+id: gemini-cli
+name: 本机 Gemini CLI
+driver: acp-local
+icon: gemini
+category: local-agent
+priority: 9
+suggested_bot_id: gemini-cli
+description: 零公网直连本机 Gemini CLI，支持标准 ACP 协议与流式语音回答。
+tags: [免公网, 免 API Key, 本机代理]
+discovery:
+  cli_binary: gemini
+fields:
+  - key: command
+    label: 可执行命令
+    default: gemini
+    required: true
+    placeholder: gemini
+  - key: args
+    label: 启动参数（可选）
+    default: ""
+    advanced: true
+  - key: protocol_mode
+    label: 协议模式
+    default: acp
+    enum:
+      - acp
+      - cli_stream
+  - key: working_dir
+    label: 工作目录（可选）
+    default: ""
+    advanced: true
+defaults:
+  agent_preset: gemini-cli

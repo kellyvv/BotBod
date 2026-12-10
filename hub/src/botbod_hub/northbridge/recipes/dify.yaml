@@ -1,0 +1,43 @@
+id: dify
+name: Dify 应用 / 工作流
+driver: http-declarative
+icon: dify
+category: selfhost-workflow
+priority: 20
+suggested_bot_id: dify-bot
+description: 声明式直连 Dify 对话应用与工作流（/v1/chat-messages），支持 SSE 逐字流式语音播报与自动多轮会话延续。
+tags: [流式, 工作流, 知识库]
+discovery:
+  probe_path: /v1/parameters
+fields:
+  - key: base_url
+    label: Dify API 地址
+    default: https://api.dify.ai
+    required: true
+    placeholder: https://api.dify.ai 或 http://192.168.1.10/v1
+    description: 官方云端或自托管 Dify API 根地址
+  - key: api_key
+    label: 应用 API Key
+    secret: true
+    required: true
+    placeholder: app-xxxxxxxxxxxxxxxx
+    description: 在 Dify 应用「访问 API」页面生成的密钥
+request:
+  method: POST
+  url: "{{ base_url }}/v1/chat-messages"
+  headers:
+    Authorization: "Bearer {{ api_key }}"
+  body:
+    inputs: {}
+    query: "{{ turn.text }}"
+    response_mode: streaming
+    conversation_id: "{{ session.remote_id | default('') }}"
+    user: "{{ turn.node_id }}"
+stream:
+  format: sse
+  delta_when: "event in ['message', 'agent_message'] or $.event in ['message', 'agent_message']"
+  delta_text: "$.answer"
+  session_id: "$.conversation_id"
+  done_when: "event == 'message_end' or $.event == 'message_end'"
+  error_text: "$.message"
+  fallback_text: "$.answer"

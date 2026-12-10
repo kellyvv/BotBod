@@ -1,0 +1,28 @@
+id: telegram
+name: Telegram 机器人（免穿透长轮询）
+driver: im-gateway
+icon: telegram
+category: im-channel
+priority: 48
+suggested_bot_id: telegram-bot
+description: 官方 getUpdates 长轮询免穿透接入，只需填入 Bot Token 与会话 Chat ID 即可与 Telegram 群聊或私聊 Bot 语音对话。
+tags: [免穿透, 长轮询, Telegram]
+defaults:
+  provider: telegram_polling
+fields:
+  - key: telegram_bot_token
+    label: Telegram Bot Token
+    secret: true
+    required: true
+    placeholder: "123456789:ABCdef..."
+  - key: telegram_chat_id
+    label: 目标 Chat ID / 群组 ID
+    required: true
+    placeholder: "-1001234567890"
+  - key: message_prefix
+    label: 可选艾特前缀（如 @my_ai_bot）
+    advanced: true
+  - key: telegram_api_base
+    label: 自定义 API 反代地址（可选）
+    default: https://api.telegram.org
+    advanced: true

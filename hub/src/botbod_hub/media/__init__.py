@@ -1,0 +1,138 @@
+"""BotBod 媒体抽象与可插拔异步 STT/TTS 管线子系统统一导出。"""
+
+from __future__ import annotations
+
+from botbod_hub.media.bbp_audio import (
+    BBP_AUDIO_HEADER_SIZE,
+    BBP_AUDIO_MAGIC,
+    BBP_AUDIO_VERSION,
+    BbpAudioFlags,
+    BbpAudioFrame,
+    BbpAudioHeader,
+    encode_bbp_audio_frame,
+    encode_bbp_audio_header,
+    parse_bbp_audio_frame,
+    parse_bbp_audio_header,
+)
+from botbod_hub.media.codecs import (
+    AudioCodecPlugin,
+    CodecRegistry,
+    Lc3CodecPlugin,
+    Mp3CodecPlugin,
+    NativeCodecBackend,
+    OpusCodecPlugin,
+    Pcm16LeCodecPlugin,
+    SbcCodecPlugin,
+    WavCodecPlugin,
+)
+from botbod_hub.media.config import MediaConfig
+from botbod_hub.media.engines import (
+    DEFAULT_FREQ_PHRASE_MAP,
+    DeterministicStubSttEngine,
+    DeterministicStubTtsEngine,
+    EngineRegistry,
+    HttpSttEngine,
+    HttpTtsEngine,
+    SttEngine,
+    TtsEngine,
+)
+from botbod_hub.media.errors import (
+    ASYNC_OFFLOAD_THRESHOLD_BYTES,
+    DEFAULT_STREAM_CHUNK_BYTES,
+    MAX_BBP_AUDIO_PAYLOAD_BYTES,
+    MAX_TTS_STREAM_BYTES,
+    MAX_TTS_TEXT_BYTES,
+    MAX_VOICE_BYTES,
+    MediaError,
+    MediaErrorCode,
+    MediaPipelineError,
+)
+from botbod_hub.media.models import (
+    AudioFormat,
+    AudioInfo,
+    PcmAudio,
+    SynthesizedAudio,
+    TranscriptResult,
+    TtsTextValidation,
+)
+from botbod_hub.media.pipeline import MediaPipeline
+from botbod_hub.media.providers import (
+    EdgeTtsEngine,
+    FasterWhisperSttEngine,
+    OpenAiCompatibleSttEngine,
+    OpenAiCompatibleTtsEngine,
+    SystemLocalTtsEngine,
+    decode_audio_with_ffmpeg,
+    find_ffmpeg_binary,
+)
+from botbod_hub.media.resample import (
+    compute_rms_pcm16le,
+    detect_dominant_freq_pcm16le,
+    remix_channels_pcm16le,
+    resample_pcm16le,
+)
+from botbod_hub.media.router import create_media_router
+from botbod_hub.media.sanitizer import sanitize_tts_text
+from botbod_hub.media.tts_store import TtsStreamEntry, TtsStreamStore
+
+__all__ = [
+    "ASYNC_OFFLOAD_THRESHOLD_BYTES",
+    "AudioCodecPlugin",
+    "AudioFormat",
+    "AudioInfo",
+    "BBP_AUDIO_HEADER_SIZE",
+    "BBP_AUDIO_MAGIC",
+    "BBP_AUDIO_VERSION",
+    "BbpAudioFlags",
+    "BbpAudioFrame",
+    "BbpAudioHeader",
+    "CodecRegistry",
+    "DEFAULT_FREQ_PHRASE_MAP",
+    "DEFAULT_STREAM_CHUNK_BYTES",
+    "DeterministicStubSttEngine",
+    "DeterministicStubTtsEngine",
+    "EdgeTtsEngine",
+    "EngineRegistry",
+    "FasterWhisperSttEngine",
+    "HttpSttEngine",
+    "HttpTtsEngine",
+    "Lc3CodecPlugin",
+    "MAX_BBP_AUDIO_PAYLOAD_BYTES",
+    "MAX_TTS_STREAM_BYTES",
+    "MAX_TTS_TEXT_BYTES",
+    "MAX_VOICE_BYTES",
+    "MediaConfig",
+    "MediaError",
+    "MediaErrorCode",
+    "MediaPipeline",
+    "MediaPipelineError",
+    "Mp3CodecPlugin",
+    "NativeCodecBackend",
+    "OpenAiCompatibleSttEngine",
+    "OpenAiCompatibleTtsEngine",
+    "OpusCodecPlugin",
+    "Pcm16LeCodecPlugin",
+    "PcmAudio",
+    "SbcCodecPlugin",
+    "SttEngine",
+    "SynthesizedAudio",
+    "SystemLocalTtsEngine",
+    "TranscriptResult",
+    "TtsEngine",
+    "TtsStreamEntry",
+    "TtsStreamStore",
+    "TtsTextValidation",
+    "WavCodecPlugin",
+    "compute_rms_pcm16le",
+    "create_media_router",
+    "decode_audio_with_ffmpeg",
+    "detect_dominant_freq_pcm16le",
+    "encode_bbp_audio_frame",
+    "encode_bbp_audio_header",
+    "find_ffmpeg_binary",
+    "parse_bbp_audio_frame",
+    "parse_bbp_audio_header",
+    "remix_channels_pcm16le",
+    "resample_pcm16le",
+    "sanitize_tts_text",
+]

@@ -1,0 +1,8 @@
+version: "0.2.0"
+description: "BotBod 纯自主 ESP32-S3 原生固件主程序（首发支持微雪 1.75C AMOLED 圆屏与 BBP-Lite/1.0）"
+dependencies:
+  idf: ">=6.0"
+  waveshare/esp32_s3_touch_amoled_1_75c: "3.0.0"
+  espressif/esp_websocket_client: "1.2.3"
+  espressif/cjson: "1.7.19~2"
+  lvgl/lvgl: "9.5.0"

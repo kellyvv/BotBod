@@ -1,0 +1,2160 @@
+"""BBP-Lite/1.0 上行原语翻译器与中枢事件总线投影器。"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import contextlib
+import logging
+import re
+import struct
+import uuid
+from collections import deque
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from botbod_hub.core.errors import CoreError, CoreErrorCode, sanitize_core_text
+from botbod_hub.core.models import (
+    HubEvent,
+    TerminalState,
+    TurnModality,
+    TurnRequest,
+    VoiceCodec,
+    VoiceSession,
+)
+from botbod_hub.gateways.bbp_lite.models import (
+    MAX_LABEL_OR_OPTION_UTF8_BYTES,
+    BbpProtocolError,
+    build_bbp_envelope,
+    build_bbp_error_frame,
+    validate_bbp_envelope,
+)
+from botbod_hub.media.bbp_audio import encode_bbp_audio_frame, parse_bbp_audio_frame
+from botbod_hub.media.codecs.wav import pack_pcm16_to_wav
+from botbod_hub.media.errors import (
+    MAX_BBP_AUDIO_PAYLOAD_BYTES,
+    MAX_VOICE_BYTES,
+    MediaPipelineError,
+)
+from botbod_hub.media.models import AudioFormat
+from botbod_hub.media.resample import remix_channels_pcm16le, resample_pcm16le
+from botbod_hub.registry.errors import RegistryError, TunnelFrameError
+from botbod_hub.registry.models import DeviceProtocol, DeviceRegistrationInput
+from botbod_hub.registry.tunnel import (
+    TUNNEL_HALF_OPEN_TIMEOUT_S,
+    decode_tunnel_batch,
+    encode_tunnel_batch,
+    validate_tunnel_ipv4_packet,
+)
+from botbod_hub.security.redaction import RedactingLogFilter
+
+logger = logging.getLogger(__name__)
+if not any(isinstance(flt, RedactingLogFilter) for flt in logger.filters):
+    logger.addFilter(RedactingLogFilter())
+
+_UUID4_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+)
+_SUPPORTED_BBP_RATES = (8000, 16000, 24000, 48000)
+
+
+def _clip_utf8_text(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore") or "?"
+
+
+def _nearest_supported_rate(rate_hz: int) -> Literal[8000, 16000, 24000, 48000]:
+    if rate_hz in _SUPPORTED_BBP_RATES:
+        return rate_hz  # type: ignore[return-value]
+    return min(_SUPPORTED_BBP_RATES, key=lambda r: abs(r - rate_hz))  # type: ignore[return-value]
+
+
+@dataclass(slots=True)
+class _AudioChunkEntry:
+    payload: bytes
+    codec: str
+    sample_rate_hz: int
+    channels: int
+
+
+@dataclass(slots=True)
+class _PendingTurnBuffer:
+    turn_id: str
+    bot_id: str
+    modality: str
+    codec: str
+    sample_rate_hz: int
+    offline_queued: bool = False
+    queued_at_ms: int | None = None
+    offline_replay: bool = False
+    text_parts: list[str] = field(default_factory=list)
+    received_text_frame: bool = False
+    audio_chunks: list[_AudioChunkEntry] = field(default_factory=list)
+    audio_total_bytes: int = 0
+
+    def append_audio(
+        self,
+        payload: bytes,
+        *,
+        codec: str,
+        sample_rate_hz: int,
+        channels: int,
+        offline_replay: bool = False,
+    ) -> None:
+        if self.audio_total_bytes + len(payload) > MAX_VOICE_BYTES:
+            raise BbpProtocolError(
+                "PAYLOAD_TOO_LARGE",
+                f"回合 {self.turn_id} 累计音频超出 {MAX_VOICE_BYTES} 字节上限",
+                turn_id=self.turn_id,
+            )
+        self.audio_chunks.append(
+            _AudioChunkEntry(
+                payload=payload,
+                codec=codec,
+                sample_rate_hz=sample_rate_hz,
+                channels=channels,
+            )
+        )
+        self.audio_total_bytes += len(payload)
+        if offline_replay:
+            self.offline_replay = True
+
+
+SendJsonFn = Callable[[dict[str, Any]], Awaitable[None]]
+SendBytesFn = Callable[[bytes], Awaitable[None]]
+OnRegisteredFn = Callable[[str], Awaitable[None]]
+TunnelUplinkHook = Callable[[str, bytes], Awaitable[Sequence[bytes] | None]]
+
+
+def _ipv4_checksum(header: bytearray) -> int:
+    """计算 IPv4 首部 16 位反码校验和。"""
+    if len(header) % 2 == 1:
+        header.append(0)
+    total = 0
+    for idx in range(0, len(header), 2):
+        total += (header[idx] << 8) | header[idx + 1]
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def build_virtual_downlink_reply(uplink_packet: bytes) -> bytes | None:
+    """为发往 10.42.0.2 的标准 ICMP Echo Request 生成安全虚拟回声包（绝不触碰宿主机网卡）。
+
+    普通无监听服务的 UDP/TCP 数据包在未配置 tunnel_uplink_hook 时不虚构回包，仅完成
+    严格入站安全校验与会话计数；若需转发业务流量，由显式注册的 tunnel_uplink_hook 处理。
+    """
+    if len(uplink_packet) < 20:
+        return None
+    version = uplink_packet[0] >> 4
+    ihl = (uplink_packet[0] & 0x0F) * 4
+    if version != 4 or ihl < 20 or len(uplink_packet) < ihl:
+        return None
+
+    proto = uplink_packet[9]
+    if proto != 1 or len(uplink_packet) < ihl + 8 or uplink_packet[ihl] != 8:
+        return None
+
+    buf = bytearray(uplink_packet)
+    src_bytes = bytes(buf[12:16])
+    dst_bytes = bytes(buf[16:20])
+    buf[12:16] = dst_bytes
+    buf[16:20] = src_bytes
+    buf[10] = 0
+    buf[11] = 0
+    buf[10:12] = struct.pack("!H", _ipv4_checksum(buf[:ihl]))
+
+    buf[ihl] = 0
+    buf[ihl + 2 : ihl + 4] = b"\x00\x00"
+    buf[ihl + 2 : ihl + 4] = struct.pack("!H", _ipv4_checksum(buf[ihl:]))
+    return bytes(buf)
+
+
+@dataclass
+class _LiveVoiceSessionBridge:
+    """全双工 voice.session 实时语音桥接上下文（支持原生流与 MediaPipeline 平滑回退）。"""
+
+    session_id: str
+    node_id: str
+    bot_id: str
+    codec: Literal["opus", "lc3", "pcm16le"]
+    sample_rate: Literal[8000, 16000, 24000, 48000]
+    frame_ms: Literal[10, 20, 40, 60]
+    stream_handle: Any | None = None
+    using_fallback: bool = False
+    generation_id: int = 0
+    pcm_buffer: bytearray = field(default_factory=bytearray)
+    downlink_task: asyncio.Task[None] | None = None
+    fallback_task: asyncio.Task[None] | None = None
+    closed: bool = False
+    rx_audio_chunks: int = 0
+
+    async def send_audio(self, payload: bytes) -> None:
+        if self.closed or not payload:
+            return
+        self.rx_audio_chunks += 1
+        if self.stream_handle is not None and not self.using_fallback:
+            send_fn = getattr(self.stream_handle, "send_audio", None)
+            if callable(send_fn):
+                res = send_fn(payload)
+                if hasattr(res, "__await__"):
+                    await res
+                return
+        self.pcm_buffer.extend(payload)
+
+    async def interrupt(self, core: Any | None = None) -> None:
+        self.generation_id += 1
+        self.pcm_buffer.clear()
+        if self.fallback_task is not None and not self.fallback_task.done():
+            self.fallback_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self.fallback_task
+            self.fallback_task = None
+        if self.stream_handle is not None:
+            intr = getattr(self.stream_handle, "interrupt", None)
+            if callable(intr):
+                with contextlib.suppress(Exception):
+                    res = intr()
+                    if hasattr(res, "__await__"):
+                        await res
+        if core is not None and getattr(core, "media", None) is not None:
+            intr_pb = getattr(core.media, "interrupt_playback", None)
+            if callable(intr_pb):
+                with contextlib.suppress(Exception):
+                    res = intr_pb()
+                    if hasattr(res, "__await__"):
+                        await res
+
+    async def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.generation_id += 1
+        self.pcm_buffer.clear()
+        for task_attr in ("downlink_task", "fallback_task"):
+            task = getattr(self, task_attr)
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            setattr(self, task_attr, None)
+        if self.stream_handle is not None:
+            close_fn = getattr(self.stream_handle, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    res = close_fn()
+                    if hasattr(res, "__await__"):
+                        await res
+            self.stream_handle = None
+
+
+@dataclass
+class _ActiveTunnelContext:
+    """活跃局域网隧道会话及其半开超时看门狗上下文。"""
+
+    tunnel_id: str
+    session_id: str
+    watchdog_task: asyncio.Task[None] | None = None
+
+
+class BbpLiteTranslator:
+    """单条 BBP-Lite WebSocket 会话的协议双向翻译器。"""
+
+    def __init__(
+        self,
+        *,
+        core: Any,
+        auth_device_id: str | None,
+        send_json: SendJsonFn,
+        send_bytes: SendBytesFn,
+        next_seq: Callable[[], int],
+        on_registered: OnRegisteredFn,
+        tunnel_uplink_hook: TunnelUplinkHook | None = None,
+        tunnel_half_open_timeout_s: float = float(TUNNEL_HALF_OPEN_TIMEOUT_S),
+    ) -> None:
+        self._core = core
+        self._auth_device_id = auth_device_id
+        self._send_json = send_json
+        self._send_bytes = send_bytes
+        self._next_seq = next_seq
+        self._on_registered = on_registered
+        self._tunnel_uplink_hook = tunnel_uplink_hook
+        self._tunnel_half_open_timeout_s = max(0.05, float(tunnel_half_open_timeout_s))
+
+        self.node_id: str | None = None
+        self._preferred_codec: Literal["opus", "lc3", "pcm16le"] = "pcm16le"
+        self._preferred_rate_hz: Literal[8000, 16000, 24000, 48000] = 16000
+        self._preferred_frame_ms: Literal[10, 20, 40, 60] = 20
+
+        self._active_turns: dict[str, _PendingTurnBuffer] = {}
+        self._current_turn_id: str | None = None
+        self._last_turn_id: str | None = None
+        self._task_to_turn: dict[str, str] = {}
+        self._cancelled_turns: set[str] = set()
+        self._done_emitted_turns: set[str] = set()
+        self._suppress_idle_turn_ids: set[str] = set()
+        self._suppress_idle_timeout_count: int = 0
+        self._approval_expiries_ms: dict[str, int] = {}
+        self._pending_auth_window_events: deque[HubEvent] = deque()
+        self._max_pending_auth_window_events: int = 128
+        self._flushing_auth_window: bool = False
+        self._audio_out_seq: int = 0
+        self._audio_out_ts_ms: int = 0
+        self._active_voice_sessions: dict[str, _LiveVoiceSessionBridge] = {}
+        self._active_tunnel_sessions: dict[str, _ActiveTunnelContext] = {}
+
+    async def cleanup(self) -> None:
+        """WebSocket 断连时释放全部活跃语音流桥接与局域网隧道会话（杜绝孤儿会话泄漏）。"""
+        for sid, bridge in list(self._active_voice_sessions.items()):
+            self._active_voice_sessions.pop(sid, None)
+            await bridge.close()
+
+        registry = getattr(self._core, "registry", None)
+        for tid, tctx in list(self._active_tunnel_sessions.items()):
+            self._active_tunnel_sessions.pop(tid, None)
+            if tctx.watchdog_task is not None and not tctx.watchdog_task.done():
+                tctx.watchdog_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await tctx.watchdog_task
+            if registry is not None and hasattr(registry, "close_tunnel_session"):
+                with contextlib.suppress(Exception):
+                    registry.close_tunnel_session(tctx.session_id, reason="ws_disconnected")
+
+    def _active_turn_for_audio(self) -> _PendingTurnBuffer | None:
+        if self._current_turn_id and self._current_turn_id in self._active_turns:
+            return self._active_turns[self._current_turn_id]
+        if self._active_turns:
+            last_key = next(reversed(self._active_turns))
+            return self._active_turns[last_key]
+        return None
+
+    async def _send_error(
+        self,
+        code: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        ref_id: str | None = None,
+        turn_id: str | None = None,
+    ) -> None:
+        frame = build_bbp_error_frame(
+            code,
+            message,
+            seq=self._next_seq(),
+            retryable=retryable,
+            ref_id=ref_id,
+            turn_id=turn_id,
+        )
+        await self._send_json(frame)
+
+    async def handle_inbound_envelope(self, raw_obj: Any) -> None:
+        """校验并路由入站 JSON 控制信封。"""
+        ref_id = (
+            str(raw_obj.get("id"))
+            if isinstance(raw_obj, Mapping) and raw_obj.get("id")
+            else None
+        )
+        try:
+            env = validate_bbp_envelope(raw_obj)
+        except BbpProtocolError as exc:
+            await self._send_error(exc.code, exc.message, ref_id=ref_id, turn_id=exc.turn_id)
+            return
+
+        msg_type = str(env["type"])
+        payload = env["payload"]
+
+        if msg_type == "device.manifest":
+            await self._handle_device_manifest(env, ref_id=ref_id)
+            return
+
+        if self.node_id is None:
+            await self._send_error(
+                "DEVICE_NOT_REGISTERED",
+                "设备尚未发送 device.manifest 完成注册，拒绝执行控制原语",
+                ref_id=ref_id,
+            )
+            return
+
+        if msg_type == "turn.start":
+            await self._handle_turn_start(payload, ref_id=ref_id)
+        elif msg_type == "turn.audio":
+            await self._handle_turn_audio(payload, ref_id=ref_id)
+        elif msg_type == "turn.text":
+            await self._handle_turn_text(payload, ref_id=ref_id)
+        elif msg_type == "turn.end":
+            await self._handle_turn_end(payload, ref_id=ref_id)
+        elif msg_type == "turn.cancel":
+            await self._handle_turn_cancel(payload, ref_id=ref_id)
+        elif msg_type == "bot.switch":
+            await self._handle_bot_switch(payload, ref_id=ref_id)
+        elif msg_type == "ui.state":
+            await self._handle_ui_state(payload)
+        elif msg_type == "approval.decision":
+            await self._handle_approval_decision(payload, ref_id=ref_id)
+        elif msg_type == "device.result":
+            await self._handle_device_result(payload, ref_id=ref_id)
+        elif msg_type == "bot.list":
+            await self._handle_bot_list(payload, ref_id=ref_id)
+        elif msg_type == "voice.session":
+            await self._handle_voice_session(payload, ref_id=ref_id)
+        elif msg_type == "tunnel.frame":
+            await self._handle_tunnel_frame(payload, ref_id=ref_id)
+        elif msg_type == "device.error":
+            await self._handle_device_error(payload, ref_id=ref_id)
+        else:
+            await self._send_error(
+                "UNSUPPORTED_PRIMITIVE",
+                f"服务端不接收上行原语类型: {msg_type}",
+                ref_id=ref_id,
+            )
+
+    async def handle_inbound_binary(self, raw_bytes: bytes) -> None:
+        """严格校验并缓冲入站 16 字节头 BBP-Lite 二进制音频帧。"""
+        if self.node_id is None:
+            await self._send_error(
+                "DEVICE_NOT_REGISTERED",
+                "设备尚未发送 device.manifest 完成注册，拒收二进制音频帧",
+            )
+            return
+
+        if not raw_bytes:
+            await self._send_error(
+                "INVALID_AUDIO_FRAME",
+                "禁止发送 0 字节空二进制音频帧",
+            )
+            return
+
+        try:
+            frame = parse_bbp_audio_frame(raw_bytes)
+        except MediaPipelineError as exc:
+            await self._send_error(str(exc.code), exc.message, retryable=exc.retryable)
+            return
+
+        if frame.header.payload_len == 0 and not frame.header.flags.end_of_stream:
+            await self._send_error(
+                "INVALID_AUDIO_FRAME",
+                "非流尾二进制音频帧载荷长度必须大于 0",
+            )
+            return
+
+        turn_buf = self._active_turn_for_audio()
+        if turn_buf is None:
+            # 若存在活跃的全双工 voice.session，直接将二进制音频帧灌入实时语音流桥接
+            if self._active_voice_sessions:
+                bridge = next(reversed(self._active_voice_sessions.values()))
+                if frame.header.payload_len > 0:
+                    await bridge.send_audio(frame.payload)
+                if frame.header.flags.end_of_stream and bridge.using_fallback:
+                    await self._flush_fallback_voice_session(bridge)
+                return
+            await self._send_error(
+                "INVALID_STATE_TRANSITION",
+                "当前无活跃回合，拒收二进制音频帧",
+            )
+            return
+
+        if frame.header.flags.offline_replay:
+            turn_buf.offline_replay = True
+
+        if frame.header.payload_len == 0:
+            # 流尾空标记帧：仅记录同步状态不入解码列表
+            return
+
+        try:
+            turn_buf.append_audio(
+                frame.payload,
+                codec=frame.header.codec,
+                sample_rate_hz=frame.header.sample_rate_hz,
+                channels=frame.header.channels,
+                offline_replay=frame.header.flags.offline_replay,
+            )
+        except BbpProtocolError as exc:
+            await self._send_error(exc.code, exc.message, turn_id=turn_buf.turn_id)
+
+    async def _handle_device_manifest(
+        self,
+        envelope: Mapping[str, Any],
+        *,
+        ref_id: str | None,
+    ) -> None:
+        payload = envelope["payload"]
+        manifest_node_id = str(payload["node_id"]).strip()
+        if self._auth_device_id and manifest_node_id != self._auth_device_id:
+            await self._send_error(
+                "DEVICE_ID_MISMATCH",
+                f"设备声明标识 {manifest_node_id} 与握手请求头 {self._auth_device_id} 不匹配",
+                ref_id=ref_id,
+            )
+            return
+        if self.node_id is not None and manifest_node_id != self.node_id:
+            await self._send_error(
+                "DEVICE_ID_MISMATCH",
+                f"同会话禁止从 {self.node_id} 切换注册为 {manifest_node_id}",
+                ref_id=ref_id,
+            )
+            return
+        if not self._auth_device_id and self.node_id is None:
+            reg = getattr(self._core, "registry", None)
+            if reg is not None and hasattr(reg, "get_device"):
+                existing = reg.get_device(manifest_node_id)
+                if existing is not None:
+                    await self._send_error(
+                        "DEVICE_ID_MISMATCH",
+                        f"未绑定设备身份的会话禁止覆写已注册设备 {manifest_node_id}",
+                        ref_id=ref_id,
+                    )
+                    return
+
+        try:
+            reg_input = DeviceRegistrationInput.from_bbp_manifest(envelope)
+            record = await self._core.register_device(reg_input, protocol=DeviceProtocol.BBP_LITE)
+        except RegistryError as exc:
+            await self._send_error("INVALID_MANIFEST", exc.message, ref_id=ref_id)
+            return
+        except CoreError as exc:
+            await self._send_error(str(exc.code), exc.message, ref_id=ref_id)
+            return
+
+        self.node_id = record.node_id
+        if reg_input.audio is not None:
+            if reg_input.audio.codecs:
+                first_codec = str(reg_input.audio.codecs[0]).lower()
+                if first_codec in ("opus", "lc3", "pcm16le"):
+                    self._preferred_codec = first_codec  # type: ignore[assignment]
+            if reg_input.audio.sample_rates:
+                self._preferred_rate_hz = _nearest_supported_rate(
+                    int(reg_input.audio.sample_rates[0])
+                )
+            if reg_input.audio.frame_ms in (10, 20, 40, 60):
+                self._preferred_frame_ms = reg_input.audio.frame_ms  # type: ignore[assignment]
+
+        await self._on_registered(record.node_id)
+        await self._flush_auth_window_events()
+
+    async def _handle_turn_start(self, payload: Mapping[str, Any], *, ref_id: str | None) -> None:
+        assert self.node_id is not None
+        turn_id = str(payload["turn_id"])
+        explicit_bot = payload.get("bot_id")
+        modality = str(payload["modality"])
+        codec = str(payload.get("codec") or self._preferred_codec)
+        sample_rate = int(payload.get("sample_rate") or self._preferred_rate_hz)
+        offline_queued = bool(payload.get("offline_queued", False))
+        raw_queued_at = payload.get("queued_at_ms")
+        queued_at_ms = int(raw_queued_at) if raw_queued_at is not None else None
+
+        loaded_plugins = getattr(self._core.router, "loaded_plugins", {})
+        if explicit_bot is not None:
+            try:
+                resolved_bot = self._core.router.resolve_bot_for_turn(
+                    self.node_id,
+                    explicit_bot_id=str(explicit_bot),
+                )
+            except CoreError as exc:
+                await self._send_json(
+                    build_bbp_envelope(
+                        "turn.done",
+                        {
+                            "turn_id": turn_id,
+                            "finish_reason": "error",
+                            "error": {"code": str(exc.code), "message": exc.message},
+                        },
+                        seq=self._next_seq(),
+                    )
+                )
+                return
+        elif loaded_plugins:
+            try:
+                resolved_bot = self._core.router.resolve_bot_for_turn(self.node_id)
+            except CoreError as exc:
+                await self._send_error(str(exc.code), exc.message, ref_id=ref_id, turn_id=turn_id)
+                return
+        else:
+            resolved_bot = "system"
+
+        try:
+            self._core.state_machine.begin_turn(
+                self.node_id,
+                resolved_bot,
+                turn_id,
+                offline_queued=offline_queued,
+            )
+        except CoreError as exc:
+            await self._send_error(str(exc.code), exc.message, ref_id=ref_id, turn_id=turn_id)
+            return
+
+        self._active_turns[turn_id] = _PendingTurnBuffer(
+            turn_id=turn_id,
+            bot_id=resolved_bot,
+            modality=modality,
+            codec=codec,
+            sample_rate_hz=sample_rate,
+            offline_queued=offline_queued,
+            queued_at_ms=queued_at_ms,
+        )
+        self._current_turn_id = turn_id
+        self._last_turn_id = turn_id
+
+        # 当系统暂无已加载外部 Bot 时使用合法 botId 占位满足 Schema 枚举校验
+        ack_bot_id = resolved_bot if len(resolved_bot) >= 3 else "system-bot"
+        await self._send_json(
+            build_bbp_envelope(
+                "turn.ack",
+                {
+                    "turn_id": turn_id,
+                    "accepted": True,
+                    "task_id": "pending",
+                    "state": TerminalState.LISTENING.value,
+                    "bot_id": ack_bot_id,
+                },
+                seq=self._next_seq(),
+            )
+        )
+
+    async def _handle_turn_audio(self, payload: Mapping[str, Any], *, ref_id: str | None) -> None:
+        turn_id = str(payload["turn_id"])
+        turn_buf = self._active_turns.get(turn_id)
+        if turn_buf is None:
+            await self._send_error(
+                "INVALID_STATE_TRANSITION",
+                f"回合 {turn_id} 未开启，拒收 turn.audio",
+                ref_id=ref_id,
+                turn_id=turn_id,
+            )
+            return
+
+        data_b64 = payload.get("data_b64")
+        if not isinstance(data_b64, str) or not data_b64:
+            return
+        try:
+            raw_audio = base64.b64decode(data_b64, validate=True)
+        except (binascii.Error, ValueError):
+            await self._send_error(
+                "INVALID_AUDIO_PAYLOAD",
+                "turn.audio 中的 Base64 音频数据解码失败",
+                ref_id=ref_id,
+                turn_id=turn_id,
+            )
+            return
+        if not raw_audio:
+            await self._send_error(
+                "INVALID_AUDIO_PAYLOAD",
+                "turn.audio 解码后音频为空",
+                ref_id=ref_id,
+                turn_id=turn_id,
+            )
+            return
+
+        encoding = str(payload["encoding"])
+        try:
+            turn_buf.append_audio(
+                raw_audio,
+                codec=encoding,
+                sample_rate_hz=turn_buf.sample_rate_hz,
+                channels=1,
+            )
+        except BbpProtocolError as exc:
+            await self._send_error(exc.code, exc.message, ref_id=ref_id, turn_id=turn_id)
+
+    async def _handle_turn_text(self, payload: Mapping[str, Any], *, ref_id: str | None) -> None:
+        turn_id = str(payload["turn_id"])
+        turn_buf = self._active_turns.get(turn_id)
+        if turn_buf is None:
+            await self._send_error(
+                "INVALID_STATE_TRANSITION",
+                f"回合 {turn_id} 未开启，拒收 turn.text",
+                ref_id=ref_id,
+                turn_id=turn_id,
+            )
+            return
+        turn_buf.received_text_frame = True
+        text_val = str(payload["text"]).strip()
+        if text_val:
+            turn_buf.text_parts.append(text_val)
+
+    async def _decode_and_pack_audio(
+        self, turn_buf: _PendingTurnBuffer
+    ) -> tuple[bytes | None, int]:
+        """将回合内分帧音频逐帧解码为 PCM16LE 拼接并打包为标准 WAV。"""
+        if not turn_buf.audio_chunks:
+            return None, turn_buf.sample_rate_hz
+
+        target_sr = turn_buf.sample_rate_hz or 16000
+        target_ch = 1
+        pcm_segments: list[bytes] = []
+        has_text = bool(turn_buf.text_parts)
+
+        for idx, chunk in enumerate(turn_buf.audio_chunks):
+            try:
+                fmt_hint = AudioFormat(
+                    codec=chunk.codec,
+                    sample_rate_hz=chunk.sample_rate_hz,
+                    channels=chunk.channels,
+                )
+                pcm = await self._core.media.decode_audio(
+                    chunk.payload,
+                    codec_hint=chunk.codec,
+                    format_hint=fmt_hint,
+                )
+                raw_pcm = pcm.pcm_bytes
+                cur_ch = pcm.channels
+                cur_sr = pcm.sample_rate_hz
+                if cur_ch != target_ch:
+                    raw_pcm = remix_channels_pcm16le(raw_pcm, cur_ch, target_ch)
+                    cur_ch = target_ch
+                if cur_sr != target_sr:
+                    raw_pcm = resample_pcm16le(raw_pcm, cur_sr, target_sr, cur_ch)
+                if raw_pcm:
+                    pcm_segments.append(raw_pcm)
+            except MediaPipelineError as exc:
+                if has_text:
+                    logger.warning(
+                        "节点 %s 回合 %s 第 %d 帧音频解码失败，因本回合已携带文本，"
+                        "降级跳过故障音频帧并保留文本继续提交: %s",
+                        self.node_id,
+                        turn_buf.turn_id,
+                        idx,
+                        exc.message,
+                    )
+                    continue
+                raise
+
+        if not pcm_segments:
+            return None, target_sr
+
+        merged_pcm = b"".join(pcm_segments)
+        wav_bytes = pack_pcm16_to_wav(merged_pcm, sample_rate_hz=target_sr, channels=target_ch)
+        return wav_bytes, target_sr
+
+    async def _handle_turn_end(self, payload: Mapping[str, Any], *, ref_id: str | None) -> None:
+        assert self.node_id is not None
+        turn_id = str(payload["turn_id"])
+        turn_buf = self._active_turns.pop(turn_id, None)
+        if self._current_turn_id == turn_id:
+            self._current_turn_id = None
+
+        if turn_buf is None:
+            try:
+                self._core.reject_orphan_turn_end(self.node_id, turn_id)
+            except CoreError as exc:
+                await self._send_error(
+                    "INVALID_STATE_TRANSITION",
+                    exc.message,
+                    ref_id=ref_id,
+                    turn_id=turn_id,
+                )
+            else:
+                await self._send_error(
+                    "INVALID_STATE_TRANSITION",
+                    f"设备处于 idle 态，拒绝孤立 turn.end ({turn_id})",
+                    ref_id=ref_id,
+                    turn_id=turn_id,
+                )
+            return
+
+        merged_text = "\n".join(turn_buf.text_parts).strip() or None
+        try:
+            wav_bytes, target_sr = await self._decode_and_pack_audio(turn_buf)
+        except MediaPipelineError as exc:
+            self._core.state_machine.fail_and_recover(
+                self.node_id,
+                turn_buf.bot_id,
+                error_message=exc.message,
+                turn_id=turn_id,
+            )
+            await self._send_error(str(exc.code), exc.message, ref_id=ref_id, turn_id=turn_id)
+            return
+
+        if wav_bytes is not None and merged_text is not None:
+            modality = TurnModality.MIXED
+        elif wav_bytes is not None:
+            modality = TurnModality.VOICE
+        else:
+            modality = TurnModality.TEXT
+
+        if modality == TurnModality.TEXT and merged_text is None:
+            if turn_buf.received_text_frame:
+                # 客户端显式发送了纯空白 turn.text，属于非法文本回合，禁止按空语音取消吞掉
+                self._core.state_machine.fail_and_recover(
+                    self.node_id,
+                    turn_buf.bot_id,
+                    error_message="文本回合内容不能为空白",
+                    turn_id=turn_id,
+                )
+                await self._send_error(
+                    "INVALID_TURN_CONTEXT",
+                    "文本回合内容不能为空白",
+                    ref_id=ref_id,
+                    turn_id=turn_id,
+                )
+                return
+            # 未发送文本且无音频帧的空按松开取消保护，平稳恢复到 idle
+            try:
+                await self._core.cancel_turn(
+                    self.node_id,
+                    turn_id,
+                    bot_id=turn_buf.bot_id,
+                    reason="empty_turn",
+                )
+            except CoreError:
+                pass
+            await self._send_json(
+                build_bbp_envelope(
+                    "turn.done",
+                    {"turn_id": turn_id, "finish_reason": "completed", "final_text": ""},
+                    seq=self._next_seq(),
+                )
+            )
+            return
+
+        req = TurnRequest(
+            turn_id=turn_id,
+            node_id=self.node_id,
+            bot_id=turn_buf.bot_id,
+            modality=modality,
+            text=merged_text,
+            audio_bytes=wav_bytes,
+            audio_mime_type="audio/wav" if wav_bytes is not None else None,
+            audio_codec="wav" if wav_bytes is not None else None,
+            sample_rate_hz=target_sr if wav_bytes is not None else None,
+            offline_queued=turn_buf.offline_queued,
+            queued_at_ms=turn_buf.queued_at_ms,
+            offline_replay=turn_buf.offline_replay,
+        )
+
+        try:
+            ack = await self._core.submit_turn(req)
+        except CoreError as exc:
+            if exc.code == CoreErrorCode.MEDIA_PIPELINE_ERROR:
+                await self._send_error(str(exc.code), exc.message, ref_id=ref_id, turn_id=turn_id)
+                return
+            await self._send_json(
+                build_bbp_envelope(
+                    "turn.done",
+                    {
+                        "turn_id": turn_id,
+                        "finish_reason": "error",
+                        "error": {"code": str(exc.code), "message": exc.message},
+                    },
+                    seq=self._next_seq(),
+                )
+            )
+            self._done_emitted_turns.add(turn_id)
+            return
+
+        if ack.task_id:
+            self._task_to_turn[ack.task_id] = turn_id
+
+        if ack.accepted:
+            await self._send_json(
+                build_bbp_envelope(
+                    "turn.ack",
+                    {
+                        "turn_id": turn_id,
+                        "accepted": True,
+                        "task_id": ack.task_id or "pending",
+                        "state": ack.state.value,
+                        "bot_id": ack.bot_id,
+                    },
+                    seq=self._next_seq(),
+                )
+            )
+
+    async def _handle_turn_cancel(self, payload: Mapping[str, Any], *, ref_id: str | None) -> None:
+        assert self.node_id is not None
+        turn_id = str(payload["turn_id"])
+        reason = str(payload["reason"])
+        self._cancelled_turns.add(turn_id)
+        turn_buf = self._active_turns.pop(turn_id, None)
+        if self._current_turn_id == turn_id:
+            self._current_turn_id = None
+
+        self._suppress_idle_turn_ids.add(turn_id)
+        try:
+            await self._core.cancel_turn(
+                self.node_id,
+                turn_id,
+                bot_id=turn_buf.bot_id if turn_buf else None,
+                reason=reason,
+            )
+        except CoreError as exc:
+            self._suppress_idle_turn_ids.discard(turn_id)
+            await self._send_error(str(exc.code), exc.message, ref_id=ref_id, turn_id=turn_id)
+            return
+
+        self._done_emitted_turns.add(turn_id)
+        await self._send_json(
+            build_bbp_envelope(
+                "turn.done",
+                {"turn_id": turn_id, "finish_reason": "cancelled"},
+                seq=self._next_seq(),
+            )
+        )
+        # 严格遵循取消复位观测边界：补充发送合法结构的 terminal_state=idle
+        await self._send_json(
+            build_bbp_envelope(
+                "ui.state",
+                {"widget_id": "terminal_state", "state": TerminalState.IDLE.value},
+                seq=self._next_seq(),
+            )
+        )
+
+    async def _handle_bot_switch(self, payload: Mapping[str, Any], *, ref_id: str | None) -> None:
+        assert self.node_id is not None
+        direction = str(payload["direction"])
+        if direction != "request":
+            await self._send_error(
+                "INVALID_ENVELOPE",
+                "设备上行 bot.switch 的 direction 必须为 request",
+                ref_id=ref_id,
+            )
+            return
+
+        target_bot_id = str(payload["target_bot_id"])
+        res = await self._core.switch_bot(self.node_id, target_bot_id, reason="bbp_lite_switch")
+        out_payload: dict[str, Any] = {
+            "direction": "result",
+            "ok": bool(res.ok),
+        }
+        if res.active_bot_id:
+            out_payload["active_bot_id"] = res.active_bot_id
+        if res.previous_bot_id:
+            out_payload["previous_bot_id"] = res.previous_bot_id
+        if not res.ok:
+            out_payload["error"] = res.error or res.error_code or "BOT_NOT_FOUND"
+
+        await self._send_json(
+            build_bbp_envelope("bot.switch", out_payload, seq=self._next_seq())
+        )
+
+    async def _handle_ui_state(self, payload: Mapping[str, Any]) -> None:
+        assert self.node_id is not None
+        ledger = getattr(self._core, "ledger", None)
+        if ledger is not None:
+            append_fn = getattr(ledger, "aappend", None) or getattr(ledger, "append", None)
+            if callable(append_fn):
+                try:
+                    res = append_fn(
+                        command="bbp_lite.ui_state",
+                        params={
+                            "node_id": self.node_id,
+                            "card_id": payload.get("card_id"),
+                            "widget_id": payload.get("widget_id"),
+                            "state": payload.get("state"),
+                            "selected_action_id": payload.get("selected_action_id"),
+                        },
+                        layer1="allow",
+                        layer2="allow",
+                        final="allow",
+                        reason="终端上报界面组件交互状态",
+                    )
+                    if hasattr(res, "__await__"):
+                        await res
+                except Exception:  # noqa: BLE001
+                    pass
+
+    async def _handle_approval_decision(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        ref_id: str | None,
+    ) -> None:
+        assert self.node_id is not None
+        approval_id = str(payload["approval_id"])
+        interaction_id = str(payload["interaction_id"])
+        nonce_token = str(payload["nonce_token"])
+        decision = str(payload["decision"])
+        source = str(payload["source"])
+        decided_at_ms = int(payload["decided_at_ms"])
+
+        selected_idx = payload.get("selected_option_index")
+        selected_label = payload.get("selected_option_label") or payload.get("selected_option")
+
+        expires_at_ms = self._approval_expiries_ms.get(approval_id)
+        if expires_at_ms is not None and decided_at_ms > expires_at_ms:
+            # 超时按故障闭锁强制转成 timeout/timeout_fail_closed 提交门控并报错
+            has_pending = bool(
+                self._core.state_machine.has_pending_approval(
+                    self.node_id, approval_id=approval_id
+                )
+            )
+            if has_pending:
+                self._suppress_idle_timeout_count += 1
+            try:
+                await self._core.submit_approval_decision(
+                    approval_id=approval_id,
+                    node_id=self.node_id,
+                    decision="timeout",
+                    interaction_id=interaction_id,
+                    nonce_token=nonce_token,
+                    source="timeout_fail_closed",
+                    origin_kind="bbp_lite",
+                    channel="bbp_lite",
+                )
+            except CoreError:
+                if has_pending and self._suppress_idle_timeout_count > 0:
+                    self._suppress_idle_timeout_count -= 1
+            await self._send_error(
+                "APPROVAL_TIMEOUT",
+                f"物理审批 {approval_id} 超时（decided_at_ms={decided_at_ms} > {expires_at_ms}），"
+                "已执行故障闭锁拒绝",
+                ref_id=ref_id,
+            )
+            return
+
+        try:
+            await self._core.submit_approval_decision(
+                approval_id=approval_id,
+                node_id=self.node_id,
+                decision=decision,
+                interaction_id=interaction_id,
+                nonce_token=nonce_token,
+                source=source,
+                origin_kind="bbp_lite",
+                channel="bbp_lite",
+                selected_option_index=int(selected_idx) if selected_idx is not None else None,
+                selected_option_label=str(selected_label) if selected_label is not None else None,
+            )
+        except CoreError as exc:
+            if exc.code == CoreErrorCode.INVALID_STATE_TRANSITION:
+                err_code = "APPROVAL_NOT_FOUND"
+            else:
+                sec_code = getattr(exc, "security_error_code", None)
+                err_code = str(sec_code) if sec_code is not None else str(exc.code)
+            await self._send_error(err_code, exc.message, ref_id=ref_id)
+
+    async def _handle_device_result(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        ref_id: str | None,
+    ) -> None:
+        assert self.node_id is not None
+        invoke_id = str(payload["invoke_id"])
+        ok = bool(payload["ok"])
+        result_payload = payload.get("payload")
+        err_obj = payload.get("error")
+        try:
+            await self._core.submit_device_result(
+                node_id=self.node_id,
+                invoke_id=invoke_id,
+                ok=ok,
+                payload=result_payload if isinstance(result_payload, Mapping) else None,
+                error=err_obj if isinstance(err_obj, Mapping) else None,
+            )
+        except CoreError as exc:
+            await self._send_error(str(exc.code), exc.message, ref_id=ref_id)
+
+    def _resolve_event_turn_id(self, event: HubEvent) -> str:
+        if event.turn_id:
+            return event.turn_id
+        if event.task_id and event.task_id in self._task_to_turn:
+            return self._task_to_turn[event.task_id]
+        if self._current_turn_id:
+            return self._current_turn_id
+        if self._last_turn_id:
+            return self._last_turn_id
+        return f"hub-turn-{uuid.uuid4().hex[:8]}"
+
+    async def _flush_auth_window_events(self) -> None:
+        """在设备完成注册后，按 FIFO 顺序投递认证窗口内暂存的目标设备事件。"""
+        if self._flushing_auth_window or self.node_id is None:
+            return
+        if not self._pending_auth_window_events:
+            return
+        self._flushing_auth_window = True
+        try:
+            while self._pending_auth_window_events:
+                pending_ev = self._pending_auth_window_events.popleft()
+                if pending_ev.node_id != self.node_id:
+                    continue
+                await self._project_outbound_event(pending_ev)
+        finally:
+            self._flushing_auth_window = False
+
+    async def handle_outbound_event(self, event: HubEvent) -> None:
+        """将中枢 EventBus 统一事件投影为下行 BBP-Lite/1.0 JSON 帧或 16B 音频二进制帧。"""
+        if self.node_id is None:
+            # 注册尚未落库前的极短认证窗口期：仅暂存明确指向已认证设备的事件，严防跨设备泄露
+            if (
+                self._auth_device_id
+                and event.node_id is not None
+                and event.node_id == self._auth_device_id
+            ):
+                if len(self._pending_auth_window_events) >= self._max_pending_auth_window_events:
+                    self._pending_auth_window_events.popleft()
+                    logger.warning(
+                        "设备 %s 认证窗口待投递事件队列达到上限 %d，已丢弃最旧事件",
+                        self._auth_device_id,
+                        self._max_pending_auth_window_events,
+                    )
+                self._pending_auth_window_events.append(event)
+            return
+        if event.node_id is not None and event.node_id != self.node_id:
+            return
+        if self._flushing_auth_window or self._pending_auth_window_events:
+            # 窗口回放尚未结束时按顺序入队，防止后到事件插队乱序
+            if len(self._pending_auth_window_events) >= self._max_pending_auth_window_events:
+                self._pending_auth_window_events.popleft()
+            self._pending_auth_window_events.append(event)
+            if not self._flushing_auth_window:
+                await self._flush_auth_window_events()
+            return
+        await self._project_outbound_event(event)
+
+    async def _project_outbound_event(self, event: HubEvent) -> None:
+        """执行单条已归属本连接设备的下行事件投影。"""
+        assert self.node_id is not None
+        ev_type = event.event_type
+        payload = event.payload
+
+        if ev_type == "text_delta":
+            turn_id = self._resolve_event_turn_id(event)
+            if turn_id in self._cancelled_turns:
+                return
+            await self._send_json(
+                build_bbp_envelope(
+                    "turn.delta",
+                    {
+                        "turn_id": turn_id,
+                        "text_delta": str(payload.get("text") or ""),
+                        "final_chunk": bool(payload.get("final", False)),
+                    },
+                    seq=self._next_seq(),
+                )
+            )
+            return
+
+        if ev_type == "task_done":
+            turn_id = self._resolve_event_turn_id(event)
+            if turn_id in self._done_emitted_turns:
+                return
+            raw_final = str(payload.get("final_state") or "completed").lower()
+            finish_reason = "cancelled" if raw_final == "cancelled" else "completed"
+            done_payload: dict[str, Any] = {
+                "turn_id": turn_id,
+                "finish_reason": finish_reason,
+            }
+            summary_text = payload.get("summary_text")
+            if isinstance(summary_text, str):
+                done_payload["final_text"] = summary_text
+            self._done_emitted_turns.add(turn_id)
+            await self._send_json(
+                build_bbp_envelope("turn.done", done_payload, seq=self._next_seq())
+            )
+            return
+
+        if ev_type == "task_error":
+            turn_id = self._resolve_event_turn_id(event)
+            if turn_id in self._done_emitted_turns:
+                return
+            err_code = str(payload.get("code") or "ADAPTER_ERROR")
+            err_msg = sanitize_core_text(
+                str(payload.get("message") or "上游智能体处理异常"),
+                max_chars=512,
+                fallback=err_code,
+            )
+            self._done_emitted_turns.add(turn_id)
+            await self._send_json(
+                build_bbp_envelope(
+                    "turn.done",
+                    {
+                        "turn_id": turn_id,
+                        "finish_reason": "error",
+                        "error": {"code": err_code, "message": err_msg},
+                    },
+                    seq=self._next_seq(),
+                )
+            )
+            return
+
+        if ev_type == "assistant_card":
+            raw_actions = payload.get("actions")
+            safe_actions: list[dict[str, str]] = []
+            if isinstance(raw_actions, list):
+                for item in raw_actions[:8]:
+                    if isinstance(item, Mapping):
+                        aid = str(item.get("action_id") or "").strip()[:64]
+                        lbl = _clip_utf8_text(
+                            str(item.get("label") or "").strip() or "确认",
+                            MAX_LABEL_OR_OPTION_UTF8_BYTES,
+                        )
+                        if aid:
+                            safe_actions.append({"action_id": aid, "label": lbl})
+            urgency = str(payload.get("urgency") or "normal")
+            if urgency not in ("low", "normal", "high"):
+                urgency = "normal"
+            ttl = int(payload.get("ttl_seconds") or 120)
+            ttl = max(5, min(3600, ttl))
+            card_payload: dict[str, Any] = {
+                "card_id": str(payload.get("card_id") or f"card-{uuid.uuid4().hex[:10]}")[:64],
+                "title": str(payload.get("title") or "通知")[:128],
+                "body": str(payload.get("body") or " ")[:2048],
+                "urgency": urgency,
+                "ttl_seconds": ttl,
+            }
+            if safe_actions:
+                card_payload["actions"] = safe_actions
+            await self._send_json(
+                build_bbp_envelope("ui.card", card_payload, seq=self._next_seq())
+            )
+            return
+
+        if ev_type == "approval_prompt":
+            approval_id = str(payload.get("approval_id") or "")
+            interaction_id = str(payload.get("interaction_id") or "")
+            if not _UUID4_RE.match(approval_id):
+                approval_id = str(uuid.uuid4())
+            if not _UUID4_RE.match(interaction_id):
+                interaction_id = str(uuid.uuid4())
+            nonce_token = str(payload.get("nonce_token") or "")
+            if len(nonce_token) < 32:
+                nonce_token = f"nonce_{uuid.uuid4().hex}_{uuid.uuid4().hex[:8]}"[:128]
+            expires_at_ms = int(payload.get("expires_at_ms") or 0)
+            self._approval_expiries_ms[approval_id] = expires_at_ms
+
+            bot_id = str(event.bot_id or "system-bot")
+            if len(bot_id) < 3:
+                bot_id = f"{bot_id}-bot"
+            ttl_sec = int(payload.get("ttl_seconds") or 60)
+            ttl_sec = max(5, min(300, ttl_sec))
+            risk = str(payload.get("risk_level") or "high")
+            if risk not in ("low", "medium", "high", "critical"):
+                risk = "high"
+
+            req_payload: dict[str, Any] = {
+                "approval_id": approval_id,
+                "interaction_id": interaction_id,
+                "nonce_token": nonce_token[:128],
+                "bot_id": bot_id,
+                "action": str(payload.get("action") or "confirm")[:128],
+                "title": str(payload.get("title") or "物理操作确认")[:96],
+                "summary": str(payload.get("summary") or "请确认是否放行当前操作")[:512],
+                "risk_level": risk,
+                "ttl_seconds": ttl_sec,
+                "expires_at_ms": max(0, expires_at_ms),
+            }
+            raw_options = payload.get("options")
+            if isinstance(raw_options, list) and len(raw_options) >= 2:
+                seen_opts: set[str] = set()
+                cleaned_opts: list[str] = []
+                for opt in raw_options[:8]:
+                    opt_s = _clip_utf8_text(str(opt), MAX_LABEL_OR_OPTION_UTF8_BYTES)
+                    if opt_s and opt_s not in seen_opts:
+                        seen_opts.add(opt_s)
+                        cleaned_opts.append(opt_s)
+                if len(cleaned_opts) >= 2:
+                    req_payload["options"] = cleaned_opts
+
+            await self._send_json(
+                build_bbp_envelope("approval.request", req_payload, seq=self._next_seq())
+            )
+            return
+
+        if ev_type == "device_invoke":
+            cmd = str(payload.get("command") or "")
+            timeout_ms = int(payload.get("timeout_ms") or 5000)
+            timeout_ms = max(1, min(600_000, timeout_ms))
+            invoke_payload = {
+                "invoke_id": str(payload.get("invoke_id") or "")[:64],
+                "command": cmd,
+                "params": dict(payload.get("params") or {}),
+                "timeout_ms": timeout_ms,
+            }
+            await self._send_json(
+                build_bbp_envelope("device.invoke", invoke_payload, seq=self._next_seq())
+            )
+            return
+
+        if ev_type == "agent_status":
+            if str(payload.get("state") or "").strip().lower() != TerminalState.IDLE.value:
+                return
+            detail = str(payload.get("detail") or "")
+            if detail == "device_registered":
+                return
+            if event.turn_id and event.turn_id in self._suppress_idle_turn_ids:
+                self._suppress_idle_turn_ids.discard(event.turn_id)
+                return
+            if detail == "approval_timeout" and self._suppress_idle_timeout_count > 0:
+                self._suppress_idle_timeout_count -= 1
+                return
+            await self._send_json(
+                build_bbp_envelope(
+                    "ui.state",
+                    {"widget_id": "terminal_state", "state": TerminalState.IDLE.value},
+                    seq=self._next_seq(),
+                )
+            )
+            return
+
+        if ev_type == "bot_switched":
+            # 控制台或外部路由切角后主动推送 bot.switch(result) 同步硬件 NVS，避免重连回弹
+            if str(payload.get("reason") or "") == "bbp_lite_switch":
+                return
+            active_bot = str(payload.get("active_bot_id") or "").strip()
+            if not active_bot:
+                return
+            sw_payload: dict[str, Any] = {
+                "direction": "result",
+                "ok": bool(payload.get("ok", True)),
+                "active_bot_id": active_bot,
+            }
+            prev_bot = str(payload.get("previous_bot_id") or "").strip()
+            if prev_bot:
+                sw_payload["previous_bot_id"] = prev_bot
+            await self._send_json(
+                build_bbp_envelope("bot.switch", sw_payload, seq=self._next_seq())
+            )
+            return
+
+        if ev_type == "tts_audio":
+            if payload.get("interrupted") is True and not payload.get("chunk_b64"):
+                return
+            chunk_b64 = payload.get("chunk_b64")
+            if not isinstance(chunk_b64, str) or not chunk_b64:
+                return
+            try:
+                raw_audio = base64.b64decode(chunk_b64, validate=False)
+            except (binascii.Error, ValueError):
+                return
+            if not raw_audio:
+                return
+
+            # 当由 mcp_speak 直接发声且附带文本时，同步将字幕下发至屏幕展示
+            spoken_text = str(payload.get("text") or "").strip()
+            if spoken_text and payload.get("source") == "mcp_speak":
+                msg_id = str(payload.get("message_id") or f"spk-{uuid.uuid4().hex[:8]}")[:48]
+                await self._send_json(
+                    build_bbp_envelope(
+                        "turn.delta",
+                        {
+                            "turn_id": msg_id,
+                            "text_delta": spoken_text[:2048],
+                            "final_chunk": True,
+                        },
+                        seq=self._next_seq(),
+                    )
+                )
+
+            mime_type = str(payload.get("mime_type") or "audio/mpeg").lower()
+            is_final = bool(payload.get("final", False))
+            await self._emit_downlink_tts_frames(raw_audio, mime_type=mime_type, is_final=is_final)
+
+    async def _emit_downlink_tts_frames(
+        self,
+        raw_audio: bytes,
+        *,
+        mime_type: str,
+        is_final: bool,
+    ) -> None:
+        """将 TTS 音频转换为设备受支持格式并按 16 字节 BBP-Lite 大端头分片发送。"""
+        codec: Literal["opus", "lc3", "pcm16le"] = "pcm16le"
+        sample_rate_hz: Literal[8000, 16000, 24000, 48000] = self._preferred_rate_hz
+        channels: Literal[1, 2] = 1
+        frame_bytes = raw_audio
+
+        if "opus" in mime_type:
+            codec = "opus"
+        elif "lc3" in mime_type:
+            codec = "lc3"
+        elif "pcm" in mime_type:
+            codec = "pcm16le"
+        else:
+            # 真实 MP3 流优先使用宿主机 ffmpeg 精确解码为目标采样率单声道 PCM16LE，防假音频
+            decoded_via_ffmpeg = False
+            if ("mpeg" in mime_type or "mp3" in mime_type) and getattr(
+                self._core, "_has_real_tts_engine", lambda: False
+            )():
+                from botbod_hub.media.providers import (
+                    decode_audio_with_ffmpeg,
+                    find_ffmpeg_binary,
+                )
+
+                if find_ffmpeg_binary() is not None:
+                    try:
+                        frame_bytes = await decode_audio_with_ffmpeg(
+                            raw_audio,
+                            input_format="mp3",
+                            sample_rate_hz=self._preferred_rate_hz,
+                            channels=1,
+                        )
+                        codec = "pcm16le"
+                        sample_rate_hz = self._preferred_rate_hz
+                        channels = 1
+                        decoded_via_ffmpeg = True
+                    except MediaPipelineError:
+                        decoded_via_ffmpeg = False
+
+            if not decoded_via_ffmpeg:
+                # 将 wav/离线 mp3 解码为规范 PCM16LE 以便打包为符合音频帧头规范的二进制帧
+                try:
+                    pcm = await self._core.media.decode_audio(raw_audio, mime_type=mime_type)
+                    codec = "pcm16le"
+                    sample_rate_hz = _nearest_supported_rate(pcm.sample_rate_hz)
+                    channels = 2 if pcm.channels == 2 else 1
+                    raw_pcm = pcm.pcm_bytes
+                    if sample_rate_hz != pcm.sample_rate_hz:
+                        raw_pcm = resample_pcm16le(
+                            raw_pcm, pcm.sample_rate_hz, sample_rate_hz, channels
+                        )
+                    frame_bytes = raw_pcm
+                except MediaPipelineError:
+                    codec = "pcm16le"
+                    frame_bytes = raw_audio
+
+        step = MAX_BBP_AUDIO_PAYLOAD_BYTES
+        total = len(frame_bytes)
+        for offset in range(0, total, step):
+            piece = frame_bytes[offset : offset + step]
+            last_piece = (offset + step >= total) and is_final
+            encoded = encode_bbp_audio_frame(
+                piece,
+                codec=codec,
+                sample_rate_hz=sample_rate_hz,
+                channels=channels,
+                frame_ms=self._preferred_frame_ms,
+                seq=self._audio_out_seq,
+                timestamp_ms=self._audio_out_ts_ms,
+                end_of_stream=last_piece,
+                offline_replay=False,
+            )
+            self._audio_out_seq += 1
+            self._audio_out_ts_ms += self._preferred_frame_ms
+            await self._send_bytes(encoded)
+
+    async def _handle_bot_list(self, payload: Mapping[str, Any], *, ref_id: str | None) -> None:
+        """处理富终端自主 bot.list 请求，返回当前已启用智能体清单与唯一激活项。"""
+        assert self.node_id is not None
+        if payload.get("direction") != "request":
+            await self._send_error(
+                "INVALID_ENVELOPE",
+                "bot.list 上行方向必须为 request",
+                ref_id=ref_id,
+            )
+            return
+        bot_list_res = self._core.router.list_bots(node_id=self.node_id)
+        bots_out: list[dict[str, Any]] = []
+        for item in bot_list_res.bots:
+            caps = getattr(item, "capabilities", None)
+            bots_out.append(
+                {
+                    "id": item.bot_id,
+                    "display_name": item.display_name,
+                    "enabled": True,
+                    "healthy": bool(item.healthy),
+                    "realtime_voice": bool(getattr(caps, "realtime_voice", False))
+                    if caps is not None
+                    else False,
+                }
+            )
+        active_bot = (
+            bot_list_res.active_bot_id
+            or bot_list_res.default_bot_id
+            or (bots_out[0]["id"] if bots_out else "system-bot")
+        )
+        await self._send_json(
+            build_bbp_envelope(
+                "bot.list",
+                {
+                    "direction": "result",
+                    "active_bot_id": active_bot,
+                    "bots": bots_out,
+                },
+                seq=self._next_seq(),
+            )
+        )
+
+    async def _flush_fallback_voice_session(self, bridge: _LiveVoiceSessionBridge) -> None:
+        """在回退模式下将缓冲音频交由 MediaPipeline.transcribe + HubCore.submit_turn 处理。"""
+        if bridge.closed or not bridge.pcm_buffer:
+            return
+        raw_audio = bytes(bridge.pcm_buffer)
+        bridge.pcm_buffer.clear()
+        gen = bridge.generation_id
+
+        async def _run() -> None:
+            transcript = ""
+            media = getattr(self._core, "media", None)
+            if media is not None and hasattr(media, "transcribe"):
+                with contextlib.suppress(Exception):
+                    fmt_hint = AudioFormat(
+                        codec=bridge.codec,
+                        sample_rate_hz=bridge.sample_rate,
+                        channels=1,
+                    )
+                    stt_res = await media.transcribe(
+                        raw_audio,
+                        codec_hint=bridge.codec,
+                        format_hint=fmt_hint,
+                    )
+                    transcript = str(getattr(stt_res, "text", "") or "").strip()
+            if bridge.closed or gen != bridge.generation_id:
+                return
+            turn_id = f"vs-{uuid.uuid4().hex[:10]}"
+            submitted_to_core = False
+            if hasattr(self._core, "submit_turn") and transcript:
+                try:
+                    ack = await self._core.submit_turn(
+                        TurnRequest(
+                            turn_id=turn_id,
+                            node_id=bridge.node_id,
+                            bot_id=bridge.bot_id,
+                            modality=TurnModality.VOICE,
+                            text=transcript,
+                        )
+                    )
+                    submitted_to_core = bool(getattr(ack, "accepted", True))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "voice.session %s 回退提交智能体失败: %s",
+                        bridge.session_id,
+                        exc,
+                    )
+            if bridge.closed or gen != bridge.generation_id:
+                return
+            # 若已成功提交至智能体，由智能体回复经事件总线推送真实 tts_audio，绝不复读用户话语；
+            # 仅在未接入核心提交时执行显式 pcm16le 合成兜底，严禁把 WAV 容器头伪装成裸帧发出。
+            if (
+                not submitted_to_core
+                and media is not None
+                and hasattr(media, "synthesize")
+                and transcript
+            ):
+                with contextlib.suppress(Exception):
+                    tts_res = await media.synthesize(
+                        transcript,
+                        output_format="pcm16le",
+                        sample_rate_hz=bridge.sample_rate,
+                    )
+                    pcm_out = getattr(tts_res, "audio_bytes", b"")
+                    if pcm_out and not bridge.closed and gen == bridge.generation_id:
+                        await self._send_voice_binary_audio(
+                            bridge,
+                            bytes(pcm_out),
+                            eos=True,
+                            codec_override="pcm16le",
+                        )
+
+        bridge.fallback_task = asyncio.create_task(_run(), name=f"bbp-voice-fb-{bridge.session_id}")
+
+    async def _send_voice_binary_audio(
+        self,
+        bridge: _LiveVoiceSessionBridge,
+        audio_bytes: bytes,
+        *,
+        eos: bool = False,
+        codec_override: Literal["opus", "lc3", "pcm16le"] | None = None,
+    ) -> None:
+        if bridge.closed:
+            return
+        use_codec = codec_override or bridge.codec
+        max_chunk = min(MAX_BBP_AUDIO_PAYLOAD_BYTES, 4096)
+        offset = 0
+        total = len(audio_bytes)
+        if total == 0 and eos:
+            frame = encode_bbp_audio_frame(
+                b"",
+                codec=use_codec,
+                sample_rate_hz=bridge.sample_rate,
+                channels=1,
+                frame_ms=bridge.frame_ms,
+                seq=self._audio_out_seq,
+                timestamp_ms=self._audio_out_ts_ms,
+                end_of_stream=True,
+            )
+            self._audio_out_seq += 1
+            await self._send_bytes(frame)
+            return
+        while offset < total and not bridge.closed:
+            piece = audio_bytes[offset : offset + max_chunk]
+            offset += len(piece)
+            is_last = eos and offset >= total
+            frame = encode_bbp_audio_frame(
+                piece,
+                codec=use_codec,
+                sample_rate_hz=bridge.sample_rate,
+                channels=1,
+                frame_ms=bridge.frame_ms,
+                seq=self._audio_out_seq,
+                timestamp_ms=self._audio_out_ts_ms,
+                end_of_stream=is_last,
+            )
+            self._audio_out_seq += 1
+            self._audio_out_ts_ms += int(bridge.frame_ms)
+            await self._send_bytes(frame)
+
+    async def _pump_voice_downlink(self, bridge: _LiveVoiceSessionBridge) -> None:
+        """后台消费原生 VoiceStreamHandle（同时兼容 iter_audio 异步迭代器与 recv_audio 协程）。"""
+        handle = bridge.stream_handle
+        if handle is None:
+            return
+        upstream = getattr(handle, "_upstream_handle", None)
+        iter_fn = getattr(handle, "iter_audio", None) or getattr(upstream, "iter_audio", None)
+        recv_fn = getattr(handle, "recv_audio", None) or getattr(upstream, "recv_audio", None)
+        if not callable(iter_fn) and not callable(recv_fn):
+            return
+        sent_any = False
+        try:
+            if callable(iter_fn):
+                stream_obj = iter_fn()
+                if hasattr(stream_obj, "__aiter__"):
+                    async for item in stream_obj:
+                        if bridge.closed:
+                            break
+                        gen_snapshot = bridge.generation_id
+                        if isinstance(item, (bytes, bytearray)) and item:
+                            if gen_snapshot == bridge.generation_id:
+                                await self._send_voice_binary_audio(bridge, bytes(item), eos=False)
+                                sent_any = True
+            elif callable(recv_fn):
+                while not bridge.closed:
+                    gen_snapshot = bridge.generation_id
+                    item = recv_fn()
+                    if hasattr(item, "__await__"):
+                        item = await item
+                    if item is None:
+                        break
+                    if bridge.closed:
+                        break
+                    if isinstance(item, (bytes, bytearray)) and item:
+                        if gen_snapshot == bridge.generation_id:
+                            await self._send_voice_binary_audio(bridge, bytes(item), eos=False)
+                            sent_any = True
+            if sent_any and not bridge.closed:
+                await self._send_voice_binary_audio(bridge, b"", eos=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("voice.session %s 下行音频转发异常: %s", bridge.session_id, exc)
+
+    async def _handle_voice_session(
+        self, payload: Mapping[str, Any], *, ref_id: str | None
+    ) -> None:
+        """处理纯自主 voice.session 全双工实时语音快通道开启、打断与关闭（真实流桥接）。"""
+        assert self.node_id is not None
+        session_id = str(payload["session_id"])
+        action = str(payload["action"])
+
+        if action == "open":
+            explicit_bot = payload.get("bot_id")
+            try:
+                bot_id = self._core.router.resolve_bot_for_turn(
+                    self.node_id,
+                    explicit_bot_id=str(explicit_bot) if explicit_bot else None,
+                )
+            except CoreError as exc:
+                await self._send_json(
+                    build_bbp_envelope(
+                        "voice.session",
+                        {
+                            "session_id": session_id,
+                            "action": "error",
+                            "reason": exc.message,
+                        },
+                        seq=self._next_seq(),
+                    )
+                )
+                return
+
+            rec = self._core.router.loaded_plugins.get(bot_id)
+            if rec is None or not rec.manifest.capabilities.realtime_voice:
+                await self._send_json(
+                    build_bbp_envelope(
+                        "voice.session",
+                        {
+                            "session_id": session_id,
+                            "action": "error",
+                            "bot_id": bot_id,
+                            "reason": f"UNSUPPORTED_CAPABILITY: 智能体 {bot_id} 未声明实时语音能力",
+                        },
+                        seq=self._next_seq(),
+                    )
+                )
+                return
+
+            raw_codec = str(payload.get("codec") or self._preferred_codec).lower()
+            codec: Literal["opus", "lc3", "pcm16le"] = (
+                raw_codec if raw_codec in ("opus", "lc3", "pcm16le") else "pcm16le"  # type: ignore[assignment]
+            )
+            sample_rate = _nearest_supported_rate(int(payload.get("sample_rate") or 24000))
+            raw_fms = int(payload.get("frame_ms") or 20)
+            frame_ms: Literal[10, 20, 40, 60] = (
+                raw_fms if raw_fms in (10, 20, 40, 60) else 20  # type: ignore[assignment]
+            )
+
+            # 若同 session_id 已存在旧桥接，先释放防止协程泄漏
+            old_bridge = self._active_voice_sessions.pop(session_id, None)
+            if old_bridge is not None:
+                await old_bridge.close()
+
+            # 优先经由 router.open_voice_stream 建立原生实时双工流，不可用时回退至 MediaPipeline
+            stream_handle: Any | None = None
+            using_fallback = False
+            voice_rate: Literal[16000, 24000, 48000] = (
+                sample_rate if sample_rate in (16000, 24000, 48000) else 24000  # type: ignore[assignment]
+            )
+            voice_codec = (
+                VoiceCodec.OPUS if codec == "opus" else VoiceCodec.PCM16LE
+            )
+            frame_samples = max(160, min(2880, int(voice_rate * frame_ms // 1000)))
+            if hasattr(self._core.router, "open_voice_stream"):
+                try:
+                    vs_req = VoiceSession(
+                        session_id=session_id,
+                        node_id=self.node_id,
+                        sample_rate=voice_rate,
+                        channels=1,
+                        frame_samples=frame_samples,
+                        codec=voice_codec,
+                    )
+                    stream_handle = await self._core.router.open_voice_stream(bot_id, vs_req)
+                    if not callable(getattr(stream_handle, "send_audio", None)):
+                        using_fallback = True
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "适配器 %s 原生语音流不可用，平滑回退至 MediaPipeline 桥接: %s",
+                        bot_id,
+                        exc,
+                    )
+                    stream_handle = None
+                    using_fallback = True
+            else:
+                using_fallback = True
+
+            bridge = _LiveVoiceSessionBridge(
+                session_id=session_id,
+                node_id=self.node_id,
+                bot_id=bot_id,
+                codec=codec,
+                sample_rate=sample_rate,
+                frame_ms=frame_ms,
+                stream_handle=stream_handle,
+                using_fallback=using_fallback,
+            )
+            if stream_handle is not None and not using_fallback:
+                bridge.downlink_task = asyncio.create_task(
+                    self._pump_voice_downlink(bridge),
+                    name=f"bbp-voice-dl-{session_id}",
+                )
+            self._active_voice_sessions[session_id] = bridge
+
+            await self._send_json(
+                build_bbp_envelope(
+                    "voice.session",
+                    {
+                        "session_id": session_id,
+                        "action": "opened",
+                        "bot_id": bot_id,
+                        "codec": codec,
+                        "sample_rate": sample_rate,
+                        "frame_ms": frame_ms,
+                    },
+                    seq=self._next_seq(),
+                )
+            )
+            return
+
+        if action == "barge_in":
+            if self._current_turn_id:
+                try:
+                    await self._core.cancel_turn(
+                        self.node_id,
+                        self._current_turn_id,
+                        reason="voice_barge_in",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            bridge = self._active_voice_sessions.get(session_id)
+            if bridge is not None:
+                await bridge.interrupt(self._core)
+            out_payload: dict[str, Any] = {
+                "session_id": session_id,
+                "action": "opened",
+                "reason": "barge_in_acknowledged",
+            }
+            if bridge is not None:
+                out_payload["bot_id"] = bridge.bot_id
+            await self._send_json(
+                build_bbp_envelope("voice.session", out_payload, seq=self._next_seq())
+            )
+            return
+
+        if action == "close":
+            bridge = self._active_voice_sessions.pop(session_id, None)
+            out_payload = {"session_id": session_id, "action": "closed"}
+            if bridge is not None:
+                out_payload["bot_id"] = bridge.bot_id
+                await bridge.close()
+            await self._send_json(
+                build_bbp_envelope("voice.session", out_payload, seq=self._next_seq())
+            )
+            return
+
+        await self._send_error(
+            "UNSUPPORTED_VOICE_ACTION",
+            f"服务端不接受 voice.session 动作: {action}",
+            ref_id=ref_id,
+        )
+
+    def _reset_tunnel_watchdog(self, tctx: _ActiveTunnelContext) -> None:
+        if tctx.watchdog_task is not None and not tctx.watchdog_task.done():
+            tctx.watchdog_task.cancel()
+
+        async def _watchdog() -> None:
+            try:
+                await asyncio.sleep(self._tunnel_half_open_timeout_s)
+            except asyncio.CancelledError:
+                return
+            current = self._active_tunnel_sessions.get(tctx.tunnel_id)
+            if current is not tctx:
+                return
+            self._active_tunnel_sessions.pop(tctx.tunnel_id, None)
+            registry = getattr(self._core, "registry", None)
+            if registry is not None and hasattr(registry, "close_tunnel_session"):
+                with contextlib.suppress(Exception):
+                    registry.close_tunnel_session(tctx.session_id, reason="half_open_timeout")
+            with contextlib.suppress(Exception):
+                await self._send_json(
+                    build_bbp_envelope(
+                        "tunnel.frame",
+                        {
+                            "tunnel_id": tctx.tunnel_id,
+                            "kind": "error",
+                            "reason": "隧道半开超时自动关闭",
+                        },
+                        seq=self._next_seq(),
+                    )
+                )
+
+        tctx.watchdog_task = asyncio.create_task(
+            _watchdog(),
+            name=f"bbp-tunnel-wdt-{tctx.tunnel_id}",
+        )
+
+    async def _close_tunnel_context(
+        self,
+        tunnel_id: str,
+        *,
+        reason: str,
+    ) -> _ActiveTunnelContext | None:
+        tctx = self._active_tunnel_sessions.pop(tunnel_id, None)
+        if tctx is None:
+            return None
+        if tctx.watchdog_task is not None and not tctx.watchdog_task.done():
+            tctx.watchdog_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await tctx.watchdog_task
+        registry = getattr(self._core, "registry", None)
+        if registry is not None and hasattr(registry, "close_tunnel_session"):
+            with contextlib.suppress(Exception):
+                registry.close_tunnel_session(tctx.session_id, reason=reason)
+        return tctx
+
+    async def _append_tunnel_audit(
+        self,
+        *,
+        command: str,
+        params: dict[str, Any],
+        final: str,
+        reason: str,
+    ) -> None:
+        ledger = getattr(self._core, "ledger", None)
+        if ledger is None:
+            return
+        append_fn = getattr(ledger, "aappend", None) or getattr(ledger, "append", None)
+        if not callable(append_fn):
+            return
+        with contextlib.suppress(Exception):
+            res = append_fn(
+                command=command,
+                params=params,
+                layer1="allow" if final == "allow" else "block",
+                layer2="allow" if final == "allow" else "block",
+                final=final,
+                reason=reason,
+            )
+            if hasattr(res, "__await__"):
+                await res
+
+    async def _handle_tunnel_frame(
+        self, payload: Mapping[str, Any], *, ref_id: str | None
+    ) -> None:
+        """处理纯自主 tunnel.frame 局域网三层隧道开启、保活、双向门控、安全虚拟回包与超时清理。"""
+        assert self.node_id is not None
+        tunnel_id = str(payload["tunnel_id"])
+        kind = str(payload["kind"])
+        registry = getattr(self._core, "registry", None)
+        if registry is None:
+            await self._send_error("TUNNEL_UNAVAILABLE", "设备注册表未就绪", ref_id=ref_id)
+            return
+
+        if kind == "open":
+            if tunnel_id in self._active_tunnel_sessions:
+                await self._close_tunnel_context(tunnel_id, reason="reopened")
+            try:
+                session_rec = registry.record_tunnel_session(self.node_id)
+            except RegistryError as exc:
+                await self._send_json(
+                    build_bbp_envelope(
+                        "tunnel.frame",
+                        {"tunnel_id": tunnel_id, "kind": "error", "reason": exc.message},
+                        seq=self._next_seq(),
+                    )
+                )
+                return
+            tctx = _ActiveTunnelContext(tunnel_id=tunnel_id, session_id=session_rec.session_id)
+            self._active_tunnel_sessions[tunnel_id] = tctx
+            self._reset_tunnel_watchdog(tctx)
+            await self._send_json(
+                build_bbp_envelope(
+                    "tunnel.frame",
+                    {
+                        "tunnel_id": tunnel_id,
+                        "kind": "opened",
+                        "device_ip": session_rec.device_lan_ipv4,
+                        "mtu": int(payload.get("mtu") or 1400),
+                    },
+                    seq=self._next_seq(),
+                )
+            )
+            return
+
+        tctx = self._active_tunnel_sessions.get(tunnel_id)
+        if tctx is None:
+            await self._send_json(
+                build_bbp_envelope(
+                    "tunnel.frame",
+                    {"tunnel_id": tunnel_id, "kind": "error", "reason": "隧道会话尚未开启"},
+                    seq=self._next_seq(),
+                )
+            )
+            return
+        session_id = tctx.session_id
+
+        if kind == "keepalive":
+            self._reset_tunnel_watchdog(tctx)
+            registry.touch_tunnel_session(session_id, rx_packets=0, rx_bytes=0)
+            await self._send_json(
+                build_bbp_envelope(
+                    "tunnel.frame",
+                    {"tunnel_id": tunnel_id, "kind": "keepalive"},
+                    seq=self._next_seq(),
+                )
+            )
+            return
+
+        if kind == "batch":
+            self._reset_tunnel_watchdog(tctx)
+            raw_b64 = payload.get("batch_b64")
+            if not isinstance(raw_b64, str) or not raw_b64:
+                await self._send_error(
+                    "TUNNEL_FRAME_ERROR", "batch 帧缺少 batch_b64", ref_id=ref_id
+                )
+                return
+            try:
+                raw_batch = base64.b64decode(raw_b64, validate=True)
+                decoded = decode_tunnel_batch(raw_batch)
+            except (binascii.Error, ValueError, TunnelFrameError) as exc:
+                await self._send_json(
+                    build_bbp_envelope(
+                        "tunnel.frame",
+                        {"tunnel_id": tunnel_id, "kind": "error", "reason": str(exc)},
+                        seq=self._next_seq(),
+                    )
+                )
+                return
+            if decoded.is_keepalive:
+                registry.touch_tunnel_session(session_id, rx_packets=0, rx_bytes=0)
+                await self._send_json(
+                    build_bbp_envelope(
+                        "tunnel.frame",
+                        {"tunnel_id": tunnel_id, "kind": "keepalive"},
+                        seq=self._next_seq(),
+                    )
+                )
+                return
+
+            # 安全故障闭锁：缺少合法局域网子网元数据一律拒绝放行，严禁故障开放
+            dev = registry.get_device(self.node_id)
+            if dev is None or not dev.lan_ipv4 or dev.lan_prefix is None:
+                rejected_n = len(decoded.packets)
+                registry.touch_tunnel_session(session_id, rejected_packets=rejected_n)
+                await self._append_tunnel_audit(
+                    command="bbp_lite.tunnel.packet_rejected",
+                    params={
+                        "node_id": self.node_id,
+                        "tunnel_id": tunnel_id,
+                        "session_id": session_id,
+                        "rejected_packets": rejected_n,
+                    },
+                    final="block",
+                    reason="设备缺少合法局域网子网元数据，执行故障闭锁拒绝转发",
+                )
+                await self._close_tunnel_context(tunnel_id, reason="missing_lan_metadata")
+                await self._send_json(
+                    build_bbp_envelope(
+                        "tunnel.frame",
+                        {
+                            "tunnel_id": tunnel_id,
+                            "kind": "error",
+                            "reason": "设备缺少局域网子网元数据，拒绝转发隧道数据包",
+                        },
+                        seq=self._next_seq(),
+                    )
+                )
+                return
+
+            accepted_pkts = 0
+            accepted_bytes = 0
+            rejected_pkts = 0
+            last_reject_reason = ""
+            downlink_replies: list[bytes] = []
+
+            for pkt in decoded.packets:
+                chk = validate_tunnel_ipv4_packet(
+                    lan_ipv4=dev.lan_ipv4,
+                    lan_prefix=dev.lan_prefix,
+                    packet=pkt,
+                    direction="uplink",
+                )
+                if not chk.allowed:
+                    rejected_pkts += 1
+                    last_reject_reason = chk.reason
+                    await self._append_tunnel_audit(
+                        command="bbp_lite.tunnel.packet_rejected",
+                        params={
+                            "node_id": self.node_id,
+                            "tunnel_id": tunnel_id,
+                            "session_id": session_id,
+                            "src_ip": chk.src_ip,
+                            "dst_ip": chk.dst_ip,
+                        },
+                        final="block",
+                        reason=chk.reason,
+                    )
+                    continue
+
+                accepted_pkts += 1
+                accepted_bytes += len(pkt)
+
+                if self._tunnel_uplink_hook is not None:
+                    hook_replies = await self._tunnel_uplink_hook(self.node_id, pkt)
+                    if hook_replies:
+                        for reply_pkt in hook_replies:
+                            down_chk = validate_tunnel_ipv4_packet(
+                                lan_ipv4=dev.lan_ipv4,
+                                lan_prefix=dev.lan_prefix,
+                                packet=bytes(reply_pkt),
+                                direction="downlink",
+                            )
+                            if down_chk.allowed:
+                                downlink_replies.append(bytes(reply_pkt))
+                else:
+                    reply_pkt = build_virtual_downlink_reply(pkt)
+                    if reply_pkt is not None:
+                        down_chk = validate_tunnel_ipv4_packet(
+                            lan_ipv4=dev.lan_ipv4,
+                            lan_prefix=dev.lan_prefix,
+                            packet=reply_pkt,
+                            direction="downlink",
+                        )
+                        if down_chk.allowed:
+                            downlink_replies.append(reply_pkt)
+
+            tx_count = len(downlink_replies)
+            tx_bytes = sum(len(item) for item in downlink_replies)
+            registry.touch_tunnel_session(
+                session_id,
+                rx_packets=accepted_pkts,
+                tx_packets=tx_count,
+                rx_bytes=accepted_bytes,
+                tx_bytes=tx_bytes,
+                rejected_packets=rejected_pkts,
+            )
+
+            if downlink_replies:
+                encoded_down = encode_tunnel_batch(downlink_replies)
+                await self._send_json(
+                    build_bbp_envelope(
+                        "tunnel.frame",
+                        {
+                            "tunnel_id": tunnel_id,
+                            "kind": "batch",
+                            "batch_b64": base64.b64encode(encoded_down).decode("ascii"),
+                            "packet_count": tx_count,
+                        },
+                        seq=self._next_seq(),
+                    )
+                )
+
+            if rejected_pkts > 0:
+                await self._send_json(
+                    build_bbp_envelope(
+                        "tunnel.frame",
+                        {
+                            "tunnel_id": tunnel_id,
+                            "kind": "error",
+                            "reason": (
+                                f"拦截 {rejected_pkts} 个违规源/目的地址 IPv4 隧道数据包"
+                                + (f"：{last_reject_reason}" if last_reject_reason else "")
+                            ),
+                        },
+                        seq=self._next_seq(),
+                    )
+                )
+            return
+
+        if kind == "close":
+            await self._close_tunnel_context(
+                tunnel_id,
+                reason=str(payload.get("reason") or "client_closed"),
+            )
+            await self._send_json(
+                build_bbp_envelope(
+                    "tunnel.frame",
+                    {"tunnel_id": tunnel_id, "kind": "close"},
+                    seq=self._next_seq(),
+                )
+            )
+            return
+
+        await self._send_error(
+            "TUNNEL_FRAME_ERROR",
+            f"不支持的 tunnel.frame 类型: {kind}",
+            ref_id=ref_id,
+        )
+
+    async def _handle_device_error(
+        self, payload: Mapping[str, Any], *, ref_id: str | None
+    ) -> None:
+        """处理终端结构化故障与崩溃上报并安全记录至审计账本。"""
+        assert self.node_id is not None
+        category = str(payload["category"])
+        code = str(payload["code"])
+        message = sanitize_core_text(str(payload["message"]), max_chars=512, fallback=code)
+        ledger = getattr(self._core, "ledger", None)
+        if ledger is not None:
+            append_fn = getattr(ledger, "aappend", None) or getattr(ledger, "append", None)
+            if callable(append_fn):
+                res = append_fn(
+                    command="bbp_lite.device_error",
+                    params={
+                        "node_id": self.node_id,
+                        "category": category,
+                        "code": code,
+                        "reboot_count": payload.get("reboot_count", 0),
+                    },
+                    layer1="allow",
+                    layer2="allow",
+                    final="allow",
+                    reason=f"设备故障上报 [{category}/{code}]: {message}",
+                )
+                if hasattr(res, "__await__"):
+                    await res
+        del ref_id
+
+
+__all__ = ["BbpLiteTranslator"]

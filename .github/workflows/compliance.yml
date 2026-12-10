@@ -1,0 +1,71 @@
+name: 合规剥离与静态门控
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compliance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  compliance-gate:
+    name: 开源合规红线与反外部品牌回流检查
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 缓存 pip 依赖
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-py312-compliance-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-py312-compliance-
+
+      - name: 安装校验依赖
+        run: python -m pip install --upgrade pip && python -m pip install pytest pyyaml cryptography ruff pillow
+
+      - name: 校验工作流 YAML 语法合法性
+        run: |
+          python - <<'PY'
+          import glob, yaml
+          files = sorted(glob.glob(".github/workflows/*.yml"))
+          assert files, "未找到任何工作流配置文件"
+          for path in files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  data = yaml.safe_load(fh)
+              assert isinstance(data, dict), f"{path} 解析结果非字典"
+              print(f"YAML 校验通过: {path}")
+          PY
+
+      - name: 运行代码风格检查
+        run: ruff check scripts
+
+      - name: 运行合规剥离扫描脚本
+        run: python scripts/check_compliance.py
+
+      - name: 运行合规门控单元测试
+        run: |
+          if [ -d "scripts/tests" ] || [ -f "scripts/test_check_compliance.py" ]; then
+            python -m pytest scripts/tests -v
+          elif [ -d "tests/compliance" ]; then
+            python -m pytest tests/compliance -v
+          else
+            echo "未发现独立合规单元测试目录，跳过单测阶段"
+          fi

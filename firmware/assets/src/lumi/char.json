@@ -1,0 +1,74 @@
+{
+  "pack_id": "lumi-axolotl",
+  "display_name_zh": "星腮小绒",
+  "display_name_en": "Lumi",
+  "src_dir": ".",
+  "composition": {
+    "content_scale": 1.08,
+    "content_offset_y": -0.026
+  },
+  "clean_base": {
+    "file": "head_clean.png",
+    "head_ellipse_src": [0.500, 0.468, 0.168, 0.148],
+    "inward_root_extend_px": 22
+  },
+  "pivots_src": {
+    "star_center": [0.498, 0.665],
+    "left_eye": [0.408, 0.495],
+    "right_eye": [0.590, 0.495],
+    "nose": [0.499, 0.525],
+    "mouth": [0.499, 0.556],
+    "neck": [0.500, 0.612],
+    "body_anchor": [0.500, 0.720],
+    "left_wing": [0.340, 0.445],
+    "right_wing": [0.660, 0.445],
+    "curl": [0.500, 0.345]
+  },
+  "regions_src": {
+    "eye_box_half": [0.068, 0.056],
+    "eyes_mask_ellipses": [
+      [0.408, 0.492, 0.068, 0.055],
+      [0.590, 0.492, 0.068, 0.055]
+    ],
+    "mouth_box_half": [0.105, 0.062],
+    "mouth_cheeks_ellipse": [0.499, 0.555, 0.118, 0.062],
+    "face_lower_ellipse": [0.499, 0.542, 0.148, 0.088],
+    "pendant_ellipse": [0.498, 0.665, 0.105, 0.105],
+    "brow_eyes_ellipse": [0.499, 0.478, 0.155, 0.088],
+    "wing_ref_len": 0.24
+  },
+  "contour_align": {
+    "blink_upper_shift_src": 0.022,
+    "blink_half_shift_src": 0.015,
+    "mouth_oh_shift_src": 0.011,
+    "mouth_ah_shift_src": 0.018
+  },
+  "neutral": {
+    "smile_w": 0.22,
+    "glow_color": [150, 238, 255],
+    "glow_intensity": 0.17,
+    "chin_lift": 0.06,
+    "eye_twinkle": 0.14
+  },
+  "theme_colors": {
+    "waking_glow": [92, 245, 238],
+    "waking_ring": [78, 224, 218],
+    "working_glow": [138, 196, 255],
+    "working_sparkle_a": [146, 222, 255],
+    "working_sparkle_b": [210, 178, 255],
+    "making_glow": [168, 244, 234],
+    "approval_glow": [255, 192, 68],
+    "celebrate_glow": [255, 222, 168],
+    "celebrate_sparkle_a": [255, 178, 206],
+    "celebrate_sparkle_b": [255, 224, 126]
+  },
+  "clips": [
+    ["idle", 61, false, 0, 0],
+    ["idle_blink", 16, false, 0, 0],
+    ["waking", 76, true, 12, 12],
+    ["working", 94, true, 12, 12],
+    ["making_something", 78, true, 10, 10],
+    ["waiting_for_subagents", 70, true, 12, 12],
+    ["milestone_level_up", 70, false, 0, 0]
+  ]
+}

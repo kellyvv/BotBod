@@ -1,0 +1,109 @@
+name: 外部固件包装、伴侣核与网页烧录台主机侧测试
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "firmware/**"
+      - "companion/**"
+      - "web/**"
+      - "deploy/**"
+      - ".github/workflows/firmware-web.yml"
+  push:
+    branches: [main]
+    paths:
+      - "firmware/**"
+      - "companion/**"
+      - "web/**"
+      - "deploy/**"
+      - ".github/workflows/firmware-web.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-web-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  firmware-companion-host:
+    name: 固件配置、像素形象与 4G/伴侣主机侧测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 缓存 pip 依赖
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-py312-fw-${{ hashFiles('pyproject.toml', 'firmware/**', 'companion/**', 'deploy/**') }}
+          restore-keys: |
+            ${{ runner.os }}-py312-fw-
+
+      - name: 运行固件、伴侣核与清单构建主机侧检查
+        run: |
+          if [ ! -d "firmware" ] && [ ! -d "companion" ]; then
+            echo "firmware/ 与 companion/ 目录尚未创建，跳过主机侧检查"
+            exit 0
+          fi
+          python -m pip install --upgrade pip
+          python -m pip install pytest pytest-asyncio numpy pillow pyyaml ruff websockets jsonschema cryptography
+          python -m pip install --no-deps -e ./companion
+          ruff check firmware companion web deploy --exclude "firmware/*/build" --exclude "firmware/*/managed_components"
+          if [ -d "firmware" ] && find firmware \( -name "test_*.py" -o -name "*_test.py" \) | grep -q .; then
+            python -m pytest firmware -v
+          fi
+          if [ -d "companion" ] && find companion \( -name "test_*.py" -o -name "*_test.py" \) | grep -q .; then
+            python -m pytest companion -v
+          fi
+          if [ -f "web/test_make_manifest.py" ]; then
+            python -m pytest web/test_make_manifest.py -v
+          fi
+          if [ -d "deploy/tests" ] && find deploy/tests \( -name "test_*.py" -o -name "*_test.py" \) | grep -q .; then
+            python -m pytest deploy/tests -v
+          fi
+          if [ -f "firmware/bbp-lite-4g/Makefile" ]; then
+            make -C firmware/bbp-lite-4g test
+          fi
+          if [ -f "firmware/botbod-zephyr/tests/Makefile" ]; then
+            make -C firmware/botbod-zephyr/tests test
+          fi
+
+  web-flasher-host:
+    name: 网页烧录与配参台离线测试（Node 22）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: 安装 Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: 运行网页烧录台离线单元测试
+        run: |
+          if [ ! -d "web/tests" ]; then
+            echo "web/tests/ 离线测试尚未创建，跳过 Node 测试"
+            exit 0
+          fi
+          TEST_FILES=$(find web/tests -type f -name "*.test.mjs" | sort)
+          if [ -z "$TEST_FILES" ]; then
+            echo "web/tests/ 离线测试尚未创建，跳过 Node 测试"
+            exit 0
+          fi
+          find web/tests -type f -name "*.test.mjs" -print0 | xargs -0 node --test

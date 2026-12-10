@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "botbod-hub"
+version = "0.1.0"
+description = "BotBod 中枢核心、安全底座与远端物理 MCP 服务"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "mcp>=2.3.0",
+    "cryptography>=44.0.0",
+    "websockets>=14.0",
+    "httpx>=0.28.0",
+    "pyyaml>=6.0.2",
+    "pydantic>=2.10.0",
+    "pillow>=11.0.0",
+    "jsonschema>=4.23.0",
+    "pyjwt>=2.10.0",
+]
+
+[project.optional-dependencies]
+voice = [
+    "edge-tts>=6.1.0",
+    "faster-whisper>=1.1.0",
+]
+voice-edge = [
+    "edge-tts>=6.1.0",
+]
+voice-whisper = [
+    "faster-whisper>=1.1.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+botbod-audit = "botbod_hub.audit_cli:main"
+botbod-mcp-channel = "botbod_hub.mcp_channel.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["botbod_hub*"]
+
+[tool.setuptools.package-data]
+botbod_hub = ["northbridge/recipes/*.yaml"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

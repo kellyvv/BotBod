@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/mcp-physical/v1/schemas/botbod_ask_approval.output.schema.json",
+  "title": "botbod_ask_approval 出参契约",
+  "description": "返回物理审批裁决，超时、异常或账本失败时必须故障闭锁返回 approved=false 与 fail_closed=true。",
+  "type": "object",
+  "required": [
+    "approved",
+    "decision",
+    "approval_id",
+    "interaction_id",
+    "source",
+    "fail_closed",
+    "audit_entry_hash"
+  ],
+  "properties": {
+    "approved": { "type": "boolean" },
+    "decision": { "type": "string", "enum": ["approve", "deny", "timeout", "cancelled"] },
+    "approval_id": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+    },
+    "interaction_id": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+    },
+    "source": {
+      "type": "string",
+      "enum": ["options_widget", "physical_button", "touch_screen", "timeout_fail_closed"]
+    },
+    "fail_closed": { "type": "boolean" },
+    "audit_entry_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "approved": { "const": true } },
+        "required": ["approved"]
+      },
+      "then": {
+        "properties": {
+          "decision": { "const": "approve" },
+          "fail_closed": { "const": false },
+          "source": { "enum": ["options_widget", "physical_button", "touch_screen"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "decision": { "const": "approve" } },
+        "required": ["decision"]
+      },
+      "then": {
+        "properties": {
+          "approved": { "const": true },
+          "fail_closed": { "const": false },
+          "source": { "not": { "const": "timeout_fail_closed" } }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "decision": { "const": "timeout" } },
+        "required": ["decision"]
+      },
+      "then": {
+        "properties": {
+          "approved": { "const": false },
+          "fail_closed": { "const": true }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "decision": { "const": "cancelled" } },
+        "required": ["decision"]
+      },
+      "then": {
+        "properties": {
+          "approved": { "const": false }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "source": { "const": "timeout_fail_closed" } },
+        "required": ["source"]
+      },
+      "then": {
+        "properties": {
+          "approved": { "const": false },
+          "fail_closed": { "const": true },
+          "decision": { "enum": ["timeout", "deny", "cancelled"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "fail_closed": { "const": true } },
+        "required": ["fail_closed"]
+      },
+      "then": {
+        "properties": {
+          "approved": { "const": false },
+          "decision": { "not": { "const": "approve" } }
+        }
+      }
+    }
+  ],
+  "additionalProperties": false
+}

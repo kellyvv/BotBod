@@ -1,0 +1,55 @@
+id: coze-api
+name: Coze（扣子）V3 流式接口
+driver: http-declarative
+icon: coze
+category: cloud-api
+priority: 40
+suggested_bot_id: coze-stream
+description: 30 行声明式配方直连 Coze V3 对话流式接口（/v3/chat），免复杂配置实现低延迟逐字播报。
+tags: [流式, 云端, 智能体]
+discovery:
+  probe_path: /v1/workspaces
+fields:
+  - key: base_url
+    label: Coze API 地址
+    default: https://api.coze.cn
+    required: true
+    enum:
+      - https://api.coze.cn
+      - https://api.coze.com
+    description: 国内版选 api.coze.cn，国际版选 api.coze.com
+  - key: coze_bot_id
+    label: Coze Bot ID
+    required: true
+    placeholder: 73xxxxxxxxxxxxxx
+    description: 扣子智能体页面 URL 中的 bot ID
+  - key: api_key
+    label: 个人访问令牌（PAT / OAuth Token）
+    secret: true
+    required: true
+    placeholder: pat_xxxxxxxx
+    description: 在扣子开放平台生成的访问令牌
+request:
+  method: POST
+  url: "{{ base_url }}/v3/chat"
+  query_params:
+    conversation_id: "{{ session.remote_id | default('') }}"
+  headers:
+    Authorization: "Bearer {{ api_key }}"
+  body:
+    bot_id: "{{ coze_bot_id }}"
+    user_id: "{{ turn.node_id }}"
+    stream: true
+    auto_save_history: true
+    additional_messages:
+      - role: user
+        content: "{{ turn.text }}"
+        content_type: text
+stream:
+  format: sse
+  delta_when: "event == 'conversation.message.delta' and $.type == 'answer'"
+  delta_text: "$.content"
+  session_id: "$.conversation_id"
+  done_when: "event == 'done' or event == 'conversation.chat.completed'"
+  error_text: "$.last_error.msg | $.msg"
+  fallback_text: "$.content"

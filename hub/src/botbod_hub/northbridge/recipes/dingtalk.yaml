@@ -1,0 +1,32 @@
+id: dingtalk
+name: 钉钉机器人（Stream 免穿透）
+driver: im-gateway
+icon: dingtalk
+category: im-channel
+priority: 55
+suggested_bot_id: dingtalk-bot
+description: 基于钉钉 Stream 模式出站长连，零公网配置即可让硬件与钉钉群内 AI 助手双向语音对话。
+tags: [免穿透, Stream 模式, 钉钉]
+defaults:
+  provider: dingtalk_stream
+fields:
+  - key: dingtalk_client_id
+    label: 钉钉 AppKey / Client ID
+    required: true
+    placeholder: dingxxxxxxxxxxxx
+  - key: dingtalk_client_secret
+    label: 钉钉 AppSecret / Client Secret
+    secret: true
+    required: true
+    placeholder: 应用密钥
+  - key: dingtalk_open_conversation_id
+    label: 目标群会话 ID（openConversationId，可选）
+    placeholder: cidxxxxxxxx
+    description: 与 Webhook 二选一，用于主动向群内发送硬件语音转写文本
+  - key: dingtalk_webhook_url
+    label: 群机器人 Webhook 地址（可选）
+    secret: true
+    advanced: true
+  - key: dingtalk_robot_code
+    label: 机器人编码（可选，默认同 Client ID）
+    advanced: true

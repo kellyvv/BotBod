@@ -1,0 +1,98 @@
+name: 北向适配器插件契约与单元测试
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "adapters/**"
+      - "spec/adapter-abi/**"
+      - "spec/mcp-physical/**"
+      - "pyproject.toml"
+      - ".github/workflows/adapters.yml"
+  push:
+    branches: [main]
+    paths:
+      - "adapters/**"
+      - "spec/adapter-abi/**"
+      - "spec/mcp-physical/**"
+      - "pyproject.toml"
+      - ".github/workflows/adapters.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adapters-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  adapters-ci:
+    name: 适配器清单校验与独立单测
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 缓存 pip 依赖
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-py312-adapters-${{ hashFiles('pyproject.toml', 'adapters/*/pyproject.toml', 'adapters/_sdk/pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-py312-adapters-
+
+      - name: 探测并安装适配器测试依赖
+        run: |
+          if [ ! -d "adapters" ]; then
+            echo "adapters/ 目录尚未创建（处于基础基线阶段），跳过适配器安装"
+            exit 0
+          fi
+          python -m pip install --upgrade pip
+          python -m pip install pytest pytest-asyncio jsonschema httpx
+          if [ -f "adapters/_sdk/pyproject.toml" ]; then
+            python -m pip install -e "./adapters/_sdk"
+          fi
+          for pkg in adapters/*/; do
+            if [ -f "${pkg}pyproject.toml" ] && [ "${pkg}" != "adapters/_sdk/" ]; then
+              python -m pip install -e "${pkg}"
+            fi
+          done
+
+      - name: 校验所有适配器清单契约
+        run: |
+          python - <<'PY'
+          import glob, json, os
+          schema_path = "spec/adapter-abi/v1/manifest.schema.json"
+          if not os.path.isdir("adapters") or not os.path.isfile(schema_path):
+              print("适配器目录或契约 Schema 尚未就位，跳过清单校验")
+              raise SystemExit(0)
+          import jsonschema
+          with open(schema_path, "r", encoding="utf-8") as fh:
+              schema = json.load(fh)
+          for manifest in sorted(glob.glob("adapters/*/manifest.json")):
+              with open(manifest, "r", encoding="utf-8") as mfh:
+                  data = json.load(mfh)
+              jsonschema.validate(instance=data, schema=schema)
+              print(f"清单校验通过: {manifest}")
+          PY
+
+      - name: 运行适配器单元测试
+        run: |
+          if [ ! -d "adapters" ]; then
+            echo "adapters/ 目录尚未创建，跳过适配器单元测试"
+            exit 0
+          fi
+          if find adapters \( -name "test_*.py" -o -name "*_test.py" \) | grep -q .; then
+            python -m pytest adapters -v
+          else
+            echo "尚未发现适配器测试文件，跳过 pytest"
+          fi

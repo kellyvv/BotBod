@@ -1,0 +1,100 @@
+{
+  "schema_version": "1.0",
+  "id": "generic-webhook",
+  "display_name": "通用 Webhook Bot",
+  "version": "0.1.0",
+  "maturity": "native",
+  "compatible_hub": ">=0.1.0,<0.2.0",
+  "entrypoint": "botbod_adapter_generic_webhook.adapter:GenericWebhookAdapter",
+  "description": "面向 n8n、Dify、FastGPT、OpenClaw、Zapier 及任意自建 HTTP 智能体的通用双向 Webhook 适配器，支持同步直返与异步回调、Bearer/自定义头/HMAC-SHA256 签名鉴权。",
+  "capabilities": {
+    "async_task": true,
+    "realtime_voice": false,
+    "outbound_mcp": true,
+    "approval_native": true
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "webhook_url": {
+        "type": "string",
+        "title": "目标 Bot Webhook 地址（POST）",
+        "description": "硬件语音转文字后，中枢将向该地址发送 JSON 请求（例如 n8n / Dify / OpenClaw Webhook URL）"
+      },
+      "auth_mode": {
+        "type": "string",
+        "title": "鉴权方式",
+        "enum": ["none", "bearer", "custom_header", "hmac_sha256"],
+        "default": "bearer",
+        "description": "none（免鉴权）、bearer（Authorization: Bearer）、custom_header（自定义请求头）或 hmac_sha256（双向 HMAC-SHA256 防篡改签名）"
+      },
+      "auth_token": {
+        "type": "string",
+        "title": "访问令牌 / 请求头密钥",
+        "writeOnly": true,
+        "description": "在 bearer 或 custom_header 模式下携带的出站与入站回调校验令牌"
+      },
+      "auth_header_name": {
+        "type": "string",
+        "title": "自定义鉴权请求头名称",
+        "default": "X-Webhook-Token",
+        "description": "仅 custom_header 模式生效，例如 X-API-Key 或 X-Webhook-Token"
+      },
+      "hmac_secret": {
+        "type": "string",
+        "title": "HMAC-SHA256 双向签名密钥",
+        "writeOnly": true,
+        "description": "在 hmac_sha256 模式下对出站请求签名，并校验 /adapters/<bot_id>/webhook 入站回调签名"
+      },
+      "hmac_header_name": {
+        "type": "string",
+        "title": "HMAC 签名请求头名称",
+        "default": "X-BotBod-Signature",
+        "description": "携带 sha256=<hex> 签名的 HTTP 请求头名称"
+      },
+      "response_mode": {
+        "type": "string",
+        "title": "回复接收模式",
+        "enum": ["auto", "sync", "async_callback"],
+        "default": "auto",
+        "description": "auto（同步响应有文本则直出，否则等待异步回调）、sync（强制同步读回复）或 async_callback（由上游回调中枢 /adapters/<bot_id>/webhook 或调 MCP）"
+      },
+      "text_field": {
+        "type": "string",
+        "title": "出站文本字段名",
+        "default": "text",
+        "description": "发送给目标 Bot 的 JSON 载荷中承载用户话语的键名（同时保留标准 BotBod 元数据）"
+      },
+      "reply_json_path": {
+        "type": "string",
+        "title": "同步回复提取路径（可选）",
+        "default": "",
+        "description": "点分路径，如 data.reply；留空时自动尝试 reply / text / answer / message / output / content"
+      },
+      "health_url": {
+        "type": "string",
+        "title": "自定义健康探活地址（可选）",
+        "default": "",
+        "description": "留空时仅校验配置完整性；填写后「连通性测试」将对该地址发起 GET 探测"
+      },
+      "extra_headers_json": {
+        "type": "string",
+        "title": "附加自定义请求头 JSON（可选）",
+        "default": "",
+        "description": "合法 JSON 对象字符串，例如 {\"X-App-Id\": \"demo\"}"
+      },
+      "timeout_s": {
+        "type": "number",
+        "title": "上游响应超时（秒）",
+        "minimum": 0.5,
+        "maximum": 60.0,
+        "default": 15.0,
+        "description": "后台向目标 Webhook 等待响应的最长秒数（不阻塞派活 5 秒受理契约）"
+      }
+    },
+    "required": ["webhook_url"],
+    "additionalProperties": false
+  },
+  "author": "BotBod Contributors",
+  "license": "Apache-2.0"
+}

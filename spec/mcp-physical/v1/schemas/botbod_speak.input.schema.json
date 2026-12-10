@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/mcp-physical/v1/schemas/botbod_speak.input.schema.json",
+  "title": "botbod_speak 入参契约",
+  "description": "向物理终端下发语音播报指令（受 DND 免打扰限制，且严禁出现 open_mic 等顺带开麦字段）。",
+  "type": "object",
+  "required": ["text"],
+  "properties": {
+    "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "text": { "type": "string", "minLength": 1, "maxLength": 2000 },
+    "urgency": { "type": "string", "enum": ["low", "normal", "critical"] },
+    "volume_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "voice_id": { "type": "string", "minLength": 1, "maxLength": 64 }
+  },
+  "additionalProperties": false
+}

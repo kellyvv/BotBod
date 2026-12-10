@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/bbp-lite/v1/provisioning.schema.json",
+  "title": "BBP-Lite/1.0 自主设备配网与令牌轮换接口契约",
+  "description": "规范 BotBod 自托管中枢设备配网令牌签发、访问令牌兑换（POST /device_token/mint）与刷新（POST /device_token/refresh）的统一结构，全链路仅使用自主 bbsdk_/bbdt_/bbrt_ 令牌体系。",
+  "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/mintRequest" },
+    { "$ref": "#/$defs/refreshRequest" },
+    { "$ref": "#/$defs/tokenResponse" },
+    { "$ref": "#/$defs/provisioningError" }
+  ],
+  "$defs": {
+    "sdkToken": {
+      "type": "string",
+      "pattern": "^bbsdk_[A-Za-z0-9._~+/-]{4,57}$"
+    },
+    "accessToken": {
+      "type": "string",
+      "pattern": "^bbdt_[A-Za-z0-9._~+/-]{16,256}$"
+    },
+    "refreshToken": {
+      "type": "string",
+      "pattern": "^bbrt_[A-Za-z0-9._~+/-]{16,256}$"
+    },
+    "deviceId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+    },
+    "mintRequest": {
+      "type": "object",
+      "required": ["device_id"],
+      "not": {
+        "anyOf": [
+          { "required": ["refresh_token"] },
+          { "required": ["access_token"] },
+          { "required": ["error"] }
+        ]
+      },
+      "properties": {
+        "device_id": { "$ref": "#/$defs/deviceId" },
+        "device_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "model_id": { "type": "string", "pattern": "^[a-z0-9-]{1,64}$" },
+        "firmware_version": { "type": "string", "minLength": 1, "maxLength": 64 }
+      },
+      "additionalProperties": true
+    },
+    "refreshRequest": {
+      "type": "object",
+      "required": ["refresh_token"],
+      "not": { "required": ["access_token"] },
+      "properties": {
+        "refresh_token": { "$ref": "#/$defs/refreshToken" },
+        "device_id": { "$ref": "#/$defs/deviceId" }
+      },
+      "additionalProperties": true
+    },
+    "tokenResponse": {
+      "type": "object",
+      "required": ["access_token", "refresh_token", "expires_in", "token_type", "device_id"],
+      "properties": {
+        "access_token": { "$ref": "#/$defs/accessToken" },
+        "refresh_token": { "$ref": "#/$defs/refreshToken" },
+        "expires_in": { "type": "integer", "minimum": 60, "maximum": 86400 },
+        "token_type": { "const": "Bearer" },
+        "device_id": { "$ref": "#/$defs/deviceId" },
+        "ws_path": { "type": "string", "const": "/ws/bbp-lite/v1" }
+      },
+      "additionalProperties": true
+    },
+    "provisioningError": {
+      "type": "object",
+      "required": ["error", "detail"],
+      "properties": {
+        "error": {
+          "type": "string",
+          "enum": [
+            "invalid_sdk_token",
+            "invalid_refresh_token",
+            "invalid_refresh_format",
+            "refresh_token_rotated",
+            "token_revoked",
+            "token_expired",
+            "device_mismatch",
+            "rate_limited",
+            "invalid_request"
+          ]
+        },
+        "detail": { "type": "string", "minLength": 1, "maxLength": 512 }
+      },
+      "additionalProperties": true
+    }
+  }
+}

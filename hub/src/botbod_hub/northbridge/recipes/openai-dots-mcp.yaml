@@ -1,0 +1,28 @@
+id: openai-dots-mcp
+name: OpenAI Dots（MCP 2.0 事件直连）
+driver: mcp-bidirectional
+icon: openai
+category: multi-agent-mcp
+priority: 12
+suggested_bot_id: openai-dots-mcp
+requires_public_url: true
+description: 通过 BotBod 原生 MCP 2.0（2026-07-28）事件扩展（events/list、events/subscribe、events/unsubscribe）与 Standard Webhooks 签名投递，让 OpenAI Dots 及一切支持 MCP Events 的自主代理在硬件按键说话、设备状态变更或物理审批时即时唤醒并回声播报。
+tags: [MCP 2.0, MCP Events, Standard Webhooks, OpenAI Dots]
+onboarding_hint: 开启 HTTPS 公网隧道后，在 OpenAI Dots 中添加本中枢的 /mcp 地址与专属 Bearer 令牌；连接后将自动发现 io.modelcontextprotocol/events 并以 Standard Webhooks 签名订阅硬件事件。
+fields:
+  - key: client_kind
+    label: MCP Events 客户端平台
+    default: openai_dots
+    enum:
+      - openai_dots
+      - mcp_events_agent
+      - generic_mcp
+    description: 标识接入方类型以匹配对应的 MCP 2.0 事件引导与语音信箱协同
+  - key: inbox_mode
+    label: 事件推送与监听模式
+    default: mcp_events_webhook
+    enum:
+      - mcp_events_webhook
+      - wait_or_channel
+    description: 默认优先通过 /mcp 原生 MCP 2.0 Standard Webhooks 实时推送事件，同时兼容双向语音信箱回退
+    advanced: true

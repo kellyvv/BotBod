@@ -1,0 +1,26 @@
+import os
+Import('RTT_ROOT')
+Import('rtconfig')
+from building import *
+
+cwd = GetCurrentDir()
+inc_dir = os.path.normpath(os.path.join(cwd, '..', 'include'))
+
+src = [
+    'botbod_bbdv_codec.c',
+    'botbod_sf32_imu.c',
+    'botbod_sf32_player.c',
+    'botbod_sf32_app.c',
+]
+
+CPPPATH = [cwd, inc_dir, str(Dir('#'))]
+
+# 针对 60 FPS BC1 块级解码与双槽叠化热路径启用 -O3，覆盖 SDK 默认 -Oz
+group = DefineGroup(
+    'BotBod_SF32',
+    src,
+    depend=[''],
+    CPPPATH=CPPPATH,
+    LOCAL_CCFLAGS='-O3',
+)
+Return('group')

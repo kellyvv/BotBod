@@ -1,0 +1,39 @@
+id: openai-compatible
+name: 通用 OpenAI / Responses 网关
+driver: http-declarative
+preset: openai-chat
+icon: openai
+category: cloud-api
+priority: 25
+suggested_bot_id: openai-bot
+description: 一套驱动通吃 OpenAI、LiteLLM、New-API、MaxKB、vLLM、DeepSeek、通义千问等全部标准流式接口。
+tags: [通用标准, 流式, 边吐字边播报]
+discovery:
+  probe_path: /v1/models
+fields:
+  - key: base_url
+    label: API 基础地址
+    default: https://api.openai.com
+    required: true
+    placeholder: https://api.openai.com 或 http://127.0.0.1:4000
+    description: 兼容 /v1/chat/completions 或 /v1/responses 的服务根地址
+  - key: api_key
+    label: API Key（本地模型可留空）
+    secret: true
+    placeholder: sk-xxxxxxxx
+  - key: model
+    label: 模型名称
+    default: gpt-4o-mini
+    required: true
+    placeholder: gpt-4o-mini / deepseek-chat / qwen-plus
+  - key: preset
+    label: 接口协议格式
+    default: openai-chat
+    enum:
+      - openai-chat
+      - openai-responses
+    description: openai-chat（/v1/chat/completions）或 openai-responses（/v1/responses）
+  - key: system_prompt
+    label: 系统提示词（可选）
+    default: 你是用户的桌面物理语音助手，请直接用简短自然的口语作答。
+    advanced: true

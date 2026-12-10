@@ -1,0 +1,90 @@
+{
+  "schema_version": "1.0",
+  "gatt": {
+    "adv_prefix": "BotBod-",
+    "service_uuid": "bb010001-426f-7442-6f64-000000000001",
+    "control_uuid": "bb010002-426f-7442-6f64-000000000001",
+    "data_uuid": "bb010003-426f-7442-6f64-000000000001",
+    "console_uuid": "bb010004-426f-7442-6f64-000000000001"
+  },
+  "auth_v1": {
+    "psk_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "device_id": "bb-pendant-01",
+    "challenge_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+    "nonce_hex": "0102030405060708",
+    "auth_key_hex": "f636f4f35fd2a0d7a9e35da03026ca63fc8619701c186dc220d7f4c141c8acc6",
+    "proof_hex": "5fc5010c49a6a83152756310d83bbc30578f84ba8eb3d4814d332d78973aa81e"
+  },
+  "seal_v1": {
+    "algorithm": "hmac-sha256-ctr-etm",
+    "psk_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "device_id": "bb-pendant-01",
+    "challenge_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+    "device_nonce_hex": "0102030405060708",
+    "companion_nonce_hex": "1112131415161718",
+    "direction": 1,
+    "seq": 7,
+    "iv_hex": "000000010000000000000007",
+    "header_hex": "42421707",
+    "plaintext_hex": "626f74626f642d6c63332d6672616d652d64656d6f2d7061796c6f61642d3031",
+    "ciphertext_hex": "053ea3d58e19726098e9bfeb2ea725cd311daff5e2a0d8b0d9911b54293f1a10ae23589eb0c36db5d500d8b0853ea8aa",
+    "enc_key_hex": "0978c274e54c3d987d8943e3b941c522bd06644dfaf398b4802c408dd518250d",
+    "mac_key_hex": "ee455e6fcff347420a25f7d2a9e0586f28ec4e35f25efb70944a4b4ad3fd2233"
+  },
+  "frames": {
+    "valid": [
+      {
+        "name": "gesture_approval_approve",
+        "raw_hex": "4242150005",
+        "decoded": {
+          "magic": "BB",
+          "version": 1,
+          "frame_type": "gesture",
+          "flags": {
+            "end_of_stream": false,
+            "encrypted": false,
+            "offline_replay": false,
+            "reserved_bits": 0
+          },
+          "payload_len": 1,
+          "gesture": "approval_approve"
+        }
+      },
+      {
+        "name": "audio_chunk_offline_eos",
+        "raw_hex": "424217050003aabbccdd",
+        "decoded": {
+          "magic": "BB",
+          "version": 1,
+          "frame_type": "audio_chunk",
+          "flags": {
+            "end_of_stream": true,
+            "encrypted": false,
+            "offline_replay": true,
+            "reserved_bits": 0
+          },
+          "payload_len": 6,
+          "seq": 3
+        }
+      }
+    ],
+    "invalid_hex": [
+      {
+        "name": "bad_magic",
+        "raw_hex": "5858150005"
+      },
+      {
+        "name": "bad_version",
+        "raw_hex": "4242250005"
+      },
+      {
+        "name": "reserved_flags_set",
+        "raw_hex": "4242150805"
+      },
+      {
+        "name": "unknown_frame_type",
+        "raw_hex": "42421f00"
+      }
+    ]
+  }
+}

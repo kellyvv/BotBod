@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "botbod-adapter-sdk"
+version = "0.1.0"
+description = "BotBod 北向云端智能体适配器公共底座与 Adapter-ABI/1.0 工具集"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28.0",
+    "jsonschema>=4.23.0",
+    "pydantic>=2.10.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

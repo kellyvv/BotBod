@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/bbp-lite/v1/audio-frame-header.schema.json",
+  "title": "BBP-Lite/1.0 16 字节大端二进制音频帧头契约",
+  "description": "描述固定 16 字节大端序（struct 格式 >2sBBBBHII）二进制音频帧头的解码结构与合法枚举映射。",
+  "type": "object",
+  "required": [
+    "magic",
+    "version",
+    "flags",
+    "codec",
+    "sample_rate_hz",
+    "channels",
+    "frame_ms",
+    "payload_len",
+    "seq",
+    "timestamp_ms"
+  ],
+  "properties": {
+    "magic": { "const": "BB" },
+    "version": { "const": 1 },
+    "flags": {
+      "type": "object",
+      "required": ["end_of_stream", "offline_replay", "reserved_bits"],
+      "properties": {
+        "end_of_stream": { "type": "boolean" },
+        "offline_replay": { "type": "boolean" },
+        "reserved_bits": { "const": 0 }
+      },
+      "additionalProperties": false
+    },
+    "codec": {
+      "type": "string",
+      "enum": ["opus", "lc3", "pcm16le"]
+    },
+    "sample_rate_hz": {
+      "type": "integer",
+      "enum": [8000, 16000, 24000, 48000]
+    },
+    "channels": {
+      "type": "integer",
+      "enum": [1, 2]
+    },
+    "frame_ms": {
+      "type": "integer",
+      "enum": [10, 20, 40, 60]
+    },
+    "payload_len": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 16384
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "timestamp_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    }
+  },
+  "additionalProperties": false
+}

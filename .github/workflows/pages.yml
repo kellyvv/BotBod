@@ -1,0 +1,104 @@
+name: 部署网页刷机台与 60 FPS 角色画廊（GitHub Pages）
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "固件与 60 FPS 形象包 Release 标签（留空自动取最新 Release）"
+        required: false
+        default: ""
+  release:
+    types: [published]
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - ".github/workflows/pages.yml"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    name: 组装网页刷机台、拉取 Release 二进制资产并部署 Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: 复制静态网页站点
+        run: |
+          rm -rf _site
+          mkdir -p _site
+          cp -R web/. _site/
+          rm -rf _site/__pycache__ _site/tests _site/test_*.py _site/make_manifest.py _site/build_avatar_gallery.py
+          touch _site/.nojekyll
+
+      - name: 从 GitHub Release 拉取预编译固件与 10 套 60 FPS 形象包
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          TARGET_DIR="_site/firmware/botbod-waveshare-s3-175c"
+          mkdir -p "$TARGET_DIR"
+
+          TAG="${INPUT_TAG:-${EVENT_TAG:-}}"
+          if [ -z "$TAG" ]; then
+            TAG="$(gh release list --repo "${{ github.repository }}" --limit 1 --json tagName --jq '.[0].tagName // ""' || true)"
+          fi
+
+          if [ -z "$TAG" ]; then
+            echo "::warning::尚未发现已发布的 GitHub Release，将先部署静态画廊与文档页；发布 Release 后会自动重新组装全部固件与 .bbdv 资产。"
+            exit 0
+          fi
+
+          echo "正在从 Release ${TAG} 下载微雪 1.75C 固件与 10 套 60 FPS 形象包..."
+          TMP_REL="$(mktemp -d)"
+          gh release download "$TAG" \
+            --repo "${{ github.repository }}" \
+            --dir "$TMP_REL" \
+            --pattern "bootloader.bin" \
+            --pattern "partition-table.bin" \
+            --pattern "ota_data_initial.bin" \
+            --pattern "botbod-esp32.bin" \
+            --pattern "*_466.bbdv" \
+            --pattern "SHA256SUMS.txt"
+
+          if [ -f "$TMP_REL/SHA256SUMS.txt" ]; then
+            (
+              cd "$TMP_REL"
+              grep -E ' (bootloader\.bin|partition-table\.bin|ota_data_initial\.bin|botbod-esp32\.bin|.*_466\.bbdv)$' SHA256SUMS.txt | sha256sum -c -
+            )
+          fi
+
+          cp "$TMP_REL"/*.bin "$TARGET_DIR/"
+          cp "$TMP_REL"/*_466.bbdv "$TARGET_DIR/"
+          rm -rf "$TMP_REL"
+          ls -lh "$TARGET_DIR"
+
+      - name: 配置 GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: 上传 Pages 构建产物
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: 发布至 GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

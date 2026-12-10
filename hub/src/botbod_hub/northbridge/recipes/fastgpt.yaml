@@ -1,0 +1,32 @@
+id: fastgpt
+name: FastGPT 知识库对话
+driver: http-declarative
+preset: openai-chat
+icon: fastgpt
+category: selfhost-workflow
+priority: 30
+suggested_bot_id: fastgpt-bot
+description: 通过 FastGPT OpenAI 兼容流式端点接入企业与个人知识库应用，自动透传 chatId 保持多轮上下文。
+tags: [流式, 知识库, 自托管]
+discovery:
+  probe_path: /v1/models
+fields:
+  - key: base_url
+    label: FastGPT 接口根地址
+    default: https://api.fastgpt.in/api
+    required: true
+    placeholder: https://api.fastgpt.in/api
+    description: FastGPT API 根路径（通常以 /api 结尾）
+  - key: api_key
+    label: FastGPT 应用 API Key
+    secret: true
+    required: true
+    placeholder: fastgpt-xxxxxxxx
+    description: 在 FastGPT 应用 API 访问页创建的密钥
+  - key: model
+    label: 模型名称（可选）
+    default: fastgpt
+    advanced: true
+defaults:
+  chat_path: /v1/chat/completions
+  chat_id_field: chatId

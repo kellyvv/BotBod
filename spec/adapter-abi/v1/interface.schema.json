@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/adapter-abi/v1/interface.schema.json",
+  "title": "Adapter-ABI/1.0 六大异步标准接口数据结构契约",
+  "description": "定义 BotAdapter 抽象基类六个标准异步方法的入参与出参数据结构。",
+  "$defs": {
+    "uuid4": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+    },
+    "botId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$"
+    },
+    "healthStatus": {
+      "type": "object",
+      "required": ["healthy", "status", "latency_ms", "detail"],
+      "properties": {
+        "healthy": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["ok", "degraded", "unavailable"] },
+        "latency_ms": { "type": "number", "minimum": 0 },
+        "detail": { "type": "string", "maxLength": 512 }
+      },
+      "additionalProperties": false
+    },
+    "mediaItem": {
+      "type": "object",
+      "required": ["kind", "mime_type", "byte_length", "sha256"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["audio", "image", "file"] },
+        "mime_type": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "byte_length": { "type": "integer", "minimum": 0, "maximum": 16777216 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "ref_uri": { "type": "string", "minLength": 1, "maxLength": 512 }
+      },
+      "additionalProperties": false
+    },
+    "turnContext": {
+      "type": "object",
+      "required": ["turn_id", "node_id", "bot_id", "session_id", "modality"],
+      "properties": {
+        "turn_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "bot_id": { "$ref": "#/$defs/botId" },
+        "session_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "modality": { "type": "string", "enum": ["text", "voice", "image", "mixed"] },
+        "text": { "type": "string", "maxLength": 65536 },
+        "audio_ref": { "$ref": "#/$defs/mediaItem" },
+        "media_items": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/mediaItem" }
+        },
+        "origin_widget": {
+          "type": "object",
+          "required": ["widget_id", "interaction_id", "option_index"],
+          "properties": {
+            "widget_id": { "type": "string", "minLength": 1, "maxLength": 79 },
+            "interaction_id": { "$ref": "#/$defs/uuid4" },
+            "option_index": { "type": "integer", "minimum": 0, "maximum": 7 },
+            "message_id": { "type": "string", "minLength": 1, "maxLength": 79 }
+          },
+          "additionalProperties": true
+        },
+        "user_intent_summary": { "type": "string", "maxLength": 512 }
+      },
+      "additionalProperties": false
+    },
+    "dispatchAck": {
+      "type": "object",
+      "required": ["accepted", "task_id", "status", "accepted_at_ms"],
+      "properties": {
+        "accepted": { "type": "boolean" },
+        "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["queued", "running", "completed"] },
+        "accepted_at_ms": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "cancelTaskInput": {
+      "type": "object",
+      "required": ["task_id"],
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "additionalProperties": false
+    },
+    "cancelAck": {
+      "type": "object",
+      "required": ["task_id", "cancelled", "final_state"],
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "cancelled": { "type": "boolean" },
+        "final_state": { "type": "string", "enum": ["cancelled", "already_finished"] }
+      },
+      "additionalProperties": false
+    },
+    "approvalDecisionInput": {
+      "type": "object",
+      "required": [
+        "approval_id",
+        "interaction_id",
+        "decision",
+        "nonce_token",
+        "source"
+      ],
+      "properties": {
+        "approval_id": { "$ref": "#/$defs/uuid4" },
+        "interaction_id": { "$ref": "#/$defs/uuid4" },
+        "decision": { "type": "string", "enum": ["approve", "deny", "timeout", "cancelled"] },
+        "nonce_token": { "type": "string", "minLength": 32, "maxLength": 128 },
+        "source": {
+          "type": "string",
+          "enum": ["touch_widget", "physical_button", "timeout_fail_closed"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "approvalAck": {
+      "type": "object",
+      "required": ["accepted", "approval_id"],
+      "properties": {
+        "accepted": { "type": "boolean" },
+        "approval_id": { "$ref": "#/$defs/uuid4" }
+      },
+      "additionalProperties": false
+    },
+    "voiceSessionInput": {
+      "type": "object",
+      "required": ["session_id", "node_id", "sample_rate", "channels", "frame_samples", "codec"],
+      "properties": {
+        "session_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sample_rate": { "type": "integer", "enum": [16000, 24000, 48000] },
+        "channels": { "const": 1 },
+        "frame_samples": { "type": "integer", "minimum": 160, "maximum": 2880 },
+        "codec": { "type": "string", "enum": ["pcm16le", "opus", "lc3"] }
+      },
+      "additionalProperties": false
+    },
+    "voiceStreamHandle": {
+      "type": "object",
+      "required": ["stream_id", "session_id", "active", "codec", "sample_rate"],
+      "properties": {
+        "stream_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "session_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "active": { "type": "boolean" },
+        "codec": { "type": "string", "enum": ["pcm16le", "opus", "lc3"] },
+        "sample_rate": { "type": "integer", "enum": [16000, 24000, 48000] }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,36 @@
+id: satori
+name: Satori 通用 IM 协议（QQ / 微信 / 企微 / Matrix）
+driver: im-gateway
+icon: satori
+category: im-channel
+priority: 54
+suggested_bot_id: satori-bot
+description: 一行地址接入开源 Satori v1 统一 IM 协议（Koishi / Chronocat / 社区适配器），瞬间打通 QQ、微信、企业微信、Matrix 全部聊天通道！
+tags: [免穿透, 通用协议, QQ / 微信 / 企微]
+discovery:
+  default_urls:
+    - http://127.0.0.1:5140
+  probe_path: /v1/login.get
+  port_hints: [5140]
+defaults:
+  provider: satori
+fields:
+  - key: satori_base_url
+    label: Satori 服务地址
+    default: http://127.0.0.1:5140
+    required: true
+    placeholder: http://127.0.0.1:5140
+  - key: satori_channel_id
+    label: 目标频道 / 群聊 ID
+    required: true
+    placeholder: 群号或 Satori channel_id
+  - key: satori_token
+    label: Satori 鉴权令牌（可选）
+    secret: true
+    placeholder: 如服务端开启鉴权请填入
+  - key: satori_platform
+    label: 目标平台标识（如 onebot / wechat / matrix，可选）
+    advanced: true
+  - key: satori_self_id
+    label: 机器人自身账号 ID（可选，自动从 READY 获取）
+    advanced: true

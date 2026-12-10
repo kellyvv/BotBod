@@ -1,0 +1,167 @@
+{
+  "schema_version": "1.0",
+  "id": "grok-bot",
+  "display_name": "xAI Grok Bot",
+  "version": "0.1.0",
+  "maturity": "native",
+  "compatible_hub": ">=0.1.0,<0.2.0",
+  "entrypoint": "botbod_adapter_grok_bot.adapter:GrokBotAdapter",
+  "description": "兼容 Standard Webhooks 双向签名与 Bearer 例程令牌双模式、并与远端物理 MCP 非对称解耦的 xAI Grok Bot 适配器，支持可选 Slack 线程模式兜底。",
+  "capabilities": {
+    "async_task": true,
+    "realtime_voice": false,
+    "outbound_mcp": true,
+    "approval_native": true
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "transport": {
+        "type": "string",
+        "enum": ["webhook", "slack_thread"],
+        "default": "webhook",
+        "description": "出站与入站传输模式：webhook（标准事件钩子）或 slack_thread（Slack 线程兜底）"
+      },
+      "webhook_auth_mode": {
+        "type": "string",
+        "enum": ["standard_webhook", "bearer"],
+        "default": "standard_webhook",
+        "description": "Webhook 凭证鉴权模式：standard_webhook（Standard Webhooks 三头 HMAC-SHA256 签名，默认）或 bearer（桌面端例程 Authorization: Bearer 令牌）"
+      },
+      "webhook_url": {
+        "type": "string",
+        "description": "xAI Grok Webhook 出站唤醒与状态回传目标地址"
+      },
+      "webhook_secret": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "Standard Webhooks 主签名密钥（whsec_ 前缀 Base64 编码）"
+      },
+      "webhook_bearer_token": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "Grok Bot 桌面端例程 Webhook 触发与回调 Bearer 令牌"
+      },
+      "bearer_token": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "Grok Bot 例程 Webhook Bearer 令牌别名（与 webhook_bearer_token 等价兼容）"
+      },
+      "secondary_secret": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "Standard Webhooks 密钥轮转期备用验签密钥"
+      },
+      "webhook_secondary_secret": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "Standard Webhooks 备用签名密钥（与 secondary_secret 等价兼容）"
+      },
+      "tolerance_seconds": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 300,
+        "description": "入站签名时间戳容差与防重放窗口秒数"
+      },
+      "webhook_tolerance_seconds": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 300,
+        "description": "入站时间戳容差秒数别名"
+      },
+      "max_retries": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 10,
+        "default": 2,
+        "description": "可重试上游错误的最大退避重试次数"
+      },
+      "timeout_s": {
+        "type": "number",
+        "minimum": 0.1,
+        "maximum": 30.0,
+        "default": 1.5,
+        "description": "单次 HTTP 请求超时秒数"
+      },
+      "request_timeout_s": {
+        "type": "number",
+        "minimum": 0.1,
+        "maximum": 30.0,
+        "default": 1.5,
+        "description": "单次 HTTP 请求超时秒数别名"
+      },
+      "base_retry_delay_s": {
+        "type": "number",
+        "minimum": 0.0,
+        "maximum": 5.0,
+        "default": 0.1,
+        "description": "指数退避初始等待秒数"
+      },
+      "max_body_bytes": {
+        "type": "integer",
+        "minimum": 1024,
+        "default": 1048576,
+        "description": "HTTP 2xx 响应体流式读取字节上限"
+      },
+      "max_error_bytes": {
+        "type": "integer",
+        "minimum": 1024,
+        "default": 65536,
+        "description": "HTTP 非 2xx 错误响应体流式读取字节上限"
+      },
+      "api_base_url": {
+        "type": "string",
+        "description": "可选 xAI Grok 上游服务或兼容网关基础地址"
+      },
+      "api_key": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "可选 xAI API 访问密钥"
+      },
+      "slack_fallback_enabled": {
+        "type": "boolean",
+        "default": false,
+        "description": "是否启用 Slack 线程模式兜底（为真时等价于 transport=slack_thread）"
+      },
+      "slack_api_base": {
+        "type": "string",
+        "description": "Slack Web API 基础地址（不含 /api 后缀）"
+      },
+      "slack_bot_token": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "Slack Bot 认证令牌"
+      },
+      "slack_signing_secret": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "Slack Events API 请求签名校验密钥"
+      },
+      "slack_verification_token": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "Slack URL 挑战握手可选校验令牌"
+      },
+      "slack_channel": {
+        "type": "string",
+        "description": "Slack 目标频道编号"
+      },
+      "slack_channel_id": {
+        "type": "string",
+        "description": "Slack 目标频道编号别名"
+      },
+      "slack_thread_ts": {
+        "type": "string",
+        "description": "Slack 初始线程时间戳"
+      },
+      "slack_bot_user_id": {
+        "type": "string",
+        "description": "Slack 自身机器人标识，用于过滤回声消息"
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  },
+  "author": "BotBod Contributors",
+  "license": "Apache-2.0"
+}

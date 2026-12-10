@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/mcp-physical/v1/schemas/botbod_show_card.output.schema.json",
+  "title": "botbod_show_card 出参契约",
+  "description": "返回卡片展示状态、是否发生屏幕截断及审计账本哈希摘要。",
+  "type": "object",
+  "required": ["displayed", "card_id", "truncated", "node_id", "audit_entry_hash"],
+  "properties": {
+    "displayed": { "type": "boolean" },
+    "card_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "truncated": { "type": "boolean" },
+    "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "audit_entry_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  },
+  "additionalProperties": false
+}

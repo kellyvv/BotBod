@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/mcp-physical/v1/schemas/botbod_list_devices.input.schema.json",
+  "title": "botbod_list_devices 入参契约",
+  "description": "查询当前绑定的物理终端列表参数（需 physical:read 作用域）。",
+  "type": "object",
+  "properties": {
+    "include_offline": { "type": "boolean" },
+    "include_guide": { "type": "boolean" }
+  },
+  "additionalProperties": false
+}

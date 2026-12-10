@@ -1,0 +1,29 @@
+id: slack
+name: Slack Socket Mode 机器人
+driver: im-gateway
+icon: slack
+category: im-channel
+priority: 58
+suggested_bot_id: slack-bot
+description: 基于 Slack Socket Mode WebSocket 免穿透长连，直接连接团队频道内的所有 AI 助手与工作流机器人。
+tags: [免穿透, Socket Mode, Slack]
+defaults:
+  provider: slack_socket
+fields:
+  - key: slack_bot_token
+    label: Slack Bot Token (xoxb-)
+    secret: true
+    required: true
+    placeholder: xoxb-...
+  - key: slack_app_token
+    label: Slack App-Level Token (xapp-)
+    secret: true
+    required: true
+    placeholder: xapp-...
+  - key: slack_channel_id
+    label: 目标频道 ID
+    required: true
+    placeholder: C0123456789
+  - key: slack_thread_ts
+    label: 固定线程时间戳（可选）
+    advanced: true

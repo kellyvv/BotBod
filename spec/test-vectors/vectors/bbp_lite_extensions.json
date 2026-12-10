@@ -1,0 +1,174 @@
+{
+  "schema_version": "1.0",
+  "provisioning": {
+    "valid": [
+      {
+        "kind": "mint_request",
+        "data": {
+          "device_id": "botbod-175c-001",
+          "device_name": "微雪 1.75C 圆屏伴侣",
+          "model_id": "botbod-waveshare-s3-175c",
+          "firmware_version": "0.2.0"
+        }
+      },
+      {
+        "kind": "refresh_request",
+        "data": {
+          "refresh_token": "bbrt_0123456789abcdef0123456789abcdef",
+          "device_id": "botbod-175c-001"
+        }
+      },
+      {
+        "kind": "token_response",
+        "data": {
+          "access_token": "bbdt_0123456789abcdef0123456789abcdef",
+          "refresh_token": "bbrt_fedcba9876543210fedcba9876543210",
+          "expires_in": 3600,
+          "token_type": "Bearer",
+          "device_id": "botbod-175c-001",
+          "ws_path": "/ws/bbp-lite/v1"
+        }
+      },
+      {
+        "kind": "provisioning_error",
+        "data": {
+          "error": "invalid_sdk_token",
+          "detail": "设备配网令牌校验失败或已过期"
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "name": "legacy_non_bbrt_refresh",
+        "data": {
+          "refresh_token": "legacy_refresh_token_not_allowed",
+          "device_id": "botbod-175c-001"
+        }
+      },
+      {
+        "name": "invalid_token_type",
+        "data": {
+          "access_token": "bbdt_0123456789abcdef0123456789abcdef",
+          "refresh_token": "bbrt_fedcba9876543210fedcba9876543210",
+          "expires_in": 3600,
+          "token_type": "Basic",
+          "device_id": "botbod-175c-001"
+        }
+      }
+    ]
+  },
+  "extensions": {
+    "valid": [
+      {
+        "version": "1.0",
+        "type": "bot.list",
+        "id": "ext-001",
+        "ts": 1796335300000,
+        "seq": 100,
+        "payload": {
+          "direction": "request"
+        }
+      },
+      {
+        "version": "1.0",
+        "type": "bot.list",
+        "id": "ext-002",
+        "ts": 1796335300100,
+        "seq": 101,
+        "payload": {
+          "direction": "result",
+          "active_bot_id": "grok-bot",
+          "bots": [
+            {
+              "id": "grok-bot",
+              "display_name": "xAI Grok Bot",
+              "enabled": true,
+              "healthy": true,
+              "realtime_voice": false
+            },
+            {
+              "id": "coze",
+              "display_name": "字节扣子",
+              "enabled": true,
+              "healthy": true,
+              "realtime_voice": true
+            }
+          ]
+        }
+      },
+      {
+        "version": "1.0",
+        "type": "voice.session",
+        "id": "ext-003",
+        "ts": 1796335301000,
+        "seq": 102,
+        "payload": {
+          "session_id": "vs-001",
+          "action": "open",
+          "bot_id": "coze",
+          "codec": "opus",
+          "sample_rate": 24000,
+          "frame_ms": 20
+        }
+      },
+      {
+        "version": "1.0",
+        "type": "tunnel.frame",
+        "id": "ext-004",
+        "ts": 1796335302000,
+        "seq": 103,
+        "payload": {
+          "tunnel_id": "tun-001",
+          "kind": "batch",
+          "lan_subnet": "192.168.1.0/24",
+          "device_ip": "192.168.1.42",
+          "mtu": 1400,
+          "batch_b64": "AARwaW5n",
+          "packet_count": 1
+        }
+      },
+      {
+        "version": "1.0",
+        "type": "device.error",
+        "id": "ext-005",
+        "ts": 1796335303000,
+        "seq": 104,
+        "payload": {
+          "category": "audio",
+          "code": "CODEC_UNDERRUN",
+          "message": "播放缓冲短暂欠载，已自动静音恢复",
+          "reboot_count": 0,
+          "firmware_version": "0.2.0"
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "name": "unknown_extension_type",
+        "data": {
+          "version": "1.0",
+          "type": "legacy.channel",
+          "id": "ext-bad-1",
+          "ts": 1796335304000,
+          "seq": 105,
+          "payload": {}
+        }
+      },
+      {
+        "name": "tunnel_bad_mtu",
+        "data": {
+          "version": "1.0",
+          "type": "tunnel.frame",
+          "id": "ext-bad-2",
+          "ts": 1796335304100,
+          "seq": 106,
+          "payload": {
+            "tunnel_id": "tun-bad",
+            "kind": "open",
+            "mtu": 128
+          }
+        }
+      }
+    ]
+  }
+}

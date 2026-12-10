@@ -1,0 +1,183 @@
+<div align="center">
+
+<img src="docs/assets/hero-banner.png" width="100%" alt="BotBod — Give your AI a real body" />
+
+<br />
+<br />
+
+[![License: Apache-2.0](https://img.shields.io/badge/Apache--2.0-1C1614.svg?style=for-the-badge)](LICENSE)
+[![Flash in Chrome](https://img.shields.io/badge/Flash%20in%20Chrome-E8763C.svg?style=for-the-badge&logo=googlechrome&logoColor=white)](https://kellyvv.github.io/BotBod/)
+[![Avatar Gallery](https://img.shields.io/badge/Browse%20Characters-DF4B6D.svg?style=for-the-badge)](https://kellyvv.github.io/BotBod/avatars.html)
+[![Releases](https://img.shields.io/badge/Downloads-v0.1.0-6E6158.svg?style=for-the-badge&logo=github)](https://github.com/kellyvv/BotBod/releases)
+
+<br />
+
+**English** &nbsp;·&nbsp; [简体中文](README_CN.md) &nbsp;·&nbsp; [Browser Flasher](https://kellyvv.github.io/BotBod/) &nbsp;·&nbsp; [Character Gallery](https://kellyvv.github.io/BotBod/avatars.html) &nbsp;·&nbsp; [Start in 3 Min](#start-in-3-minutes) &nbsp;·&nbsp; [`AGENTS.md`](AGENTS.md)
+
+</div>
+
+---
+
+## The Character Is the Interface
+
+Put your phone down. Your personal AI shouldn't live inside another noisy chat thread — and you shouldn't have to drop **\$299** on a closed gadget locked into a single cloud that turns into e-waste the day you switch models.
+
+**BotBod gives any personal AI a real desk body: one open shell, any AI brain, on a ~\$35 off-the-shelf screen.**
+
+<table>
+  <tr>
+    <td width="60%" valign="middle">
+      <h3>Put the Phone Down. Hand the Busywork to Your Desk Buddy.</h3>
+      <ul>
+        <li><strong>The Character <em>Is</em> the Interface</strong> — No cluttered dashboards or endless notification feeds. Pet it and it blushes, clap and it perks up, flip it over and it gets dizzy. When your AI gets to work, it puts on headphones, opens a laptop, sips hot coffee mid-task, and jumps to celebrate when it's done.</li>
+        <li><strong>AI Does 99%. Your Finger Owns the Final 1%.</strong> — Runs privately on your own laptop or home server. Let your AI handle the busywork in the background — then press a real physical button beside your keyboard before an important email or sensitive action actually goes out.</li>
+        <li><strong>Break the $299 Single-Cloud Lock-In</strong> — Connect xAI Grok, OpenAI Dots, ByteDance Xiaodou/Coze, n8n/Dify webhooks, or your own local agent. Swap AI brains anytime without buying new hardware.</li>
+        <li><strong>~$35 Off-the-Shelf. Ready in One Minute.</strong> — No soldering, no crowdfunding waitlist. Grab an affordable round or square screen board today, plug in USB-C, and flash it straight from Chrome.</li>
+      </ul>
+    </td>
+    <td width="40%" align="center" valign="middle">
+      <img src="docs/assets/jolly-living.gif" width="280" alt="Jolly living companion moods" /><br />
+      <sub><em>Waving hello, coding with headphones, sipping coffee, blushing on pet &amp; celebrating</em></sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Moments That Feel Genuinely Alive
+
+Glance beside your keyboard and you immediately know what your AI is up to — no stiff icons, no robotic loops, just lively reactions to **touch, voice, room sounds, and motion**:
+
+<div align="center">
+  <img src="docs/assets/jolly-moods.png" width="100%" alt="BotBod 16 living companion moods" />
+</div>
+
+---
+
+## Dress Up Your Desk Companion
+
+Feel like a translucent sea-glass jelly today, a starry floppy-eared bunny tomorrow, and a retro mecha buddy next week? Open the **[Character Gallery](https://kellyvv.github.io/BotBod/avatars.html)** in Chrome or Edge to swap looks over USB in under a minute — **without erasing your Wi-Fi or AI setup**:
+
+<div align="center">
+  <a href="https://kellyvv.github.io/BotBod/avatars.html">
+    <img src="docs/assets/avatar-gallery.png" width="100%" alt="Dress up your BotBod desk companion" />
+  </a>
+  <br />
+  <a href="https://kellyvv.github.io/BotBod/avatars.html"><strong>Open the Character Gallery &amp; Swap in Chrome →</strong></a>
+</div>
+
+---
+
+## One Body. Any AI. Your Rules.
+
+Closed \$299 AI gadgets lock your screen, memories, and cloud into one vendor. BotBod keeps the **AI brain**, your **private Hub**, and your **\$35 hardware** completely open and decoupled:
+
+<div align="center">
+  <img src="docs/assets/how-it-works.png" width="100%" alt="One body, any AI, your rules" />
+</div>
+
+---
+
+## Start in 3 Minutes
+
+### 1. Pick an Off-the-Shelf Board
+
+| Form Factor | Recommended Board | Approx. Price | Status |
+| :--- | :--- | :---: | :--- |
+| **Round Desk Companion** *(Recommended)* | **Waveshare ESP32-S3-Touch-AMOLED-1.75C** *(choose the 1.75C 32 MB model)* | ~\$35–\$45 | **Ready** — 1-click Chrome setup, voice, touch &amp; physical approval |
+| **Square Desk Companion** *(With Flip Gestures)* | **LCKFB Huangshan-Pi (SF32LB52-ULP)** *(1.85" square screen + motion sensor)* | ~\$25–\$35 | **Ready** — Smooth hardware display + flip-to-dizzy ([Guide](firmware/botbod-sf32/README.md)) |
+| **Pocket Wearable Pendant** | Standard **Zephyr / nRF52 BLE** boards + phone relay | ~\$15–\$25 | **Core Ready** — Low-power wireless companion |
+| **20+ Community Boards** | M5Stack CoreS3, ESP32-S3-BOX-3, SenseCAP Watcher, XIAO S3, etc. | Varies | **Registry Ready** (`web/boards.json`) — Community ports welcome |
+
+### 2. Flash Straight From Chrome
+
+Plug your Waveshare 1.75C into USB-C, open **[https://kellyvv.github.io/BotBod/avatars.html](https://kellyvv.github.io/BotBod/avatars.html)** in Chrome or Edge, pick your favorite character, and click **Install Full Pack**.
+
+### 3. Connect Any AI You Love
+
+```bash
+git clone https://github.com/kellyvv/BotBod.git
+cd BotBod
+./deploy/quickstart.sh
+```
+
+This opens a friendly local setup page at `http://127.0.0.1:8080/` where you pair Wi-Fi and choose any AI brain:
+
+- **xAI Grok Bot** ([`adapters/grok-bot`](adapters/grok-bot/README.md))
+- **OpenAI Dots** ([`adapters/openai-dots`](adapters/openai-dots/README.md))
+- **ByteDance Xiaodou & Coze** ([`xiaodou`](adapters/bytedance-xiaodou/README.md) · [`coze`](adapters/coze/README.md))
+- **Custom AI / n8n / Dify / Webhooks** ([`generic-webhook`](adapters/generic-webhook/README.md) · [`im-socket`](adapters/im-socket/README.md))
+- **Local Desktop Agents** ([`local-companion`](adapters/local-companion/README.md))
+
+---
+
+## Build With Your Coding Agent & Roadmap
+
+Want to port a board sitting on your desk, wire up a new personal AI, or craft your own original character? This repo ships with a ready-to-use **[`AGENTS.md`](AGENTS.md)** — point **Claude Code, Cursor, Codex, or Antigravity** at BotBod and build with clear HAL contracts, compliance guardrails, and offline test suites built right in.
+
+- [x] Open device, wearable, adapter & physical-tool standards (`BBP-Lite/1.0`, `BBP-BLE/1.0`, `Adapter-ABI/1.0`, `MCP-Physical/1.0`)
+- [x] Round (Waveshare 1.75C) & square (Huangshan-Pi SF32) desk hardware support
+- [x] 1-click Chrome installer, character gallery, self-hosted setup dashboard & [`AGENTS.md`](AGENTS.md)
+- [ ] **More Off-the-Shelf Boards** (M5Stack CoreS3, ESP32-S3-BOX-3, SenseCAP Watcher) — **[Vote or add a board](https://github.com/kellyvv/BotBod/issues/new?template=board_request.yml)**
+- [ ] **More AI Brains** (Claude, OpenAI Realtime, local Ollama voice) — **[Request an integration](https://github.com/kellyvv/BotBod/issues/new?template=adapter_request.yml)**
+- [ ] **3D-Printable Desk Stands & Cases (STEP / STL)** + Community Character Creator Kit
+
+---
+
+<details>
+<summary><strong>For Developers &amp; Hardware Hackers — Architecture, Protocols, Local Builds &amp; Tests</strong></summary>
+
+### Repository Map
+
+```text
+BotBod/
+├── AGENTS.md              # Coding-agent playbook (Board HAL, AI Adapters, Avatars, Compliance & Tests)
+├── spec/                  # Open contracts (BBP-Lite/1.0, BBP-BLE/1.0, Adapter-ABI/1.0, MCP-Physical/1.0) & test vectors
+├── hub/                   # Self-hosted FastAPI Hub, autonomous provisioning tokens & remote MCP-Physical server
+├── adapters/              # 7 pluggable northbound AI adapters + shared adapter SDK
+├── firmware/
+│   ├── botbod-esp32/      # Native ESP-IDF 6.0.3 firmware (Waveshare 1.75C, 60 FPS BBDV01, 24-slot life director)
+│   ├── botbod-sf32/       # Native SiFli SF32LB52-ULP (Huangshan-Pi) firmware with hardware GPU + 6-axis IMU
+│   ├── botbod-zephyr/     # Zero-heap C99 Zephyr BLE pendant firmware
+│   ├── bbp-lite-4g/       # Shared zero-heap C99 protocol core for ESP32 & 4G Cat.1
+│   └── assets/            # Non-GPL avatar render & BBDV01/BBHD01/BBPIX01 packing pipeline
+├── companion/             # BBP-BLE/1.0 <-> BBP-Lite/1.0 phone relay core
+├── web/                   # Multilingual Web Flasher, Character Gallery & static console
+├── console-ui/            # React/Vite console source (prebuilt static bundle in console-dist/)
+├── deploy/                # Quickstart script, Docker Compose & Cloudflare Tunnel configs
+└── scripts/               # Apache-2.0 compliance gate & offline release asset sync script
+```
+
+### Offline Web Flasher & Verification Commands
+
+```bash
+# 1. Sync prebuilt firmware & character packs from GitHub Releases (with SHA-256 verification)
+bash scripts/fetch_release_assets.sh
+python3 -m http.server 8000 --bind 127.0.0.1 --directory web
+
+# 2. Run Python 3.12 test suites & Apache-2.0 compliance gate
+uv venv .venv --python 3.12 && uv sync --locked --all-packages
+.venv/bin/python scripts/check_compliance.py --root . --verbose
+.venv/bin/ruff check spec scripts hub adapters companion firmware web deploy \
+  --exclude "firmware/*/build" --exclude "firmware/*/managed_components"
+.venv/bin/python spec/test-vectors/generator.py --check
+.venv/bin/pytest spec hub adapters companion firmware scripts/tests web/test_make_manifest.py web/test_build_avatar_gallery.py -v
+
+# 3. Run Web Flasher & Character Gallery offline tests (Node 22+)
+find web/tests -type f -name "*.test.mjs" -print0 | xargs -0 node --test
+
+# 4. Build Waveshare 1.75C firmware from source (ESP-IDF 6.0.3)
+./firmware/botbod-esp32/scripts/build_waveshare_175c.sh --pack-web
+```
+
+- Architecture Decision Records: [ADR-0001](docs/adr/ADR-0001-upstream-submodule-and-compliance.md) · [ADR-0002](docs/adr/ADR-0002-dual-southbound-protocols.md) · [ADR-0003](docs/adr/ADR-0003-asymmetric-mcp-and-adapters.md) · [ADR-0004](docs/adr/ADR-0004-four-track-versioning.md) · [ADR-0005](docs/adr/ADR-0005-full-autonomy-strip-muse.md)
+- Docs: [Coding Agent Guide](AGENTS.md) · [System Overview](docs/architecture/overview.md) · [Security Model](docs/architecture/security-model.md) · [Adapter Guide](docs/guides/adapter-development.md) · [Board Flashing](docs/guides/board-flashing.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
+
+</details>
+
+---
+
+<div align="center">
+  <p>Open-sourced under <strong>Apache License 2.0</strong> (<a href="LICENSE">LICENSE</a>).</p>
+  <sub>If you'd love an open AI companion on your desk, give <strong>BotBod</strong> a ⭐ Star!</sub>
+</div>

@@ -1,0 +1,21 @@
+id: claude-channel
+name: Claude Code 双向反向信道
+driver: mcp-bidirectional
+icon: claude
+category: multi-agent-mcp
+priority: 14
+suggested_bot_id: claude-channel
+description: 搭配轻量桥接命令 python -m botbod_hub.mcp_channel，硬件一说话立即通过 notifications/claude/channel 实时推入运行中的 Claude Code / OpenClaw 会话！
+tags: [免公网, 双向推送, Claude Channels]
+onboarding_hint: 创建后在本地终端或 MCP 配置中启动 python -m botbod_hub.mcp_channel 即可零公网实时双向对话。
+fields:
+  - key: client_kind
+    label: 信道客户端类型
+    default: claude_channel
+    enum:
+      - claude_channel
+      - openclaw_channel
+  - key: inbox_mode
+    label: 推送模式
+    default: wait_or_channel
+    advanced: true

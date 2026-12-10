@@ -1,0 +1,14 @@
+# Copyright (c) BotBod Contributors
+# BotBod 自主 ESP32-S3 分区布局（微雪 1.75C 32 MB Flash，0x10000 分区表基址）
+# 严守 [0x11000, 0x1D000) NVS 非易失配网保护红线与双 4 MB OTA 回滚槽
+# SPDX-License-Identifier: Apache-2.0
+
+# Name,      Type, SubType,  Offset,    Size,     Flags
+nvs,         data, nvs,      0x11000,   0xC000,
+otadata,     data, ota,      0x1D000,   0x2000,
+phy_init,    data, phy,      0x1F000,   0x1000,
+ota_0,       app,  ota_0,    0x20000,   4M,
+ota_1,       app,  ota_1,    0x420000,  4M,
+bb_storage,  data, littlefs, 0x820000,  2M,
+bb_offline,  data, littlefs, 0xA20000,  2M,
+bb_media,    data, 0x40,     0xC20000,  19M,

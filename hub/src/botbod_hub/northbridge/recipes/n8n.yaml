@@ -1,0 +1,38 @@
+id: n8n
+name: n8n 工作流 / Webhook
+driver: http-declarative
+icon: n8n
+category: selfhost-workflow
+priority: 45
+suggested_bot_id: n8n-bot
+description: 直接触发 n8n Webhook / AI Agent 工作流，同时兼容同步 JSON 返回与流式响应。
+tags: [自动化, 工作流, Webhook]
+discovery:
+  default_urls:
+    - http://127.0.0.1:5678
+  probe_path: /healthz
+  port_hints: [5678]
+fields:
+  - key: webhook_url
+    label: n8n Webhook 完整地址
+    required: true
+    placeholder: http://127.0.0.1:5678/webhook/botbod
+    description: 在 n8n Webhook 节点复制的生产或测试 URL
+  - key: auth_token
+    label: Bearer 鉴权令牌（可选）
+    secret: true
+    placeholder: 若开启 Header Auth 可填写令牌
+request:
+  method: POST
+  url: "{{ webhook_url }}"
+  headers:
+    Authorization: "Bearer {{ auth_token }}"
+  body:
+    text: "{{ turn.text }}"
+    chatInput: "{{ turn.text }}"
+    sessionId: "{{ turn.session_id }}"
+    node_id: "{{ turn.node_id }}"
+    turn_id: "{{ turn.turn_id }}"
+stream:
+  format: json
+  fallback_text: "$.output | $.reply | $.text | $.answer | $.message | $[0].output | $[0].text"

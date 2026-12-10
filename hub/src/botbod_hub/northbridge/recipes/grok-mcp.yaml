@@ -1,0 +1,26 @@
+id: grok-mcp
+name: Grok 双向 MCP 语音信箱
+driver: mcp-bidirectional
+icon: grok
+category: multi-agent-mcp
+priority: 18
+suggested_bot_id: grok-mcp
+requires_public_url: true
+description: 专为纯 MCP 客户端（如 grok.com/connectors）设计的双向听觉通道：硬件说话落入加密语音信箱，Grok 调用 botbod_wait_for_voice / botbod_hardware_inbox 读取并语音回复。
+tags: [双向 MCP, 语音信箱, Grok]
+onboarding_hint: 请在 Grok 自定义连接器填写本中枢的 /mcp/channel 地址与 Bearer 令牌，即可同时使用物理播报与反向语音监听工具。
+fields:
+  - key: client_kind
+    label: 连接器平台
+    default: grok
+    enum:
+      - grok
+      - generic_mcp
+    description: 用于生成对应的接入引导话术
+  - key: inbox_mode
+    label: 监听模式
+    default: wait_or_channel
+    enum:
+      - wait_or_channel
+      - poll_only
+    advanced: true

@@ -1,0 +1,462 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/bbp-lite/v1/envelope.schema.json",
+  "title": "BBP-Lite/1.0 通用控制信封与六组核心原语契约",
+  "description": "校验 BBP-Lite/1.0 控制信封及 6 组 16 种核心原语结构；接收端在校验核心字段后应兼容忽略未知扩展字段。",
+  "type": "object",
+  "required": ["version", "type", "id", "ts", "seq", "payload"],
+  "properties": {
+    "version": { "const": "1.0" },
+    "type": {
+      "type": "string",
+      "enum": [
+        "device.manifest",
+        "turn.start",
+        "turn.audio",
+        "turn.text",
+        "turn.end",
+        "turn.cancel",
+        "turn.ack",
+        "turn.delta",
+        "turn.done",
+        "bot.switch",
+        "ui.card",
+        "ui.state",
+        "approval.request",
+        "approval.decision",
+        "device.invoke",
+        "device.result"
+      ]
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "ts": { "type": "integer", "minimum": 0 },
+    "seq": { "type": "integer", "minimum": 0 },
+    "payload": { "type": "object" }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "uuid4": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+    },
+    "botId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$"
+    },
+    "turnId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "deviceManifestPayload": {
+      "type": "object",
+      "required": ["node_id", "model_id", "display_name", "firmware_version", "audio", "capabilities"],
+      "properties": {
+        "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "model_id": { "type": "string", "pattern": "^[a-z0-9-]{1,64}$" },
+        "display_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "firmware_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "active_bot_id": { "$ref": "#/$defs/botId" },
+        "audio": {
+          "type": "object",
+          "required": ["codecs", "sample_rates", "frame_ms"],
+          "properties": {
+            "codecs": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "string", "enum": ["opus", "lc3", "pcm16le"] }
+            },
+            "sample_rates": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "integer", "enum": [8000, 16000, 24000, 48000] }
+            },
+            "frame_ms": { "type": "integer", "enum": [10, 20, 40, 60] }
+          },
+          "additionalProperties": true
+        },
+        "screen": {
+          "type": "object",
+          "required": ["has_screen"],
+          "properties": {
+            "has_screen": { "type": "boolean" },
+            "shape": { "type": "string", "enum": ["none", "round", "rect", "epd"] },
+            "width": { "type": "integer", "minimum": 0 },
+            "height": { "type": "integer", "minimum": 0 },
+            "touch": { "type": "boolean" }
+          },
+          "additionalProperties": true
+        },
+        "capabilities": {
+          "type": "object",
+          "required": ["buttons", "sensors", "camera", "offline_queue"],
+          "properties": {
+            "buttons": { "type": "boolean" },
+            "sensors": { "type": "boolean" },
+            "camera": { "type": "boolean" },
+            "offline_queue": { "type": "boolean" }
+          },
+          "additionalProperties": true
+        },
+        "guide": {
+          "type": "string",
+          "description": "设备能力与操作指南；固件与中枢按 UTF-8 字节而非 Unicode 码点数限制（<= 4096 UTF-8 字节），运行时必须校验 len(guide.encode('utf-8')) <= 4096。",
+          "maxLength": 4096
+        }
+      },
+      "additionalProperties": true
+    },
+    "turnStartPayload": {
+      "type": "object",
+      "required": ["turn_id", "modality"],
+      "properties": {
+        "turn_id": { "$ref": "#/$defs/turnId" },
+        "bot_id": { "$ref": "#/$defs/botId" },
+        "modality": { "type": "string", "enum": ["voice", "text", "mixed"] },
+        "codec": { "type": "string", "enum": ["opus", "lc3", "pcm16le"] },
+        "sample_rate": { "type": "integer", "enum": [8000, 16000, 24000, 48000] },
+        "offline_queued": { "type": "boolean" },
+        "queued_at_ms": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "turnAudioPayload": {
+      "type": "object",
+      "required": ["turn_id", "seq", "encoding"],
+      "properties": {
+        "turn_id": { "$ref": "#/$defs/turnId" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "encoding": { "type": "string", "enum": ["opus", "lc3", "pcm16le"] },
+        "data_b64": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": true
+    },
+    "turnTextPayload": {
+      "type": "object",
+      "required": ["turn_id", "text", "role"],
+      "properties": {
+        "turn_id": { "$ref": "#/$defs/turnId" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 16384 },
+        "role": { "type": "string", "enum": ["user", "system"] }
+      },
+      "additionalProperties": true
+    },
+    "turnEndPayload": {
+      "type": "object",
+      "required": ["turn_id", "reason", "total_audio_frames"],
+      "properties": {
+        "turn_id": { "$ref": "#/$defs/turnId" },
+        "reason": { "type": "string", "enum": ["button_released", "vad_eos", "complete"] },
+        "total_audio_frames": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "turnCancelPayload": {
+      "type": "object",
+      "required": ["turn_id", "reason"],
+      "properties": {
+        "turn_id": { "$ref": "#/$defs/turnId" },
+        "reason": { "type": "string", "enum": ["user_interrupt", "abort", "timeout"] }
+      },
+      "additionalProperties": true
+    },
+    "turnAckPayload": {
+      "type": "object",
+      "required": ["turn_id", "accepted", "task_id", "state", "bot_id"],
+      "properties": {
+        "turn_id": { "$ref": "#/$defs/turnId" },
+        "accepted": { "type": "boolean" },
+        "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "state": {
+          "type": "string",
+          "enum": [
+            "idle",
+            "listening",
+            "thinking",
+            "responding",
+            "speaking",
+            "waiting_approval",
+            "error",
+            "offline"
+          ]
+        },
+        "bot_id": { "$ref": "#/$defs/botId" }
+      },
+      "additionalProperties": true
+    },
+    "turnDeltaPayload": {
+      "type": "object",
+      "required": ["turn_id", "text_delta", "final_chunk"],
+      "properties": {
+        "turn_id": { "$ref": "#/$defs/turnId" },
+        "text_delta": { "type": "string" },
+        "final_chunk": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "turnDonePayload": {
+      "type": "object",
+      "required": ["turn_id", "finish_reason"],
+      "properties": {
+        "turn_id": { "$ref": "#/$defs/turnId" },
+        "final_text": { "type": "string" },
+        "finish_reason": { "type": "string", "enum": ["completed", "cancelled", "error"] },
+        "error": {
+          "type": "object",
+          "required": ["code", "message"],
+          "properties": {
+            "code": { "type": "string", "minLength": 1 },
+            "message": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "botSwitchPayload": {
+      "type": "object",
+      "required": ["direction"],
+      "properties": {
+        "direction": { "type": "string", "enum": ["request", "result"] }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "direction": { "const": "request" } } },
+          "then": {
+            "required": ["target_bot_id"],
+            "properties": {
+              "target_bot_id": { "$ref": "#/$defs/botId" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "direction": { "const": "result" } } },
+          "then": {
+            "required": ["ok"],
+            "properties": {
+              "ok": { "type": "boolean" },
+              "active_bot_id": { "$ref": "#/$defs/botId" },
+              "previous_bot_id": { "$ref": "#/$defs/botId" },
+              "error": { "type": "string" }
+            }
+          }
+        }
+      ],
+      "additionalProperties": true
+    },
+    "uiCardPayload": {
+      "type": "object",
+      "required": ["card_id", "title", "body", "urgency", "ttl_seconds"],
+      "properties": {
+        "card_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 2048 },
+        "urgency": { "type": "string", "enum": ["low", "normal", "high"] },
+        "ttl_seconds": { "type": "integer", "minimum": 5, "maximum": 3600 },
+        "actions": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": ["action_id", "label"],
+            "properties": {
+              "action_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "label": {
+                "type": "string",
+                "description": "按钮标签；端侧缓冲区按 UTF-8 字节限制，运行时须额外校验 <= 191 UTF-8 字节。",
+                "minLength": 1,
+                "maxLength": 191
+              }
+            },
+            "additionalProperties": true
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "uiStatePayload": {
+      "type": "object",
+      "required": ["state"],
+      "anyOf": [
+        { "required": ["card_id"] },
+        { "required": ["widget_id"] }
+      ],
+      "properties": {
+        "card_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "widget_id": { "type": "string", "minLength": 1, "maxLength": 79 },
+        "state": { "type": "string", "enum": ["shown", "dismissed", "expired", "interacted", "idle"] },
+        "selected_action_id": { "type": "string", "minLength": 1, "maxLength": 64 }
+      },
+      "additionalProperties": true
+    },
+    "approvalRequestPayload": {
+      "type": "object",
+      "required": [
+        "approval_id",
+        "interaction_id",
+        "nonce_token",
+        "bot_id",
+        "action",
+        "title",
+        "summary",
+        "risk_level",
+        "ttl_seconds",
+        "expires_at_ms"
+      ],
+      "properties": {
+        "approval_id": { "$ref": "#/$defs/uuid4" },
+        "interaction_id": { "$ref": "#/$defs/uuid4" },
+        "nonce_token": { "type": "string", "minLength": 32, "maxLength": 128 },
+        "bot_id": { "$ref": "#/$defs/botId" },
+        "action": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 96 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "risk_level": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+        "ttl_seconds": { "type": "integer", "minimum": 5, "maximum": 300 },
+        "expires_at_ms": { "type": "integer", "minimum": 0 },
+        "options": {
+          "type": "array",
+          "description": "审批选项列表；端侧缓冲区按 UTF-8 字节而非 Unicode 码点数限制，运行时须额外校验每项 <= 191 UTF-8 字节。",
+          "minItems": 2,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "description": "单个审批选项；运行时须强制 <= 191 UTF-8 字节。",
+            "minLength": 1,
+            "maxLength": 191
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "approvalDecisionPayload": {
+      "type": "object",
+      "required": [
+        "approval_id",
+        "interaction_id",
+        "nonce_token",
+        "decision",
+        "source",
+        "decided_at_ms"
+      ],
+      "properties": {
+        "approval_id": { "$ref": "#/$defs/uuid4" },
+        "interaction_id": { "$ref": "#/$defs/uuid4" },
+        "nonce_token": { "type": "string", "minLength": 32, "maxLength": 128 },
+        "decision": { "type": "string", "enum": ["approve", "deny", "timeout", "cancelled"] },
+        "source": { "type": "string", "enum": ["physical_button", "touch_screen", "timeout_fail_closed"] },
+        "decided_at_ms": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "deviceInvokePayload": {
+      "type": "object",
+      "required": ["invoke_id", "command", "params", "timeout_ms"],
+      "properties": {
+        "invoke_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "command": { "type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$" },
+        "params": { "type": "object" },
+        "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 600000 }
+      },
+      "additionalProperties": true
+    },
+    "deviceResultPayload": {
+      "type": "object",
+      "required": ["invoke_id", "ok"],
+      "properties": {
+        "invoke_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "ok": { "type": "boolean" },
+        "payload": { "type": "object" },
+        "error": {
+          "type": "object",
+          "required": ["code", "message"],
+          "properties": {
+            "code": { "type": "string", "minLength": 1 },
+            "message": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": true
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "ok": { "const": true } } },
+          "then": { "required": ["payload"] },
+          "else": { "required": ["error"] }
+        }
+      ],
+      "additionalProperties": true
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "type": { "const": "device.manifest" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/deviceManifestPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "turn.start" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/turnStartPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "turn.audio" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/turnAudioPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "turn.text" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/turnTextPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "turn.end" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/turnEndPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "turn.cancel" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/turnCancelPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "turn.ack" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/turnAckPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "turn.delta" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/turnDeltaPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "turn.done" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/turnDonePayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "bot.switch" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/botSwitchPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ui.card" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/uiCardPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ui.state" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/uiStatePayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "approval.request" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/approvalRequestPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "approval.decision" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/approvalDecisionPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "device.invoke" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/deviceInvokePayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "device.result" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/deviceResultPayload" } } }
+    }
+  ]
+}

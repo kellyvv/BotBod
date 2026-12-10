@@ -1,0 +1,99 @@
+{
+  "schema_version": "1.0",
+  "license": "Apache-2.0",
+  "asset_name": "botbod_idle",
+  "source_image": {
+    "path": "firmware/assets/src/botbod_idle.png",
+    "width": 128,
+    "height": 128,
+    "sha256": "6b9b033a2950884cc04532397926455531c84cc0e3c1125608d76e0a657a9d88",
+    "size_bytes": 1734
+  },
+  "default_entry": "firmware/assets/dist/botbod_idle.bbpix",
+  "profiles": {
+    "64": {
+      "path": "firmware/assets/dist/botbod_64.bbpix",
+      "format": "BBPIX01",
+      "width": 64,
+      "height": 64,
+      "palette_count": 23,
+      "flags": 0,
+      "capabilities": 15,
+      "total_size": 8302,
+      "header_crc32": 1123216703,
+      "header_crc32_hex": "0x42f2ed3f",
+      "payload_crc32": 260955009,
+      "payload_crc32_hex": "0x0f8ddb81",
+      "source_key": "6b9b033a2950884cc04532397926455531c84cc0e3c1125608d76e0a657a9d88",
+      "pack_sha256": "960d6c132966edcaff8b56d596b13b58dd58452f5704634d11561e9ecc2ba56d",
+      "content_box": [
+        0,
+        0,
+        64,
+        64
+      ],
+      "requested_colors": 24,
+      "dither": false,
+      "preview_path": "firmware/assets/dist/botbod_64_preview.png",
+      "preview_width": 256,
+      "preview_height": 256,
+      "preview_size": 5175
+    },
+    "96": {
+      "path": "firmware/assets/dist/botbod_96.bbpix",
+      "format": "BBPIX01",
+      "width": 96,
+      "height": 96,
+      "palette_count": 20,
+      "flags": 0,
+      "capabilities": 15,
+      "total_size": 18536,
+      "header_crc32": 975493774,
+      "header_crc32_hex": "0x3a24da8e",
+      "payload_crc32": 3300006241,
+      "payload_crc32_hex": "0xc4b21961",
+      "source_key": "6b9b033a2950884cc04532397926455531c84cc0e3c1125608d76e0a657a9d88",
+      "pack_sha256": "4b7dd915fe212e9d86980e961d6daf0eb0c049966560aeaf6c3174e446ddda13",
+      "content_box": [
+        0,
+        0,
+        96,
+        96
+      ],
+      "requested_colors": 24,
+      "dither": false,
+      "preview_path": "firmware/assets/dist/botbod_96_preview.png",
+      "preview_width": 384,
+      "preview_height": 384,
+      "preview_size": 8020
+    },
+    "idle": {
+      "path": "firmware/assets/dist/botbod_idle.bbpix",
+      "format": "BBPIX01",
+      "width": 64,
+      "height": 64,
+      "palette_count": 23,
+      "flags": 0,
+      "capabilities": 15,
+      "total_size": 8302,
+      "header_crc32": 1123216703,
+      "header_crc32_hex": "0x42f2ed3f",
+      "payload_crc32": 260955009,
+      "payload_crc32_hex": "0x0f8ddb81",
+      "source_key": "6b9b033a2950884cc04532397926455531c84cc0e3c1125608d76e0a657a9d88",
+      "pack_sha256": "960d6c132966edcaff8b56d596b13b58dd58452f5704634d11561e9ecc2ba56d",
+      "content_box": [
+        0,
+        0,
+        64,
+        64
+      ],
+      "requested_colors": 24,
+      "dither": false,
+      "preview_path": "firmware/assets/dist/botbod_64_preview.png",
+      "preview_width": 256,
+      "preview_height": 256,
+      "preview_size": 5175
+    }
+  }
+}

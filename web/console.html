@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>BotBod 统一控制台</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="stylesheet" href="./console-styles.css">
+</head>
+<body>
+  <header class="topbar" id="console-topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">BB</div>
+      <div class="brand-text">
+        <span class="brand-title" data-ci18n="app.title">BotBod 统一控制台</span>
+        <span class="brand-hub" id="top-hub-name" data-ci18n="app.subtitle">把你的开源硬件与 AI 智能体安全连在一起</span>
+      </div>
+    </div>
+
+    <div class="top-pills" id="top-status-group" hidden>
+      <button type="button" class="pill ok" id="pill-health">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="pill-health-text" data-ci18n="top.health.ok">中枢正常</span>
+      </button>
+      <button type="button" class="pill" id="pill-callback">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="pill-callback-text" data-ci18n="top.callback.lan">仅局域网模式</span>
+      </button>
+      <button type="button" class="pill accent" id="pill-devices">
+        <span id="pill-devices-text">在线硬件 0/0</span>
+      </button>
+      <button type="button" class="pill" id="pill-dnd" aria-pressed="false">
+        <span id="pill-dnd-text" data-ci18n="top.dnd.off">免打扰已关</span>
+      </button>
+      <button type="button" class="btn secondary sm" id="btn-top-refresh" data-ci18n="top.refresh">刷新</button>
+      <button type="button" class="btn ghost sm" id="btn-top-logout" data-ci18n="top.logout">锁定 / 退出</button>
+    </div>
+
+    <div class="lang-switch" role="group" aria-label="切换界面语言" data-ci18n-label="lang.label">
+      <button type="button" data-console-lang="zh-CN" lang="zh-CN" aria-pressed="true">简体中文</button>
+      <button type="button" data-console-lang="en" lang="en" aria-pressed="false">EN</button>
+      <button type="button" data-console-lang="ja" lang="ja" aria-pressed="false">日本語</button>
+    </div>
+  </header>
+
+  <noscript>
+    <div class="auth-screen">
+      <section class="glass-card auth-card">
+        <p class="status-line error">BotBod 控制台需要启用 JavaScript，请开启后刷新页面。</p>
+      </section>
+    </div>
+  </noscript>
+
+  <div id="boot-screen" class="auth-screen">
+    <section class="glass-card auth-card">
+      <p class="muted" id="boot-message" data-ci18n="app.loading">正在连接 BotBod 中枢…</p>
+    </section>
+  </div>
+
+  <section id="auth-screen" class="auth-screen" hidden aria-label="中枢登录与引导"></section>
+
+  <div id="console-shell" class="app-shell" hidden>
+    <nav class="sidebar" id="console-nav" aria-label="控制台主导航" data-ci18n-label="nav.label">
+      <button type="button" class="nav-btn" data-page="wizard">
+        <span data-ci18n="nav.wizard">开机向导</span>
+      </button>
+      <button type="button" class="nav-btn active" data-page="bots">
+        <span data-ci18n="nav.bots">我的 Bot</span>
+        <span class="nav-badge" id="nav-badge-bots">0</span>
+      </button>
+      <button type="button" class="nav-btn" data-page="devices">
+        <span data-ci18n="nav.devices">我的硬件</span>
+        <span class="nav-badge" id="nav-badge-devices">0</span>
+      </button>
+      <button type="button" class="nav-btn" data-page="voice">
+        <span data-ci18n="nav.voice">语音引擎</span>
+      </button>
+      <button type="button" class="nav-btn" data-page="security">
+        <span data-ci18n="nav.security">安全与审计</span>
+        <span class="nav-badge" id="nav-badge-pending" hidden>0</span>
+      </button>
+      <button type="button" class="nav-btn" data-page="stream">
+        <span data-ci18n="nav.stream">对话流与体检</span>
+      </button>
+      <div class="sidebar-divider" aria-hidden="true"></div>
+      <a class="sidebar-link" href="./avatars.html" data-ci18n="app.avatarGalleryLink">60 FPS 角色画廊</a>
+      <a class="sidebar-link" href="./index.html" data-ci18n="app.flasherLink">完整固件刷机台</a>
+    </nav>
+
+    <main class="main-pane" id="console-main"></main>
+  </div>
+
+  <div id="modal-root" class="modal-backdrop" hidden role="dialog" aria-modal="true"></div>
+  <div id="toast-root" class="toast-stack" aria-live="polite"></div>
+
+  <script type="module" src="./console-app.js"></script>
+</body>
+</html>

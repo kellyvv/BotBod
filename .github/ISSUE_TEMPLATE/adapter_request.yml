@@ -1,0 +1,24 @@
+name: AI Agent Adapter Request (新智能体适配)
+description: Request or propose a northbound Adapter-ABI/1.0 plugin for a personal AI agent
+title: "[Adapter]: "
+labels: ["adapter", "enhancement"]
+body:
+  - type: input
+    id: agent_name
+    attributes:
+      label: Agent / Platform Name
+      placeholder: "e.g., Claude Code / OpenAI Realtime / OpenClaw / Ollama Local Voice"
+    validations:
+      required: true
+  - type: textarea
+    id: api_docs
+    attributes:
+      label: Official API / Webhook / MCP Documentation
+      placeholder: "Link to public API, webhook or MCP specification (no reverse-engineered closed clients)"
+    validations:
+      required: true
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Desired Hardware Interactions
+      placeholder: "Push-to-talk voice, screen cards, physical button approval for tool calls..."

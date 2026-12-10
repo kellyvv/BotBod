@@ -1,0 +1,214 @@
+{
+  "schema_version": "1.0",
+  "valid_tool_cases": [
+    {
+      "tool": "botbod_list_devices",
+      "input": {
+        "include_offline": false,
+        "include_guide": true
+      },
+      "output": {
+        "devices": [
+          {
+            "node_id": "esp32-desk-01",
+            "display_name": "桌面小鸭一号",
+            "model_id": "esp32s3-round-lcd",
+            "online": true,
+            "battery_pct": 88,
+            "screen": {
+              "has_screen": true,
+              "shape": "round",
+              "width": 240,
+              "height": 240
+            },
+            "sensors": [
+              "temperature_c",
+              "ambient_lux"
+            ],
+            "has_camera": true,
+            "dnd_active": false,
+            "guide_summary": "圆屏桌面终端，支持触控与拍照灯提示。"
+          }
+        ]
+      }
+    },
+    {
+      "tool": "botbod_speak",
+      "input": {
+        "node_id": "esp32-desk-01",
+        "text": "您好，评审将于十分钟后开始。",
+        "urgency": "normal",
+        "volume_pct": 60
+      },
+      "output": {
+        "delivered": true,
+        "node_id": "esp32-desk-01",
+        "applied_volume_pct": 60,
+        "duration_ms_est": 2400,
+        "audit_entry_hash": "5b9009517ac3186c15d31b4e5bf19937e910efc345556074d1d33971478c0246"
+      }
+    },
+    {
+      "tool": "botbod_show_card",
+      "input": {
+        "node_id": "esp32-desk-01",
+        "title": "部署提醒",
+        "body": "镜像构建完成，是否立即发布？",
+        "urgency": "normal",
+        "ttl_seconds": 90
+      },
+      "output": {
+        "displayed": true,
+        "card_id": "card-mcp-01",
+        "truncated": false,
+        "node_id": "esp32-desk-01",
+        "audit_entry_hash": "5b9009517ac3186c15d31b4e5bf19937e910efc345556074d1d33971478c0246"
+      }
+    },
+    {
+      "tool": "botbod_ask_approval",
+      "input": {
+        "node_id": "esp32-desk-01",
+        "action": "deploy_prod",
+        "title": "确认发布生产环境",
+        "summary": "即将更新服务版本至 v0.1.0",
+        "risk_level": "critical",
+        "timeout_seconds": 60
+      },
+      "output": {
+        "approved": false,
+        "decision": "timeout",
+        "approval_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "interaction_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        "source": "timeout_fail_closed",
+        "fail_closed": true,
+        "audit_entry_hash": "5b9009517ac3186c15d31b4e5bf19937e910efc345556074d1d33971478c0246"
+      }
+    },
+    {
+      "tool": "botbod_capture_snapshot",
+      "input": {
+        "node_id": "esp32-desk-01",
+        "reason": "用户请求识别桌面元器件",
+        "max_width": 640,
+        "require_fresh_confirm": true
+      },
+      "output": {
+        "captured": true,
+        "mime_type": "image/jpeg",
+        "image_base64": "/9j/4EJPVEJPRF9JTUc=",
+        "byte_length": 14,
+        "image_sha256": "4bc2beaa467bbd69a731e7b780b59d73d13d59887a4da02555bb9a225db6c11b",
+        "led_indicator_lit": true,
+        "audit_entry_hash": "5b9009517ac3186c15d31b4e5bf19937e910efc345556074d1d33971478c0246"
+      }
+    },
+    {
+      "tool": "botbod_read_sensors",
+      "input": {
+        "node_id": "esp32-desk-01",
+        "sensor_names": [
+          "temperature_c"
+        ]
+      },
+      "output": {
+        "node_id": "esp32-desk-01",
+        "captured_at_ms": 1796335209000,
+        "readings": {
+          "temperature_c": {
+            "value": 24.6,
+            "unit": "C",
+            "status": "ok"
+          }
+        },
+        "audit_entry_hash": "5b9009517ac3186c15d31b4e5bf19937e910efc345556074d1d33971478c0246"
+      }
+    }
+  ],
+  "valid_approval_outputs": [
+    {
+      "approved": true,
+      "decision": "approve",
+      "approval_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "interaction_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      "source": "physical_button",
+      "fail_closed": false,
+      "audit_entry_hash": "5b9009517ac3186c15d31b4e5bf19937e910efc345556074d1d33971478c0246"
+    },
+    {
+      "approved": false,
+      "decision": "cancelled",
+      "approval_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "interaction_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      "source": "touch_screen",
+      "fail_closed": false,
+      "audit_entry_hash": "5b9009517ac3186c15d31b4e5bf19937e910efc345556074d1d33971478c0246"
+    }
+  ],
+  "negative_cases": {
+    "botbod_speak_with_open_mic": {
+      "node_id": "esp32-desk-01",
+      "text": "尝试违规开麦",
+      "open_mic": true
+    },
+    "botbod_capture_without_led": {
+      "captured": true,
+      "mime_type": "image/jpeg",
+      "image_base64": "/9j/4EJPVEJPRF9JTUc=",
+      "byte_length": 14,
+      "image_sha256": "4bc2beaa467bbd69a731e7b780b59d73d13d59887a4da02555bb9a225db6c11b",
+      "led_indicator_lit": false,
+      "audit_entry_hash": "5b9009517ac3186c15d31b4e5bf19937e910efc345556074d1d33971478c0246"
+    },
+    "botbod_ask_approval_contradictory_fail_closed": {
+      "approved": true,
+      "decision": "approve",
+      "approval_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "interaction_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      "source": "timeout_fail_closed",
+      "fail_closed": true,
+      "audit_entry_hash": "5b9009517ac3186c15d31b4e5bf19937e910efc345556074d1d33971478c0246"
+    },
+    "botbod_ask_approval_false_with_approve_decision": {
+      "approved": false,
+      "decision": "approve",
+      "approval_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "interaction_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      "source": "timeout_fail_closed",
+      "fail_closed": true,
+      "audit_entry_hash": "5b9009517ac3186c15d31b4e5bf19937e910efc345556074d1d33971478c0246"
+    },
+    "botbod_ask_approval_timeout_without_fail_closed": {
+      "approved": false,
+      "decision": "timeout",
+      "approval_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "interaction_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      "source": "timeout_fail_closed",
+      "fail_closed": false,
+      "audit_entry_hash": "5b9009517ac3186c15d31b4e5bf19937e910efc345556074d1d33971478c0246"
+    },
+    "botbod_ask_approval_approve_with_timeout_source": {
+      "approved": true,
+      "decision": "approve",
+      "approval_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "interaction_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      "source": "timeout_fail_closed",
+      "fail_closed": false,
+      "audit_entry_hash": "5b9009517ac3186c15d31b4e5bf19937e910efc345556074d1d33971478c0246"
+    },
+    "dnd_rejected_error": {
+      "code": "DND_ACTIVE",
+      "message": "终端处于免打扰时段，已拦截非紧急播报",
+      "fail_closed": true,
+      "retryable": false,
+      "node_id": "esp32-desk-01"
+    },
+    "sensor_unsupported_error": {
+      "code": "SENSOR_UNSUPPORTED",
+      "message": "请求的传感器未在 device.guide 中声明",
+      "fail_closed": true,
+      "retryable": false,
+      "node_id": "esp32-desk-01"
+    }
+  }
+}

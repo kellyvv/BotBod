@@ -1,0 +1,39 @@
+{
+  "name": "BotBod 1.75C · 软云豆 (Mochi) 完整固件包",
+  "version": "0.2.0",
+  "new_install_prompt_erase": true,
+  "new_install_improv_wait_time": 0,
+  "min_flash_bytes": 32636928,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        {
+          "path": "../bootloader.bin",
+          "offset": 0,
+          "size": 21296
+        },
+        {
+          "path": "../partition-table.bin",
+          "offset": 65536,
+          "size": 3072
+        },
+        {
+          "path": "../ota_data_initial.bin",
+          "offset": 118784,
+          "size": 8192
+        },
+        {
+          "path": "../botbod-esp32.bin",
+          "offset": 131072,
+          "size": 2697520
+        },
+        {
+          "path": "../mochi_plush_466.bbdv",
+          "offset": 12713984,
+          "size": 12023391
+        }
+      ]
+    }
+  ]
+}

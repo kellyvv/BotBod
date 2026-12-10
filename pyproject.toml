@@ -1,0 +1,49 @@
+[project]
+name = "botbod"
+version = "0.1.0"
+description = "面向个人云端智能体的开源通用物理终端与中枢平台"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "mcp>=2.3.0",
+    "cryptography>=44.0.0",
+    "websockets>=14.0",
+    "httpx>=0.28.0",
+    "pyyaml>=6.0.2",
+    "pydantic>=2.10.0",
+    "pillow>=11.0.0",
+    "jsonschema>=4.23.0",
+]
+
+[dependency-groups]
+dev = [
+    "numpy>=2.0.0",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.8.0",
+]
+
+[tool.uv.workspace]
+members = ["hub", "companion", "adapters/*"]
+
+[tool.uv.sources]
+botbod-adapter-sdk = { workspace = true }
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+norecursedirs = [".venv", ".git", "node_modules", "managed_components", "build", "dist", ".agents"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+exclude = [".venv", ".git", "managed_components", "build", "dist", ".agents"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

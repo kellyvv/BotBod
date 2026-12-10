@@ -1,0 +1,42 @@
+id: claude-code
+name: 本机 Claude Code
+driver: acp-local
+icon: claude
+category: local-agent
+priority: 5
+suggested_bot_id: claude-code
+description: 零公网、免 API Key 直连本机已登录订阅的 Claude Code，自带完整本机工具链，高风险操作自动弹出硬件实体按键确认！
+tags: [免公网, 免 API Key, 实体确认]
+discovery:
+  cli_binary: claude
+fields:
+  - key: command
+    label: 可执行命令
+    default: claude
+    required: true
+    placeholder: claude
+    description: 本机 PATH 中的 claude 命令或绝对路径
+  - key: args
+    label: 启动参数（可选）
+    default: ""
+    placeholder: 例如 --acp 或 -p --output-format stream-json
+    advanced: true
+  - key: protocol_mode
+    label: 协议模式
+    default: acp
+    enum:
+      - acp
+      - cli_stream
+    description: 标准 ACP JSON-RPC 持久会话，或单轮 CLI 流式输出模式
+  - key: working_dir
+    label: 工作目录（可选）
+    default: ""
+    placeholder: 留空默认使用中枢工作目录
+    advanced: true
+  - key: auto_approve_low_risk
+    label: 自动放行只读类权限请求
+    type: boolean
+    default: false
+    advanced: true
+defaults:
+  agent_preset: claude-code

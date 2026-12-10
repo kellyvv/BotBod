@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/mcp-physical/v1/schemas/botbod_list_devices.output.schema.json",
+  "title": "botbod_list_devices 出参契约",
+  "description": "返回脱敏后的物理设备列表，严禁暴露内网 IP、SSID 或任何访问令牌。",
+  "type": "object",
+  "required": ["devices"],
+  "properties": {
+    "devices": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "node_id",
+          "display_name",
+          "model_id",
+          "online",
+          "sensors",
+          "has_camera",
+          "dnd_active"
+        ],
+        "properties": {
+          "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "display_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "model_id": { "type": "string", "pattern": "^[a-z0-9-]{1,64}$" },
+          "online": { "type": "boolean" },
+          "battery_pct": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+          "screen": {
+            "type": "object",
+            "required": ["has_screen"],
+            "properties": {
+              "has_screen": { "type": "boolean" },
+              "shape": { "type": "string", "enum": ["none", "round", "rect", "epd"] },
+              "width": { "type": "integer", "minimum": 0 },
+              "height": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+          },
+          "sensors": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+          },
+          "has_camera": { "type": "boolean" },
+          "dnd_active": { "type": "boolean" },
+          "guide_summary": { "type": "string", "maxLength": 512 }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

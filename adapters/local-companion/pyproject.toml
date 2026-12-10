@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "botbod-adapter-local-companion"
+version = "0.1.0"
+description = "BotBod 本地伴侣守护进程 Unix 域套接字隔离适配器插件"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "botbod-adapter-sdk>=0.1.0",
+    "pydantic>=2.10.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["botbod_adapter_local_companion*"]

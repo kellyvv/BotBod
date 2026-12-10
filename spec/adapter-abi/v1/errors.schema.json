@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/adapter-abi/v1/errors.schema.json",
+  "title": "Adapter-ABI/1.0 标准错误码与异常信封契约",
+  "description": "定义北向适配器跨边界抛出的 13 项标准错误码与统一脱敏错误响应结构。",
+  "type": "object",
+  "required": ["code", "message", "retryable", "retry_after_ms", "upstream_status"],
+  "properties": {
+    "code": {
+      "type": "string",
+      "enum": [
+        "AUTH_INVALID",
+        "AUTH_EXPIRED",
+        "PERMISSION_DENIED",
+        "RATE_LIMITED",
+        "UPSTREAM_TIMEOUT",
+        "UPSTREAM_UNAVAILABLE",
+        "INVALID_TURN_CONTEXT",
+        "TASK_NOT_FOUND",
+        "APPROVAL_EXPIRED",
+        "UNSUPPORTED_CAPABILITY",
+        "BRIDGE_DISCONNECTED",
+        "PROTOCOL_ERROR",
+        "INTERNAL_ERROR"
+      ]
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "retryable": { "type": "boolean" },
+    "retry_after_ms": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "upstream_status": {
+      "type": ["integer", "null"],
+      "minimum": 100,
+      "maximum": 599
+    }
+  },
+  "additionalProperties": false
+}

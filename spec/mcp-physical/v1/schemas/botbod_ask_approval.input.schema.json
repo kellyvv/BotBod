@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/mcp-physical/v1/schemas/botbod_ask_approval.input.schema.json",
+  "title": "botbod_ask_approval 入参契约",
+  "description": "向实体硬件发起敏感操作物理确认请求（需 physical:approve 作用域）。",
+  "type": "object",
+  "required": ["action", "title", "summary", "risk_level"],
+  "properties": {
+    "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "action": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "title": { "type": "string", "minLength": 1, "maxLength": 96 },
+    "summary": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "risk_level": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+    "timeout_seconds": { "type": "integer", "minimum": 5, "maximum": 300 },
+    "options": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 191 }
+    }
+  },
+  "additionalProperties": false
+}

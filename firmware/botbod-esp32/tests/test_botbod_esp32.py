@@ -1,0 +1,1037 @@
+"""BotBod 纯自主 ESP32 原生固件配置红线、零外部寄生、安全防线与主机侧 C11+ASan/UBSan 回归测试。"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+ESP32_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = ESP32_DIR.parents[1]
+ASSETS_DIST = REPO_ROOT / "firmware" / "assets" / "dist"
+
+
+def test_botbod_esp32_zero_external_wrapper_or_muse_dependency() -> None:
+    """确认原生固件零 MUSE 源码引用、零 --wrap 链接器劫持、零外部子模块依赖。"""
+    source_files = [
+        p
+        for p in ESP32_DIR.rglob("*")
+        if p.is_file()
+        and p.suffix in {".c", ".h", ".txt", ".cmake", ".yml", ".csv", ".defaults", ".sh", ".md"}
+        and "build" not in p.parts
+        and "managed_components" not in p.parts
+    ]
+    assert len(source_files) >= 14
+    for path in source_files:
+        text = path.read_text(encoding="utf-8")
+        lower = text.lower()
+        assert "muse-gadget-sdk" not in lower, f"发现上游子模块引用: {path}"
+        assert "--wrap=" not in lower, f"原生工程禁止使用链接器 --wrap 劫持: {path}"
+        assert "meta-muse" not in lower, f"发现旧适配器硬编码: {path}"
+
+
+def test_botbod_esp32_partitions_and_sdkconfig_safety_baseline() -> None:
+    """核验 32 MB 分区表严守 0x11000..0x1D000 NVS 保护红线、OTA 防回滚、禁重定向与思源黑体配置。"""
+    parts = (ESP32_DIR / "partitions.csv").read_text(encoding="utf-8")
+    assert "0x11000" in parts and "0xC000" in parts
+    assert "0x1D000" in parts and "otadata" in parts
+    assert "0x20000" in parts and "ota_0" in parts and "ota_1" in parts
+    assert "bb_media" in parts and "0xC20000" in parts, "必须存在 0xC20000 只读 3D 媒体分区"
+
+    sdk = (ESP32_DIR / "sdkconfig.defaults").read_text(encoding="utf-8")
+    assert 'CONFIG_IDF_TARGET="esp32s3"' in sdk
+    assert "CONFIG_PARTITION_TABLE_OFFSET=0x10000" in sdk
+    assert "CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y" in sdk
+    assert "CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y" in sdk, "mbedTLS 动态内存必须卸载至外部 PSRAM"
+    assert "CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8" in sdk
+    assert "CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8" in sdk
+    assert "CONFIG_ESP_TLS_INSECURE=n" in sdk
+    assert "CONFIG_LV_FONT_SOURCE_HAN_SANS_SC_16_CJK=n" in sdk
+    assert "CONFIG_LV_FONT_MONTSERRAT_14=n" in sdk
+    assert (ESP32_DIR / "main" / "botbod_font_zh.c").is_file(), "必须内嵌完整零缺字开源中文点阵字库"
+    # 校验 18/22 px 字库覆盖常见高危审批/运维/金融高频样本且 0 缺字
+    font_gen_src = (ESP32_DIR / "scripts" / "gen_ui_fonts.py").read_text(encoding="utf-8")
+    for ch in "删除生产数据库命令重启服务银行转账购买订单项目仓库":
+        assert ch in font_gen_src, f"高危审批高频汉字缺失: {ch}"
+    assert "# CONFIG_BOTBOD_WAKEWORD_ENABLE is not set" in sdk
+
+    net_src = (ESP32_DIR / "main" / "botbod_net_bbp.c").read_text(encoding="utf-8")
+    assert ".disable_auto_redirect = true" in net_src, "携带认证头的配网请求必须显式禁止自动重定向"
+    assert "/device_token/refresh" in net_src, "固件必须支持到期前自动刷新访问令牌"
+    assert "s_audio_seq++" in net_src and "uint32_t seq_now = s_audio_seq++;" in net_src
+    assert "send_bot_list_request()" in net_src, "连上中枢后须发起 bot.list 同步智能体"
+    assert "WEBSOCKET_EVENT_ERROR" in net_src and "s_force_token_refresh" in net_src
+    assert ".buffer_size = BOTBOD_WS_CLIENT_BUF_SIZE" in net_src, (
+        "WS 客户端必须显式放大缓冲避免 1024 B 截断"
+    )
+    assert ".task_stack = BOTBOD_WS_CLIENT_TASK_STACK" in net_src, (
+        "WS 客户端任务栈必须显式配置避免默认 4 KB 栈溢出"
+    )
+    assert "botbod_ws_reasm_feed(" in net_src and "botbod_ws_reasm_reset(" in net_src
+    assert "s_ws_reasm_buf = heap_caps_calloc(" in net_src and "MALLOC_CAP_SPIRAM" in net_src
+    assert "s_cached_hub_url" in net_src, "UI 线程读取中枢地址须走内存缓存避免跨栈碰 NVS"
+    assert 'xTaskCreate(activate_and_connect_task, "bb_net_bbp"' in net_src, (
+        "写 NVS 的网络任务必须使用内部 DRAM 栈避免 SPI Flash 关缓存断言宕机"
+    )
+    assert "esp_timer_start_once" in net_src, "重启指令必须异步延迟执行以免截断 @reboot ok 回执"
+    assert "botbod_board_audio_write_rate(" in net_src, "下行 PCM 播放必须按帧头采样率适配"
+
+    console_src = (ESP32_DIR / "main" / "botbod_serial_console.c").read_text(encoding="utf-8")
+    assert 'xTaskCreate(console_task, "bb_console"' in console_src, (
+        "写 NVS 的串口配网任务必须使用内部 DRAM 栈避免 SPI Flash 关缓存断言宕机"
+    )
+    assert "MALLOC_CAP_SPIRAM" not in console_src, "串口控制台任务栈严禁分配在外部 PSRAM"
+
+    main_src = (ESP32_DIR / "main" / "app_main.c").read_text(encoding="utf-8")
+    assert "esp_ota_mark_app_valid_cancel_rollback()" in main_src
+    assert '"Approved via Button"' in main_src and '"Denied via Button"' in main_src
+    assert "botbod_ui_set_lang_en(" in main_src, "语言设置须同步至 UI 核心双语状态"
+    assert "s_ui_expired_buf = heap_caps_calloc(" in main_src, "UI 任务审批数组须移出栈放 PSRAM"
+
+    ui_core_src = (
+        ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_ui_core.c"
+    ).read_text(encoding="utf-8")
+    assert '"Switched: %s"' in ui_core_src
+    assert '"Approve [BOOT]"' in ui_core_src and '"Deny [PWR]"' in ui_core_src
+
+    menu_src = (ESP32_DIR / "main" / "botbod_ui_menu.c").read_text(encoding="utf-8")
+    assert "atomic_load(&s_on_home_page)" in menu_src, "主页判定须用原子变量禁止锁外调 LVGL"
+    assert "rebuild_bot_buttons_locked()" in menu_src, "智能体按钮须随 bot.list 动态重建"
+    for en_phrase in (
+        "Avatar: Starling 466P HD",
+        "Avatar: BotBod Pixel",
+        "Rebooting device...",
+        "Tap Again to Reboot",
+        "Pairing credentials cleared",
+        "Tap Again to Reset",
+        "Action Approved",
+        "Action Denied",
+    ):
+        assert en_phrase in menu_src, f"英文模式缺少对应双语交互文案: {en_phrase}"
+
+    board_src = (ESP32_DIR / "main" / "board_waveshare_s3_175c.c").read_text(encoding="utf-8")
+    assert "bsp_audio_init(&i2s_16k_cfg)" in board_src, "板级初始化必须显式按 16 kHz 初始化 I2S"
+    assert "probe_i2c_and_pmu_readonly" not in board_src, "正式固件源码中不得残留临时 I2C/PMU 探针"
+    assert "lv_flush_finish_cb" not in board_src, "正式固件源码中不得残留临时刷屏调试计数回调"
+
+    softap_src = (ESP32_DIR / "main" / "botbod_softap_mdns.c").read_text(encoding="utf-8")
+    assert "WIFI_MODE_APSTA" in softap_src and "BotBod-Setup-" in softap_src
+    assert "botbod_mdns_build_query(" in softap_src and "botbod_mdns_parse_response(" in softap_src
+    assert "botbod_portal_apply_form(" in softap_src and "botbod_portal_wipe_form(" in softap_src
+    assert "MALLOC_CAP_SPIRAM" not in softap_src, "写 NVS 的配网 HTTP 门户任务栈禁止分配在 PSRAM"
+    assert "hcfg.stack_size = 6144;" in softap_src, (
+        "配网 HTTP 门户须保留 6144 B 内部栈防止 NVS/Wi-Fi 回调溢出"
+    )
+    assert "s_softap_mutex" in softap_src and "s_pending_auto_stop" in softap_src, (
+        "SoftAP 启停与自动关停必须加互斥锁并从短栈 esp_timer 回调卸载至网络任务执行"
+    )
+    assert "botbod_softap_poll_auto_stop();" in net_src, (
+        "网络任务循环须轮询消费 SoftAP 延迟关停标记"
+    )
+
+
+def test_botbod_esp32_host_c11_harness_with_sanitizers(tmp_path: Path) -> None:
+    """主机侧以 C11 + ASan/UBSan 编译运行核心测试桩，验证设置、BBHD01、mDNS、SoftAP 与并发安全。"""
+    import sys
+
+    hub_src = str(REPO_ROOT / "hub" / "src")
+    if hub_src not in sys.path:
+        sys.path.insert(0, hub_src)
+    from botbod_hub.network.mdns import build_mdns_response_packet
+
+    mdns_pkt_file = tmp_path / "hub_mdns_resp.bin"
+    mdns_pkt_file.write_bytes(
+        build_mdns_response_packet(
+            hostname="botbod.local",
+            ipv4="192.168.50.88",
+            port=8088,
+        )
+    )
+
+    exe = tmp_path / "host_esp32_harness"
+    cmd = [
+        "cc",
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fsanitize=address,undefined",
+        "-fno-omit-frame-pointer",
+        f"-I{ESP32_DIR / 'components' / 'botbod_bbhd' / 'include'}",
+        f"-I{ESP32_DIR / 'components' / 'botbod_core' / 'include'}",
+        str(ESP32_DIR / "tests" / "host_esp32_harness.c"),
+        str(ESP32_DIR / "components" / "botbod_bbhd" / "src" / "botbod_bbhd_engine.c"),
+        str(ESP32_DIR / "components" / "botbod_bbhd" / "src" / "botbod_bbpix.c"),
+        str(ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_mdns_core.c"),
+        str(ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_portal_core.c"),
+        str(ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_prov_core.c"),
+        str(ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_ui_core.c"),
+        str(ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_ws_reasm.c"),
+        "-lm",
+        "-lpthread",
+        "-o",
+        str(exe),
+    ]
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+    run_proc = subprocess.run(
+        [
+            str(exe),
+            str(ASSETS_DIST / "botbod_idle.bbpix"),
+            str(ASSETS_DIST / "starling_fluff_466.bbhd"),
+            str(ASSETS_DIST / "starling_fluff_466_jpg.bbhd"),
+            str(mdns_pkt_file),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "PASS: botbod-esp32 host C99 harness" in run_proc.stdout
+
+
+def test_botbod_bbdv_codec_c11_sanitizers(tmp_path: Path) -> None:
+    """主机侧以 C11 + ASan/UBSan 实测 BBDV01 差分流编解码器正反例与越界防御。"""
+    import sys
+
+    avatar3d_dir = str(REPO_ROOT / "firmware" / "assets" / "avatar3d")
+    if avatar3d_dir not in sys.path:
+        sys.path.insert(0, avatar3d_dir)
+    import numpy as np
+    import pack_bbdv
+    from PIL import Image
+
+    # 1. 构造 3 帧 466x466 合成 3D 测试序列（含纯黑底、发光球体位移、重复色块与局部渐变）
+    frames_root = tmp_path / "frames"
+    idle_dir = frames_root / "idle"
+    idle_dir.mkdir(parents=True)
+    circle_mask = pack_bbdv._build_circle_mask(466, 466)
+    expected_rgb565: list[bytes] = []
+    encoded_frames: list[dict[str, object]] = []
+    ref_2d = None
+    for idx in range(3):
+        arr = np.zeros((466, 466, 3), dtype=np.uint8)
+        cx, cy = 233 + idx * 12, 233 - idx * 6
+        yy, xx = np.ogrid[:466, :466]
+        mask = (xx - cx) ** 2 + (yy - cy) ** 2 <= 96**2
+        arr[mask, 0] = 60 + idx * 30
+        arr[mask, 1] = 180
+        arr[mask, 2] = 240
+        # 制造 1 条连续同色带与 1 条高对比斜纹，同时覆盖 RUN 与 LIT 操作码
+        arr[200:212, 160 + idx * 4 : 300 + idx * 4] = (255, 209, 102)
+        for k in range(32):
+            arr[240 + k, 180 + k] = ((k * 7) & 0xFF, 200, 120)
+        png_path = idle_dir / f"frame_{idx:04d}.png"
+        Image.fromarray(arr, mode="RGB").save(png_path)
+        u16_2d = pack_bbdv.png_to_rgb565_u16(
+            png_path, edge=466, circle_mask=circle_mask, black_floor=6
+        )
+        expected_rgb565.append(u16_2d.tobytes())
+        is_key = idx == 0
+        payload, dirty = pack_bbdv.encode_bbdv_frame(u16_2d, None if is_key else ref_2d)
+        encoded_frames.append(
+            {
+                "payload": payload,
+                "dirty": dirty,
+                "flags": pack_bbdv.BBDV_FRAME_KEYFRAME if is_key else 0,
+            }
+        )
+        ref_2d = u16_2d
+
+    # 追加无缝闭环尾帧（F_2 -> F_0 差分帧），验证回绕续解第 1 帧免重解关键帧且零像素误差
+    f0_2d = np.frombuffer(expected_rgb565[0], dtype=np.uint16).reshape((466, 466))
+    wrap_payload, wrap_dirty = pack_bbdv.encode_bbdv_frame(f0_2d, ref_2d)
+    encoded_frames.append(
+        {
+            "payload": wrap_payload,
+            "dirty": wrap_dirty,
+            "flags": 0,
+        }
+    )
+
+    pack_bytes = pack_bbdv.build_bbdv_pack_bytes(
+        pack_id="bod-test-3d",
+        width=466,
+        height=466,
+        fps=60,
+        clips=[
+            {
+                "state_id": 0,
+                "flags": pack_bbdv.BBDV_CLIP_LOOP | pack_bbdv.BBDV_CLIP_SEAMLESS_LOOP,
+                "start_frame": 0,
+                "frame_count": 4,
+            }
+        ],
+        frames=encoded_frames,
+    )
+    bbdv_path = tmp_path / "synth_466.bbdv"
+    bbdv_path.write_bytes(pack_bytes)
+    ref_path = tmp_path / "expected_frames.bin"
+    ref_path.write_bytes(b"".join(expected_rgb565))
+
+    # 2. 编译 C11 + ASan/UBSan 专用正反例测试驱动，逐像素比对并注入 7 类畸形流
+    harness_c = tmp_path / "test_bbdv_c11.c"
+    harness_c.write_text(
+        r"""
+#include "botbod_bbdv.h"
+#include "botbod_bbhd_engine.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    const uint8_t *buf;
+    size_t len;
+} mem_src_t;
+
+static bool mem_read_cb(uint32_t off, void *dst, size_t len, void *ctx) {
+    const mem_src_t *s = (const mem_src_t *)ctx;
+    if ((size_t)off > s->len || len > s->len - (size_t)off) return false;
+    memcpy(dst, s->buf + off, len);
+    return true;
+}
+
+static uint8_t *load_file(const char *path, size_t *out_len) {
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL);
+    fseek(fp, 0, SEEK_END);
+    long n = ftell(fp);
+    assert(n > 0);
+    fseek(fp, 0, SEEK_SET);
+    uint8_t *buf = (uint8_t *)malloc((size_t)n);
+    assert(buf != NULL);
+    assert(fread(buf, 1, (size_t)n, fp) == (size_t)n);
+    fclose(fp);
+    *out_len = (size_t)n;
+    return buf;
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 3);
+    size_t pack_sz = 0, ref_sz = 0;
+    uint8_t *pack = load_file(argv[1], &pack_sz);
+    uint8_t *ref = load_file(argv[2], &ref_sz);
+
+    mem_src_t src = {pack, pack_sz};
+    botbod_bbdv_header_t hdr;
+    botbod_bbdv_frame_desc_t frames[16];
+    assert(botbod_bbdv_open(mem_read_cb, &src, pack_sz, &hdr, frames, 16));
+    assert(hdr.width == 466u && hdr.height == 466u && hdr.frame_count == 4u);
+    assert(strcmp(hdr.pack_id, "bod-test-3d") == 0);
+    const botbod_bbdv_clip_desc_t *clip = botbod_bbdv_find_clip(&hdr, 0u);
+    assert(clip != NULL && clip->frame_count == 4u);
+    assert((clip->flags & BOTBOD_BBDV_CLIP_SEAMLESS_LOOP) != 0u);
+
+    const size_t fb_bytes = 466u * 466u * 2u;
+    assert(ref_sz == fb_bytes * 3u);
+    uint16_t *fb = (uint16_t *)calloc(466u * 466u, sizeof(uint16_t));
+    assert(fb != NULL);
+    for (uint32_t i = 0; i < 3u; ++i) {
+        const botbod_bbdv_frame_desc_t *fd = &frames[i];
+        bool is_key = (fd->flags & BOTBOD_BBDV_FRAME_KEYFRAME) != 0u;
+        assert(botbod_bbdv_decode_frame(pack + fd->data_offset, fd->data_bytes,
+                                        is_key, true, fd->data_crc32,
+                                        fb, 466u, 466u));
+        assert(memcmp(fb, ref + (size_t)i * fb_bytes, fb_bytes) == 0);
+    }
+    /* 解码无缝闭环尾帧（第 3 帧）必须精确还原第 0 帧，随后跳过第 0 帧直接续解第 1 帧必须 0 误差 */
+    assert((frames[3].flags & BOTBOD_BBDV_FRAME_KEYFRAME) == 0u);
+    assert(botbod_bbdv_decode_frame(pack + frames[3].data_offset, frames[3].data_bytes,
+                                    false, true, frames[3].data_crc32,
+                                    fb, 466u, 466u));
+    assert(memcmp(fb, ref, fb_bytes) == 0);
+    assert(botbod_bbdv_decode_frame(pack + frames[1].data_offset, frames[1].data_bytes,
+                                    false, true, frames[1].data_crc32,
+                                    fb, 466u, 466u));
+    assert(memcmp(fb, ref + fb_bytes, fb_bytes) == 0);
+
+    /* 反例 1：破坏魔数 */
+    uint8_t *bad = (uint8_t *)malloc(pack_sz);
+    memcpy(bad, pack, pack_sz);
+    bad[0] = 'X';
+    mem_src_t bad_src = {bad, pack_sz};
+    assert(!botbod_bbdv_open(mem_read_cb, &bad_src, pack_sz, &hdr, frames, 16));
+
+    /* 反例 2：篡改头部宽高（破坏头 CRC） */
+    memcpy(bad, pack, pack_sz);
+    bad[12] ^= 0x55u;
+    assert(!botbod_bbdv_open(mem_read_cb, &bad_src, pack_sz, &hdr, frames, 16));
+
+    /* 反例 3：篡改索引表载荷（触发 table_crc32 拦截） */
+    memcpy(bad, pack, pack_sz);
+    bad[hdr.frame_table_offset + 4] ^= 0x01u;
+    assert(!botbod_bbdv_open(mem_read_cb, &bad_src, pack_sz, &hdr, frames, 16));
+
+    /* 反例 4：截断流源尺寸 */
+    mem_src_t short_src = {pack, pack_sz - 10u};
+    assert(!botbod_bbdv_open(mem_read_cb, &short_src, pack_sz - 10u, &hdr, frames, 16));
+
+    /* 反例 5：篡改帧载荷触发 payload CRC32 拦截 */
+    const botbod_bbdv_frame_desc_t *fd0 = &frames[0];
+    assert(!botbod_bbdv_decode_frame(pack + fd0->data_offset, fd0->data_bytes,
+                                     true, true, fd0->data_crc32 ^ 1u,
+                                     fb, 466u, 466u));
+
+    /* 反例 6：截断的 LIT 操作码（0xC0|39 声明 40 像素需 80 B 但后继仅 3 B） */
+    uint8_t trunc_lit[4] = {0xC0u | 39u, 0x11u, 0x22u, 0x33u};
+    assert(!botbod_bbdv_decode_frame(trunc_lit, sizeof(trunc_lit),
+                                     false, false, 0u, fb, 466u, 466u));
+
+    /* 反例 7：超屏像素溢出（0xFF EXT_SKIP 跳 65535 * 4 次超出 466*466=217156） */
+    uint8_t overflow_skip[12] = {
+        0xFFu, 0xFFu, 0xFFu,
+        0xFFu, 0xFFu, 0xFFu,
+        0xFFu, 0xFFu, 0xFFu,
+        0xFFu, 0xFFu, 0xFFu,
+    };
+    assert(!botbod_bbdv_decode_frame(overflow_skip, sizeof(overflow_skip),
+                                     true, false, 0u, fb, 466u, 466u));
+
+    /* 反例 8：out_frames == NULL 时也须校验剪辑首帧含 KEYFRAME（重算双 CRC） */
+    assert(botbod_bbdv_open(mem_read_cb, &src, pack_sz, &hdr, NULL, 0u));
+    memcpy(bad, pack, pack_sz);
+    /* 清除第 0 帧 flags 字段（帧描述符偏移 +12）的 KEYFRAME 位 */
+    size_t f0_flags_off = (size_t)hdr.frame_table_offset + 12u;
+    bad[f0_flags_off] &= (uint8_t)(~BOTBOD_BBDV_FRAME_KEYFRAME);
+    uint32_t new_tcrc = botbod_bbhd_crc32(bad + BOTBOD_BBDV_HEADER_BYTES,
+                                          (size_t)hdr.data_offset - BOTBOD_BBDV_HEADER_BYTES);
+    bad[36] = (uint8_t)(new_tcrc & 0xFFu);
+    bad[37] = (uint8_t)((new_tcrc >> 8) & 0xFFu);
+    bad[38] = (uint8_t)((new_tcrc >> 16) & 0xFFu);
+    bad[39] = (uint8_t)((new_tcrc >> 24) & 0xFFu);
+    uint32_t new_hcrc = botbod_bbhd_crc32(bad, 60u);
+    bad[60] = (uint8_t)(new_hcrc & 0xFFu);
+    bad[61] = (uint8_t)((new_hcrc >> 8) & 0xFFu);
+    bad[62] = (uint8_t)((new_hcrc >> 16) & 0xFFu);
+    bad[63] = (uint8_t)((new_hcrc >> 24) & 0xFFu);
+    assert(!botbod_bbdv_open(mem_read_cb, &bad_src, pack_sz, &hdr, NULL, 0u));
+    assert(!botbod_bbdv_open(mem_read_cb, &bad_src, pack_sz, &hdr, frames, 16u));
+
+    free(bad);
+    free(fb);
+    free(pack);
+    free(ref);
+    printf("PASS: BBDV01 C11 codec positive & negative tests\n");
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    exe = tmp_path / "test_bbdv_c11"
+    subprocess.run(
+        [
+            "cc",
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            f"-I{ESP32_DIR / 'components' / 'botbod_bbhd' / 'include'}",
+            str(harness_c),
+            str(ESP32_DIR / "components" / "botbod_bbhd" / "src" / "botbod_bbdv.c"),
+            str(ESP32_DIR / "components" / "botbod_bbhd" / "src" / "botbod_bbhd_engine.c"),
+            "-lm",
+            "-o",
+            str(exe),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    proc = subprocess.run(
+        [str(exe), str(bbdv_path), str(ref_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "PASS: BBDV01 C11 codec" in proc.stdout
+
+
+def test_bbdv01_three_stage_clip_bc1_roundtrip_and_negative_bounds(tmp_path: Path) -> None:
+    """验证 BBDV01 三段式剪辑 BC1 打包、同源 C11 闭环/Outro 往返与非法边界拒收。"""
+    import importlib.util
+    import json
+    import struct
+    import zlib
+
+    import numpy as np
+    import pytest
+    from PIL import Image
+
+    pack_mod_path = REPO_ROOT / "firmware" / "assets" / "avatar3d" / "pack_bbdv.py"
+    spec = importlib.util.spec_from_file_location("pack_bbdv_3stage", pack_mod_path)
+    assert spec and spec.loader
+    pack_bbdv = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pack_bbdv)
+
+    frames_root = tmp_path / "frames_3stage"
+    yy, xx = np.ogrid[:466, :466]
+
+    def _save_ball(path: Path, dx: int, dy: int, r_col: int, g_col: int, b_col: int) -> None:
+        arr = np.zeros((466, 466, 3), dtype=np.uint8)
+        cx, cy = 233 + dx, 233 + dy
+        mask = (xx - cx) ** 2 + (yy - cy) ** 2 <= 88**2
+        arr[mask, 0] = r_col
+        arr[mask, 1] = g_col
+        arr[mask, 2] = b_col
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(arr, mode="RGB").save(path)
+
+    # 构造全部 6 个剪辑目录，其中 waking 采用三段式（Intro=2, Loop=4, Outro=2）
+    for _sid, cname, _is_loop in pack_bbdv.CLIP_ORDER:
+        cdir = frames_root / cname
+        if cname == "waking":
+            # 0..1 Intro, 2..5 Loop, 6..7 Outro
+            coords = [
+                (0, 0), (6, -3),
+                (12, -6), (18, -2), (14, 6), (8, 2),
+                (6, -3), (0, 0),
+            ]
+            for idx, (dx, dy) in enumerate(coords):
+                _save_ball(cdir / f"frame_{idx:04d}.png", dx, dy, 90 + idx * 14, 210, 245)
+        else:
+            for idx in range(3):
+                _save_ball(cdir / f"frame_{idx:04d}.png", idx * 4, 0, 120, 180 + idx * 15, 240)
+
+    (frames_root / "clips_meta.json").write_text(
+        json.dumps(
+            {
+                "clips": {
+                    "waking": {
+                        "total_frames": 8,
+                        "intro_frames": 2,
+                        "loop_frames": 4,
+                        "outro_frames": 2,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_bbdv = tmp_path / "three_stage_test.bbdv"
+    rep = pack_bbdv.pack_frames_dir(
+        frames_root,
+        out_bbdv,
+        pack_id="starling-fluff",
+        edge=466,
+        fps=60,
+        codec="bc1",
+        bc1_rmse=2.8,
+        idle_pose_axis=True,
+        smooth_loop_tail=2,
+        verify_c=True,
+    )
+    assert rep["c_verified"]["three_stage_clips_verified"] == 1
+    waking_clip = next(c for c in rep["clips"] if c["name"] == "waking")
+    assert (waking_clip["flags"] & pack_bbdv.BBDV_CLIP_THREE_STAGE) != 0
+    assert waking_clip["loop_start_rel"] == 2
+    assert waking_clip["loop_end_rel"] == 6
+    assert waking_clip["frame_count"] == 9  # 2 intro + 4 loop + 1 wrap + 2 outro
+
+    # 反例：篡改 loop_end_rel >= frame_count - 1（缺少 Outro）并重算双 CRC，C11 须拒收
+    raw = bytearray(out_bbdv.read_bytes())
+    waking_idx = next(i for i, c in enumerate(rep["clips"]) if c["name"] == "waking")
+    clip_off = pack_bbdv.BBDV_HEADER_BYTES + waking_idx * pack_bbdv.BBDV_CLIP_DESC_BYTES
+    # 将 loop_end_rel 篡改为 frame_count - 1 = 8，使 loop_end_rel + 1 >= frame_count
+    struct.pack_into("<HH", raw, clip_off + 12, 2, 8)
+    data_off = struct.unpack_from("<I", raw, 32)[0]
+    new_tcrc = zlib.crc32(raw[pack_bbdv.BBDV_HEADER_BYTES : data_off]) & 0xFFFFFFFF
+    struct.pack_into("<I", raw, 36, new_tcrc)
+    new_hcrc = zlib.crc32(raw[:60]) & 0xFFFFFFFF
+    struct.pack_into("<I", raw, 60, new_hcrc)
+
+    bad_path = tmp_path / "bad_three_stage.bbdv"
+    bad_path.write_bytes(bytes(raw))
+    with pytest.raises(pack_bbdv.BbdvValidationError) as exc:
+        pack_bbdv.verify_bbdv_with_c_decoder(bytes(raw), [], tmp_path / "c_neg_build")
+    assert exc.value.reason == "c_open_failed"
+
+
+def test_bbdv01_bc1_static_dedup_and_mmu_hot_intro(tmp_path: Path) -> None:
+    """验证 BC1 静止块零冗余跳过、跨剪辑相同首帧内容去重与硬件 MMU 热点前置排布。"""
+    import importlib.util
+    import struct
+
+    import numpy as np
+    from PIL import Image
+
+    pack_mod_path = REPO_ROOT / "firmware" / "assets" / "avatar3d" / "pack_bbdv.py"
+    spec = importlib.util.spec_from_file_location("pack_bbdv_mmu_hot", pack_mod_path)
+    assert spec and spec.loader
+    pack_bbdv = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pack_bbdv)
+
+    frames_root = tmp_path / "frames_mmu_hot"
+    yy, xx = np.ogrid[:128, :128]
+    # 构造带有渐变毛绒纹理的固定基准图（确保 BC1 存在固有量化误差以实测静止块不误重编）
+    base = np.zeros((128, 128, 3), dtype=np.uint8)
+    mask = (xx - 64) ** 2 + (yy - 64) ** 2 <= 44**2
+    base[:, :, 0] = np.where(mask, (90 + (xx * 3 + yy * 2) % 130).astype(np.uint8), 0)
+    base[:, :, 1] = np.where(mask, (70 + (xx * 5 + yy) % 120).astype(np.uint8), 0)
+    base[:, :, 2] = np.where(mask, (60 + (xx + yy * 4) % 110).astype(np.uint8), 0)
+
+    def _save_arr(path: Path, arr: np.ndarray) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(arr, mode="RGB").save(path)
+
+    for _sid, cname, _is_loop in pack_bbdv.CLIP_ORDER:
+        cdir = frames_root / cname
+        # 第 0 帧全态共享同一基准图（测试去重）；第 1 帧在 idle_blink/waking 完全静止或微动
+        _save_arr(cdir / "frame_0000.png", base)
+        for idx in range(1, 4):
+            arr = base.copy()
+            if cname != "idle":
+                shift = idx * 4
+                arr[50:66, 50 + shift : 66 + shift, 0] = 240
+            _save_arr(cdir / f"frame_{idx:04d}.png", arr)
+    # 额外添加 idle_blink，其中第 1 帧与第 0 帧 100% 静止相同
+    bdir = frames_root / "idle_blink"
+    _save_arr(bdir / "frame_0000.png", base)
+    _save_arr(bdir / "frame_0001.png", base)
+    closed = base.copy()
+    closed[54:62, 46:82, :] = 35
+    _save_arr(bdir / "frame_0002.png", closed)
+    _save_arr(bdir / "frame_0003.png", base)
+
+    out_bbdv = tmp_path / "mmu_hot_test.bbdv"
+    rep = pack_bbdv.pack_frames_dir(
+        frames_root,
+        out_bbdv,
+        pack_id="starling-fluff",
+        edge=128,
+        fps=60,
+        codec="bc1",
+        bc1_rmse=3.4,
+        idle_pose_axis=True,
+        mmu_hot_intro=2,
+        verify_c=True,
+    )
+    assert rep["dedup_saved_bytes"] > 0
+    assert rep["c_verified"]["verified_frames"] == rep["frame_count"]
+
+    raw = out_bbdv.read_bytes()
+    ft_off = pack_bbdv.BBDV_HEADER_BYTES + len(rep["clips"]) * pack_bbdv.BBDV_CLIP_DESC_BYTES
+    blink_clip = next(c for c in rep["clips"] if c["name"] == "idle_blink")
+    blink_f1_off, blink_f1_len = struct.unpack_from(
+        "<II", raw, ft_off + (blink_clip["start_frame"] + 1) * pack_bbdv.BBDV_FRAME_DESC_BYTES
+    )
+    # 与首帧完全静止相同的第 1 帧必须纯 SKIP（仅需几字节，绝不误重编数 KB）
+    assert blink_f1_len <= 16 and blink_f1_off > 0
+
+    # 验证 mmu_hot_intro=2 生效：working 起势第 1 帧的物理偏移应早于 waking 第 3 帧（非热区帧）
+    waking_clip = next(c for c in rep["clips"] if c["name"] == "waking")
+    working_clip = next(c for c in rep["clips"] if c["name"] == "working")
+    waking_f3_off, _ = struct.unpack_from(
+        "<II", raw, ft_off + (waking_clip["start_frame"] + 3) * pack_bbdv.BBDV_FRAME_DESC_BYTES
+    )
+    working_f1_off, _ = struct.unpack_from(
+        "<II", raw, ft_off + (working_clip["start_frame"] + 1) * pack_bbdv.BBDV_FRAME_DESC_BYTES
+    )
+    assert working_f1_off < waking_f3_off
+
+
+def test_bbdv01_24_slots_expanded_and_legacy_compat(tmp_path: Path) -> None:
+    """验证 BBDV01 扩容至 24 槽位、16 组活体包打包/C11精确查找、工作子动作去重与超限拒收。"""
+    import importlib.util
+    import json
+
+    import numpy as np
+    import pytest
+    from PIL import Image
+
+    pack_mod_path = REPO_ROOT / "firmware" / "assets" / "avatar3d" / "pack_bbdv.py"
+    spec = importlib.util.spec_from_file_location("pack_bbdv_24", pack_mod_path)
+    assert spec and spec.loader
+    pack_bbdv = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pack_bbdv)
+
+    frames_root = tmp_path / "frames_16"
+    yy, xx = np.ogrid[:96, :96]
+
+    def _make_img(r_val: int, g_val: int, b_val: int, dx: int = 0) -> np.ndarray:
+        arr = np.zeros((96, 96, 3), dtype=np.uint8)
+        m = (xx - (48 + dx)) ** 2 + (yy - 48) ** 2 <= 28**2
+        arr[m, 0] = r_val
+        arr[m, 1] = g_val
+        arr[m, 2] = b_val
+        return arr
+
+    idle_hub = _make_img(220, 200, 180, 0)
+    work_hub = _make_img(150, 210, 235, 0)
+
+    def _save(p: Path, arr: np.ndarray) -> None:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(arr, mode="RGB").save(p)
+
+    # 1. 构建 16 组活体剪辑（0..15），其中 working 为三段式且 work_coffee/work_ponder 共享 work_hub
+    all_names = [name for _, name, _ in pack_bbdv.CLIP_ORDER] + ["idle_blink"] + [
+        name for _, name, _ in pack_bbdv.EXTENDED_CLIP_ORDER
+    ]
+    for idx_c, cname in enumerate(all_names):
+        cdir = frames_root / cname
+        if cname == "working":
+            seq = [
+                idle_hub,
+                _make_img(180, 205, 210, 2),
+                work_hub,
+                _make_img(150, 210, 235, 4),
+                _make_img(150, 210, 235, -4),
+                work_hub,
+                _make_img(180, 205, 210, -2),
+                idle_hub,
+            ]
+            for fi, arr in enumerate(seq):
+                _save(cdir / f"frame_{fi:04d}.png", arr)
+        elif cname in ("work_coffee", "work_ponder"):
+            _save(cdir / "frame_0000.png", work_hub)
+            dx_w = 3 if cname == "work_coffee" else -3
+            _save(cdir / "frame_0001.png", _make_img(160, 220, 240, dx_w))
+            _save(cdir / "frame_0002.png", work_hub)
+        else:
+            _save(cdir / "frame_0000.png", idle_hub)
+            b_val = 170 + (idx_c * 5) % 60
+            _save(cdir / "frame_0001.png", _make_img(220, 190, b_val, (idx_c % 5) - 2))
+            _save(cdir / "frame_0002.png", idle_hub)
+
+    (frames_root / "clips_meta.json").write_text(
+        json.dumps(
+            {
+                "clips": {
+                    "working": {
+                        "state_id": 2,
+                        "is_loop": True,
+                        "intro_frames": 2,
+                        "loop_frames": 4,
+                        "outro_frames": 2,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_bbdv = tmp_path / "life16.bbdv"
+    rep = pack_bbdv.pack_frames_dir(
+        frames_root,
+        out_bbdv,
+        pack_id="life-sprite-16",
+        edge=96,
+        fps=60,
+        codec="bc1",
+        bc1_rmse=2.8,
+        mmu_hot_intro=2,
+        verify_c=True,
+    )
+    assert rep["clip_count"] == 16
+    assert rep["c_verified"]["verified_frames"] == rep["frame_count"]
+    assert rep["c_verified"]["three_stage_clips_verified"] == 1
+    assert rep["dedup_saved_bytes"] > 0
+
+    # 2. 验证精确查找与满 24 槽位上限/25 槽位越界拦截（C11 + ASan/UBSan）
+    harness_c = tmp_path / "test_bbdv_24.c"
+    harness_c.write_text(
+        r"""
+#include "botbod_bbdv.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { const uint8_t *buf; size_t len; } mem_t;
+static bool rcb(uint32_t off, void *dst, size_t len, void *ctx) {
+    const mem_t *m = (const mem_t *)ctx;
+    if ((size_t)off > m->len || len > m->len - (size_t)off) return false;
+    memcpy(dst, m->buf + off, len);
+    return true;
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    FILE *fp = fopen(argv[1], "rb");
+    assert(fp);
+    fseek(fp, 0, SEEK_END);
+    long n = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    uint8_t *buf = (uint8_t *)malloc((size_t)n);
+    assert(buf && fread(buf, 1, (size_t)n, fp) == (size_t)n);
+    fclose(fp);
+
+    mem_t src = {buf, (size_t)n};
+    botbod_bbdv_header_t hdr;
+    botbod_bbdv_frame_desc_t *fdescs = (botbod_bbdv_frame_desc_t *)calloc(256, sizeof(*fdescs));
+    assert(botbod_bbdv_open(rcb, &src, (size_t)n, &hdr, fdescs, 256));
+    assert(hdr.clip_count == 16u);
+    for (uint16_t sid = 0u; sid < 16u; ++sid) {
+        const botbod_bbdv_clip_desc_t *c = botbod_bbdv_find_clip_exact(&hdr, sid);
+        assert(c != NULL && c->state_id == sid);
+    }
+    /* 未定义槽位 16..23 精确查找必须返回 NULL，而兼容接口回退第 0 剪辑 */
+    assert(botbod_bbdv_find_clip_exact(&hdr, 16u) == NULL);
+    assert(botbod_bbdv_find_clip_exact(&hdr, 23u) == NULL);
+    assert(botbod_bbdv_find_clip(&hdr, 16u) == &hdr.clips[0]);
+
+    /* 验证三段式 working 的 loop_start_rel 帧被编码为独立关键帧，保障工作子动作无痕回归零漂移 */
+    const botbod_bbdv_clip_desc_t *wk = botbod_bbdv_find_clip_exact(&hdr, BOTBOD_BBDV_CLIP_WORKING);
+    assert(wk != NULL && (wk->flags & BOTBOD_BBDV_CLIP_THREE_STAGE) != 0u);
+    assert((fdescs[wk->start_frame + wk->loop_start_rel].flags & BOTBOD_BBDV_FRAME_KEYFRAME) != 0u);
+
+    free(fdescs);
+    free(buf);
+    printf("PASS: BBDV01 24-slot expansion\n");
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "test_bbdv_24"
+    subprocess.run(
+        [
+            "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            f"-I{ESP32_DIR / 'components' / 'botbod_bbhd' / 'include'}",
+            str(harness_c),
+            str(ESP32_DIR / "components" / "botbod_bbhd" / "src" / "botbod_bbdv.c"),
+            str(ESP32_DIR / "components" / "botbod_bbhd" / "src" / "botbod_bbhd_engine.c"),
+            "-lm", "-o", str(exe),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    proc = subprocess.run([str(exe), str(out_bbdv)], check=True, capture_output=True, text=True)
+    assert "PASS: BBDV01 24-slot expansion" in proc.stdout
+
+    # 3. 超出 24 槽位上限必须被打包器直接拦截
+    dummy_frame = {
+        "payload": b"\x00",
+        "flags": pack_bbdv.BBDV_FRAME_KEYFRAME,
+        "dirty": (0, 0, 2, 2),
+    }
+    too_many_clips = [
+        {"state_id": i, "flags": 0, "start_frame": 0, "frame_count": 1}
+        for i in range(pack_bbdv.BBDV_MAX_CLIPS + 1)
+    ]
+    with pytest.raises(pack_bbdv.BbdvValidationError) as exc_many:
+        pack_bbdv.build_bbdv_pack_bytes(
+            pack_id="too-many",
+            width=16,
+            height=16,
+            fps=60,
+            clips=too_many_clips,
+            frames=[dummy_frame],
+        )
+    assert exc_many.value.reason == "too_many_clips"
+
+
+def test_life_director_c11_sanitizers_behavior_and_edge_cases(tmp_path: Path) -> None:
+    """以 C11+ASan/UBSan 深度验证生命行为导演（眨眼、冷却防重、长空闲调权、互动与工作插播）。"""
+    harness_c = tmp_path / "test_life_director.c"
+    harness_c.write_text(
+        r"""
+#include "botbod_life_director.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    /* 1. 既有 7 态老包（0..6）兼容降级测试：不得开启扩展行为 */
+    botbod_life_director_t legacy;
+    botbod_life_director_init(&legacy, 0x7Fu, true, 0u, 1000LL);
+    assert(!botbod_life_director_is_enhanced(&legacy));
+    assert(botbod_life_director_has_clip(&legacy, BOTBOD_BBDV_CLIP_IDLE_BLINK));
+    assert(!botbod_life_director_has_clip(&legacy, BOTBOD_BBDV_CLIP_TOUCH_PET));
+    uint16_t out = 0xFFFFu;
+    assert(!botbod_life_director_on_pet(&legacy, false, 2000LL, &out));
+    assert(!botbod_life_director_on_startle(&legacy, BOTBOD_STARTLE_SHAKE, 2000LL, &out));
+    assert(!botbod_life_director_on_flip(&legacy, 2000LL, &out));
+    assert(botbod_life_director_on_working_loop_end(&legacy, 5000LL, true)
+           == BOTBOD_BBDV_CLIP_WORKING);
+
+    /* 2. 16 槽位活体精灵全行为统计与防重复检验 */
+    uint32_t mask16 = (1u << 16) - 1u;
+    botbod_life_director_t d;
+    botbod_life_director_init(&d, mask16, false, 0x13579BDFu, 0LL);
+    assert(botbod_life_director_is_enhanced(&d));
+
+    int64_t t = 0LL;
+    uint16_t prev_idle_act = BOTBOD_DIRECTOR_NONE;
+    int64_t prev_blink_t = -1LL;
+    int64_t min_blink_gap = 999999LL;
+    int64_t max_blink_gap = 0LL;
+    int64_t double_blink_gaps = 0;
+
+    for (int step = 0; step < 3000; ++step) {
+        t += 200LL;
+        uint16_t next = botbod_life_director_on_idle_boundary(&d, t, true);
+        if (next == BOTBOD_BBDV_CLIP_IDLE_BLINK) {
+            if (prev_blink_t >= 0LL) {
+                int64_t gap = t - prev_blink_t;
+                if (gap <= 600LL) {
+                    double_blink_gaps++;
+                } else {
+                    if (gap < min_blink_gap) min_blink_gap = gap;
+                    if (gap > max_blink_gap) max_blink_gap = gap;
+                }
+            }
+            t += 400LL; /* 模拟 24 帧眨眼时长 */
+            botbod_life_director_on_clip_finished(&d, next, t);
+            prev_blink_t = t;
+        } else if (next != BOTBOD_BBDV_CLIP_IDLE) {
+            /* 相邻两次破待机动作绝不连续重复 */
+            assert(next != prev_idle_act);
+            prev_idle_act = next;
+            t += 1800LL;
+            botbod_life_director_on_clip_finished(&d, next, t);
+        }
+    }
+    assert(d.total_blinks >= 40u);
+    assert(d.double_blinks >= 3u && double_blink_gaps >= 3);
+    assert(max_blink_gap - min_blink_gap >= 1500LL); /* 证明间隔非固定，存在真实泊松分布跨度 */
+    assert(d.idle_act_count >= 25u);
+    /* 4 种破待机小动作（7..10）必须全部出现 */
+    for (uint16_t cid = BOTBOD_BBDV_CLIP_IDLE_WAVE; cid <= BOTBOD_BBDV_CLIP_IDLE_BOUNCE; ++cid) {
+        assert(d.clip_play_counts[cid] >= 2u);
+    }
+
+    /* 3. 空闲时长动态权重验证：长空闲（>60s）伸懒腰(9)出现率显著高于刚活跃期（<15s） */
+    uint32_t stretch_short = 0u, stretch_long = 0u;
+    for (int trial = 0; trial < 400; ++trial) {
+        botbod_life_director_t ds, dl;
+        botbod_life_director_init(&ds, mask16, false, (uint32_t)(trial + 11), 0LL);
+        ds.next_blink_ms = 9999999LL;
+        ds.next_idle_act_ms = 5000LL;
+        uint16_t picked_s = botbod_life_director_on_idle_boundary(&ds, 6000LL, true);
+        if (picked_s == BOTBOD_BBDV_CLIP_IDLE_STRETCH) {
+            stretch_short++;
+        }
+        botbod_life_director_init(&dl, mask16, false, (uint32_t)(trial + 11), 0LL);
+        dl.next_blink_ms = 9999999LL;
+        dl.next_idle_act_ms = 90000LL;
+        uint16_t picked_l = botbod_life_director_on_idle_boundary(&dl, 91000LL, true);
+        if (picked_l == BOTBOD_BBDV_CLIP_IDLE_STRETCH) {
+            stretch_long++;
+        }
+    }
+    assert(stretch_long > stretch_short * 2u);
+
+    /* 4. 物理互动优先级仲裁：轻揉脸、4 连拍彩蛋、惊觉冷却、翻转眩晕覆盖惊觉、审批清空一切 */
+    botbod_life_director_t p;
+    botbod_life_director_init(&p, mask16, false, 42u, 10000LL);
+    assert(botbod_life_director_on_pet(&p, true, 10500LL, &out)
+           && out == BOTBOD_BBDV_CLIP_TOUCH_PET);
+    assert(botbod_life_director_on_pet(&p, false, 11000LL, &out));
+    assert(botbod_life_director_on_pet(&p, false, 11500LL, &out));
+    assert(botbod_life_director_on_pet(&p, false, 12000LL, &out)
+           && out == BOTBOD_BBDV_CLIP_CELEBRATE);
+    /* 惊觉可打断轻摸，且冷却内不重复触发；翻转眩晕优先级高于惊觉 */
+    assert(botbod_life_director_on_startle(&p, BOTBOD_STARTLE_SOUND, 12500LL, &out) &&
+           out == BOTBOD_BBDV_CLIP_ALERT_STARTLE);
+    assert(!botbod_life_director_on_startle(&p, BOTBOD_STARTLE_SHAKE, 13000LL, &out));
+    assert(botbod_life_director_on_flip(&p, 13100LL, &out) && out == BOTBOD_BBDV_CLIP_FLIP_DIZZY);
+    /* 翻转眩晕中不能被普通轻摸抢断 */
+    assert(!botbod_life_director_on_pet(&p, true, 13200LL, &out));
+    /* 高危审批强制清掉一切覆盖 */
+    botbod_life_director_on_base_state(&p, BOTBOD_BBDV_CLIP_APPROVAL, 13300LL);
+    assert(botbod_life_director_peek_override(&p) == BOTBOD_DIRECTOR_NONE);
+    assert(!botbod_life_director_on_flip(&p, 13400LL, &out));
+
+    /* 5. 工作态持续自动无痕插播多变子动作（喝咖啡 14 & 思索 15）与优雅收势保护 */
+    botbod_life_director_on_base_state(&p, BOTBOD_BBDV_CLIP_WORKING, 20000LL);
+    uint32_t coffee_n = 0u, ponder_n = 0u;
+    uint32_t work_same_cnt = 0u, work_total_sub = 0u;
+    uint16_t prev_work_sub = BOTBOD_DIRECTOR_NONE;
+    int64_t wt = 20000LL;
+    for (int loop = 0; loop < 120; ++loop) {
+        wt += 1800LL;
+        uint16_t wn = botbod_life_director_on_working_loop_end(&p, wt, true);
+        if (wn != BOTBOD_BBDV_CLIP_WORKING) {
+            assert(botbod_life_director_override_is_work_sub(&p));
+            if (prev_work_sub != BOTBOD_DIRECTOR_NONE && wn == prev_work_sub) {
+                work_same_cnt++;
+            }
+            prev_work_sub = wn;
+            work_total_sub++;
+            if (wn == BOTBOD_BBDV_CLIP_WORK_COFFEE) coffee_n++;
+            if (wn == BOTBOD_BBDV_CLIP_WORK_PONDER) ponder_n++;
+            wt += 1800LL;
+            botbod_life_director_on_clip_finished(&p, wn, wt);
+            assert(!botbod_life_director_override_is_work_sub(&p));
+        }
+    }
+    assert(coffee_n >= 6u && ponder_n >= 6u);
+    assert(work_same_cnt * 3u < work_total_sub); /* 工作子动作优先交替变化，避免高频连喝咖啡 */
+
+    /* 5B. 工作子动作播到一半切回 IDLE 不得提前斩断 override_from_working（经 Outro 收势）；
+     * 但切往 SPEAKING / APPROVAL 必须立刻清空覆盖抢占响应 */
+    botbod_life_director_t wg;
+    botbod_life_director_init(&wg, mask16, false, 77u, 1000LL);
+    botbod_life_director_on_base_state(&wg, BOTBOD_BBDV_CLIP_WORKING, 1100LL);
+    uint16_t spawned_sub = BOTBOD_BBDV_CLIP_WORKING;
+    for (int k = 0; k < 10 && spawned_sub == BOTBOD_BBDV_CLIP_WORKING; ++k) {
+        spawned_sub = botbod_life_director_on_working_loop_end(&wg, 1200LL + k * 1800LL, true);
+    }
+    assert(spawned_sub == BOTBOD_BBDV_CLIP_WORK_COFFEE ||
+           spawned_sub == BOTBOD_BBDV_CLIP_WORK_PONDER);
+    assert(botbod_life_director_override_is_work_sub(&wg));
+    botbod_life_director_on_base_state(&wg, BOTBOD_BBDV_CLIP_IDLE, 12000LL);
+    assert(botbod_life_director_peek_override(&wg) == spawned_sub);
+    assert(botbod_life_director_override_is_work_sub(&wg));
+    botbod_life_director_on_base_state(&wg, BOTBOD_BBDV_CLIP_SPEAKING, 12100LL);
+    assert(botbod_life_director_peek_override(&wg) == BOTBOD_DIRECTOR_NONE);
+    assert(botbod_life_director_force_clip(&wg, BOTBOD_BBDV_CLIP_WORK_COFFEE, 12200LL));
+    botbod_life_director_on_base_state(&wg, BOTBOD_BBDV_CLIP_APPROVAL, 12300LL);
+    assert(botbod_life_director_peek_override(&wg) == BOTBOD_DIRECTOR_NONE);
+
+    /* 5C. 连续轻揉脸颊变化度验证：首次固定亲昵撒娇，连续揉脸有动态变奏且 4 连揉触发大欢呼 */
+    botbod_life_director_t rub_d;
+    botbod_life_director_init(&rub_d, mask16, false, 999u, 5000LL);
+    uint32_t rub_varied = 0u;
+    for (int r = 0; r < 12; ++r) {
+        int64_t base_t = 10000LL + (int64_t)r * 10000LL;
+        uint16_t c1 = 0, c2 = 0, c3 = 0, c4 = 0;
+        assert(botbod_life_director_on_pet(&rub_d, true, base_t, &c1) &&
+               c1 == BOTBOD_BBDV_CLIP_TOUCH_PET);
+        assert(botbod_life_director_on_pet(&rub_d, true, base_t + 600LL, &c2) && c2 != c1);
+        assert(botbod_life_director_on_pet(&rub_d, true, base_t + 1200LL, &c3) && c3 != c2);
+        assert(botbod_life_director_on_pet(&rub_d, true, base_t + 1800LL, &c4) &&
+               c4 == BOTBOD_BBDV_CLIP_CELEBRATE);
+        if (c2 != BOTBOD_BBDV_CLIP_TOUCH_PET || c3 != BOTBOD_BBDV_CLIP_TOUCH_PET) {
+            rub_varied++;
+        }
+    }
+    assert(rub_varied >= 4u);
+
+    /* 6. 空指针与越界点播防御 */
+    botbod_life_director_init(NULL, 0u, false, 0u, 0LL);
+    assert(!botbod_life_director_force_clip(&p, 24u, wt));
+    assert(!botbod_life_director_force_clip(&p, 16u, wt));
+    assert(botbod_life_director_force_clip(&p, BOTBOD_BBDV_CLIP_WORK_COFFEE, wt));
+    assert(botbod_life_director_override_is_work_sub(&p));
+
+    printf("PASS: life director C11 tests (blinks=%u dbl=%u acts=%u "
+           "coffee=%u ponder=%u st_s=%u st_l=%u)\n",
+           (unsigned)d.total_blinks, (unsigned)d.double_blinks, (unsigned)d.idle_act_count,
+           (unsigned)coffee_n, (unsigned)ponder_n, (unsigned)stretch_short, (unsigned)stretch_long);
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "test_life_director"
+    subprocess.run(
+        [
+            "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            f"-I{ESP32_DIR / 'components' / 'botbod_bbhd' / 'include'}",
+            str(harness_c),
+            str(ESP32_DIR / "components" / "botbod_bbhd" / "src" / "botbod_life_director.c"),
+            "-o", str(exe),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    proc = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+    assert "PASS: life director C11 tests" in proc.stdout

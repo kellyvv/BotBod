@@ -1,0 +1,7 @@
+# SiFli-SDK SCons 构建产物与临时文件
+build_*/
+.sconsign.dblite
+.config
+.config.old
+rtconfig.h
+compile_commands.json

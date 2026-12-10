@@ -1,0 +1,31 @@
+name: Bug Report (缺陷反馈)
+description: Report a bug in BotBod Hub, Firmware, Adapters, or Web Flasher
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component
+      options:
+        - Hub (hub/)
+        - ESP32-S3 Firmware (firmware/botbod-esp32)
+        - SF32LB52 Huangshan-Pi Firmware (firmware/botbod-sf32)
+        - Zephyr / BLE Companion (firmware/botbod-zephyr, companion/)
+        - Web Flasher / 60 FPS Avatar Gallery (web/)
+        - Northbound Adapters (adapters/)
+        - Docs / Deploy
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce & Expected Behavior
+      placeholder: "1. ...\n2. ...\nExpected:\nActual:"
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment (OS, Browser, Board, Version)
+      placeholder: "macOS 15, Chrome 135, Waveshare ESP32-S3-Touch-AMOLED-1.75C, v0.1.0"

@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/mcp-physical/v1/error.schema.json",
+  "title": "MCP-Physical/1.0 统一安全拒绝与故障闭锁错误模型",
+  "description": "定义远端物理 MCP 工具在鉴权失败、免打扰拦截、拒绝开麦、未授权拍照、传感器越界及故障闭锁时的结构化错误返回。",
+  "type": "object",
+  "required": ["code", "message", "fail_closed", "retryable"],
+  "properties": {
+    "code": {
+      "type": "string",
+      "enum": [
+        "UNAUTHORIZED",
+        "FORBIDDEN_SCOPE",
+        "DEVICE_OFFLINE",
+        "DEVICE_NOT_FOUND",
+        "DND_ACTIVE",
+        "RATE_LIMITED",
+        "CAMERA_DISABLED",
+        "MIC_REMOTE_ACTIVATION_FORBIDDEN",
+        "SENSOR_UNSUPPORTED",
+        "APPROVAL_TIMEOUT",
+        "APPROVAL_REJECTED",
+        "AUDIT_LEDGER_FAILURE",
+        "POLICY_BLOCKED",
+        "FAIL_CLOSED_INTERNAL_ERROR"
+      ]
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "fail_closed": { "type": "boolean" },
+    "retryable": { "type": "boolean" },
+    "node_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "audit_entry_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "additionalProperties": false
+}

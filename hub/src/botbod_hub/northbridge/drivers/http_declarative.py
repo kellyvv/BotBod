@@ -1,0 +1,878 @@
+"""北桥引擎一：流式 HTTP & 声明式映射引擎（OpenAI / OpenResponses / Dify / Coze / n8n 等）。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from collections import OrderedDict
+from collections.abc import Mapping
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+import httpx
+
+from botbod_hub.core.models import (
+    AdapterError,
+    AdapterErrorCode,
+    DispatchAck,
+    DispatchTaskStatus,
+    HealthState,
+    HealthStatus,
+    OutboundEvent,
+    TaskDoneFinalState,
+    TerminalState,
+    TurnContext,
+    TurnModality,
+)
+from botbod_hub.northbridge.drivers.base import (
+    NorthbridgeDriverBase,
+    is_loopback_url,
+    validate_http_url,
+    validate_turn_context,
+)
+from botbod_hub.northbridge.recipes import (
+    BotRecipe,
+    RecipeRequestSpec,
+    RecipeStreamSpec,
+    eval_stream_condition,
+    extract_jsonpath,
+    render_template_string,
+    render_template_value,
+)
+
+_MAX_SESSIONS = 512
+_MAX_HISTORY_TURNS = 16
+
+
+def _normalize_url_slashes(url: str) -> str:
+    """合并除协议前缀外的多余连续斜杠（如 http://host//v1/chat -> http://host/v1/chat）。"""
+    if "://" not in url:
+        return url
+    scheme, rest = url.split("://", 1)
+    while "//" in rest:
+        rest = rest.replace("//", "/")
+    return f"{scheme}://{rest}"
+
+
+def _join_url_dedup_prefix(base: str, suffix_path: str) -> str:
+    """安全拼接基础地址与后缀路径，自动消除 /v1/v1 或 /api/api 等重复前缀段。"""
+    clean_base = base.strip().rstrip("/")
+    clean_suffix = suffix_path.strip()
+    if not clean_suffix:
+        return clean_base
+    if not clean_suffix.startswith("/"):
+        clean_suffix = f"/{clean_suffix}"
+    if clean_base.lower().endswith(clean_suffix.lower()):
+        return clean_base
+
+    # 检查 base 末尾 1..2 段路径是否与 suffix 头部重合（如 /v1 + /v1/chat-messages）
+    base_parts = [p for p in urlsplit(clean_base).path.split("/") if p]
+    suffix_parts = [p for p in clean_suffix.split("/") if p]
+    max_overlap = min(len(base_parts), len(suffix_parts), 2)
+    for overlap in range(max_overlap, 0, -1):
+        if [p.lower() for p in base_parts[-overlap:]] == [
+            p.lower() for p in suffix_parts[:overlap]
+        ]:
+            trimmed = "/".join(suffix_parts[overlap:])
+            return _normalize_url_slashes(f"{clean_base}/{trimmed}" if trimmed else clean_base)
+    return _normalize_url_slashes(f"{clean_base}/{clean_suffix.lstrip('/')}")
+
+
+def _dedup_rendered_url_prefix(base_url: str, rendered_url: str) -> str:
+    """对声明式模板 {{ base_url }}/v1/... 渲染结果消除 /v1/v1 或 /api/api 重复拼接。"""
+    norm = _normalize_url_slashes(rendered_url)
+    clean_base = base_url.strip().rstrip("/")
+    if not clean_base or not norm.startswith(clean_base):
+        return norm
+    tail = norm[len(clean_base) :]
+    if tail.startswith("/"):
+        return _join_url_dedup_prefix(clean_base, tail)
+    return norm
+
+
+class HttpDeclarativeDriver(NorthbridgeDriverBase):
+    """基于声明式配方或 OpenAI/OpenResponses 内建预设的统一流式 HTTP/SSE 引擎。"""
+
+    def __init__(
+        self,
+        *,
+        bot_id: str,
+        config: Mapping[str, Any] | None = None,
+        recipe: BotRecipe | None = None,
+        http_client: httpx.AsyncClient | None = None,
+        http_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._recipe = recipe
+        merged: dict[str, Any] = {}
+        if recipe is not None:
+            for field in recipe.fields:
+                if field.default is not None:
+                    merged[field.key] = field.default
+            merged.update(recipe.defaults)
+        if config:
+            for k, v in config.items():
+                if v is not None and v != "":
+                    merged[str(k)] = v.strip() if isinstance(v, str) else v
+
+        secret_vals = [
+            str(merged[k])
+            for k in ("api_key", "token", "auth_token", "access_token", "webhook_secret")
+            if isinstance(merged.get(k), str) and merged[k]
+        ]
+        if recipe is not None:
+            for sk in recipe.secret_field_keys():
+                if isinstance(merged.get(sk), str) and merged[sk]:
+                    secret_vals.append(str(merged[sk]))
+
+        super().__init__(bot_id=bot_id, secrets_to_mask=secret_vals)
+        self._config: dict[str, Any] = merged
+        self._preset: str = (
+            str(merged.get("preset") or (recipe.preset if recipe is not None else "") or "")
+            .strip()
+            .lower()
+        )
+        self._timeout_s: float = float(
+            merged.get("timeout_s")
+            or (recipe.request.timeout_s if recipe and recipe.request else 60.0)
+        )
+        self._base_url: str = (
+            str(merged.get("base_url") or merged.get("webhook_url") or "").strip().rstrip("/")
+        )
+
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.AsyncClient(
+            transport=http_transport,
+            timeout=httpx.Timeout(self._timeout_s, connect=min(10.0, self._timeout_s)),
+            trust_env=not is_loopback_url(self._base_url),
+        )
+
+        # 多轮会话状态：remote_id（如 Dify conversation_id / OpenResponses response_id）与聊天历史
+        self._remote_session_ids: OrderedDict[str, str] = OrderedDict()
+        self._chat_histories: OrderedDict[str, list[dict[str, str]]] = OrderedDict()
+
+    def _effective_api_key(self) -> str:
+        for key in ("api_key", "token", "auth_token", "access_token"):
+            val = self._config.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return ""
+
+    def _resolve_request_and_stream(
+        self,
+        ctx: TurnContext,
+        user_text: str,
+    ) -> tuple[str, str, dict[str, str], dict[str, str], Any, RecipeStreamSpec]:
+        """依据预设或声明式 YAML 配方渲染本次请求的 method/url/params/headers/body 与流提取规格。"""
+        remote_id = self._remote_session_ids.get(ctx.session_id, "")
+        history = list(self._chat_histories.get(ctx.session_id, []))
+        system_prompt = str(self._config.get("system_prompt") or "").strip()
+
+        # 组装 OpenAI 风格消息数组
+        messages: list[dict[str, str]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.extend(history[-_MAX_HISTORY_TURNS * 2 :])
+        messages.append({"role": "user", "content": user_text})
+
+        preset = self._preset
+        if not preset and self._recipe is None:
+            preset = "openai-chat"
+
+        # 预设 1：OpenAI Chat Completions 流式接口（/v1/chat/completions 或自定义 chat_path）
+        if preset == "openai-chat":
+            base = validate_http_url(self._base_url, field_name="base_url")
+            chat_path = str(self._config.get("chat_path") or "/v1/chat/completions").strip()
+            if base.endswith("/chat/completions") or base.endswith("/completions"):
+                url = base
+            else:
+                url = _join_url_dedup_prefix(base, chat_path)
+
+            headers: dict[str, str] = {"Content-Type": "application/json"}
+            token = self._effective_api_key()
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+
+            model = str(self._config.get("model") or "gpt-4o-mini").strip()
+            body: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "stream": True,
+            }
+            if self._config.get("chat_id_field"):
+                body[str(self._config["chat_id_field"])] = ctx.session_id
+            elif self._recipe and self._recipe.id == "fastgpt":
+                body["chatId"] = ctx.session_id
+                body["detail"] = False
+
+            stream_spec = RecipeStreamSpec(
+                format="sse",
+                delta_text="$.choices[0].delta.content | $.message.content",
+                reasoning_text="$.choices[0].delta.reasoning_content",
+                session_id="$.id",
+                done_when="data == '[DONE]'",
+                error_text="$.error.message | $.error",
+                fallback_text=(
+                    "$.choices[0].message.content | $.message.content"
+                    " | $.answer | $.text | $.reply"
+                ),
+            )
+            return "POST", url, {}, headers, body, stream_spec
+
+        # 预设 2：OpenResponses 流式接口（/v1/responses，如 OpenClaw Gateway 与 OpenAI Responses）
+        if preset == "openai-responses":
+            base = validate_http_url(self._base_url, field_name="base_url")
+            resp_path = str(self._config.get("responses_path") or "/v1/responses").strip()
+            if base.endswith("/responses"):
+                url = base
+            else:
+                url = _join_url_dedup_prefix(base, resp_path)
+
+            headers = {"Content-Type": "application/json"}
+            token = self._effective_api_key()
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+
+            model = str(self._config.get("model") or "openclaw/default").strip()
+            body = {
+                "model": model,
+                "input": user_text,
+                "stream": True,
+            }
+            if system_prompt:
+                body["instructions"] = system_prompt
+            if remote_id:
+                body["previous_response_id"] = remote_id
+            if ctx.session_id:
+                body["metadata"] = {"session_id": ctx.session_id, "node_id": ctx.node_id}
+
+            stream_spec = RecipeStreamSpec(
+                format="sse",
+                delta_when=(
+                    "event == 'response.output_text.delta' or "
+                    "$.type == 'response.output_text.delta' or "
+                    "$.choices[0].delta.content"
+                ),
+                delta_text="$.delta | $.choices[0].delta.content | $.text",
+                # 严格提取 response.id / response_id，避免被中间事件 item id 污染
+                session_id="$.response.id | $.response_id",
+                done_when=(
+                    "event == 'response.completed' or "
+                    "$.type == 'response.completed' or "
+                    "data == '[DONE]'"
+                ),
+                error_text="$.error.message | $.response.error.message | $.error",
+                fallback_text=(
+                    "$.output_text | $.output[0].content[0].text | "
+                    "$.choices[0].message.content | $.text"
+                ),
+            )
+            return "POST", url, {}, headers, body, stream_spec
+
+        # 声明式自定义 YAML 配方模式
+        req_spec: RecipeRequestSpec | None = self._recipe.request if self._recipe else None
+        if req_spec is None:
+            # 未显式给 request 块时退化为向 webhook_url 发送标准 JSON
+            target_url = validate_http_url(self._base_url, field_name="webhook_url")
+            req_spec = RecipeRequestSpec(
+                method="POST",
+                url=target_url,
+                body={
+                    "text": "{{ turn.text }}",
+                    "session_id": "{{ turn.session_id }}",
+                    "node_id": "{{ turn.node_id }}",
+                    "turn_id": "{{ turn.turn_id }}",
+                },
+            )
+
+        context: dict[str, Any] = {
+            **self._config,
+            "base_url": self._base_url,
+            "api_key": self._effective_api_key(),
+            "token": self._effective_api_key(),
+            "turn": {
+                "text": user_text,
+                "node_id": ctx.node_id,
+                "session_id": ctx.session_id,
+                "turn_id": ctx.turn_id,
+                "bot_id": self.bot_id,
+            },
+            "session": {
+                "id": ctx.session_id,
+                "remote_id": remote_id,
+            },
+            "messages": messages,
+        }
+
+        raw_url = render_template_string(req_spec.url, context)
+        url = validate_http_url(
+            _dedup_rendered_url_prefix(self._base_url, raw_url),
+            field_name="url",
+        )
+        query_params: dict[str, str] = {}
+        for q_key, q_tmpl in req_spec.query_params.items():
+            q_val = render_template_string(q_tmpl, context).strip()
+            if q_val:
+                query_params[str(q_key)] = q_val
+
+        headers = {}
+        for h_key, h_tmpl in req_spec.headers.items():
+            rendered = render_template_string(h_tmpl, context).strip()
+            # 若鉴权密钥未填导致 "Bearer " 为空，自动跳过避免发畸形头
+            if rendered and rendered not in {"Bearer", "Basic"}:
+                headers[h_key] = rendered
+        headers.setdefault("Content-Type", "application/json")
+
+        body = render_template_value(req_spec.body, context) if req_spec.body is not None else {}
+        stream_spec = (
+            self._recipe.stream
+            if (self._recipe and self._recipe.stream is not None)
+            else RecipeStreamSpec(
+                format="json",
+                fallback_text="$.reply | $.text | $.answer | $.output | $.message | $.data.text",
+            )
+        )
+        return req_spec.method.upper(), url, query_params, headers, body, stream_spec
+
+    def _record_session_state(self, session_id: str, *, remote_id: str | None = None) -> None:
+        if remote_id:
+            self._remote_session_ids[session_id] = remote_id
+            self._remote_session_ids.move_to_end(session_id)
+            while len(self._remote_session_ids) > _MAX_SESSIONS:
+                self._remote_session_ids.popitem(last=False)
+
+    def _append_history(self, session_id: str, user_text: str, assistant_text: str) -> None:
+        hist = self._chat_histories.setdefault(session_id, [])
+        hist.append({"role": "user", "content": user_text})
+        if assistant_text.strip():
+            hist.append({"role": "assistant", "content": assistant_text.strip()})
+        if len(hist) > _MAX_HISTORY_TURNS * 2:
+            del hist[: len(hist) - _MAX_HISTORY_TURNS * 2]
+        self._chat_histories.move_to_end(session_id)
+        while len(self._chat_histories) > _MAX_SESSIONS:
+            self._chat_histories.popitem(last=False)
+
+    async def _consume_sse_response(
+        self,
+        resp: httpx.Response,
+        *,
+        ctx: TurnContext,
+        task_id: str,
+        stream_spec: RecipeStreamSpec,
+    ) -> str:
+        """严格按 W3C SSE 规范逐行解析流，保留 token 前导空格并边吐字边发射 text_delta。"""
+        accumulated: list[str] = []
+        current_event = "message"
+        data_lines: list[str] = []
+        saw_sse_prefix = False
+        non_sse_lines: list[str] = []
+
+        async def _flush_event() -> bool:
+            nonlocal current_event, data_lines
+            if not data_lines:
+                current_event = "message"
+                return False
+            raw_data = "\n".join(data_lines)
+            raw_stripped = raw_data.strip()
+            ev_name = current_event or "message"
+            current_event = "message"
+            data_lines = []
+
+            if not raw_data:
+                return False
+            if raw_stripped == "[DONE]":
+                return True
+
+            parsed: Any = None
+            try:
+                parsed = json.loads(raw_stripped)
+            except ValueError:
+                parsed = None
+
+            # 1. 先提取会话 ID（OpenResponses 非流式对象兼容 object == 'response'）
+            if stream_spec.session_id and parsed is not None:
+                sid = extract_jsonpath(parsed, stream_spec.session_id)
+                if (
+                    not sid
+                    and self._preset == "openai-responses"
+                    and isinstance(parsed, Mapping)
+                    and parsed.get("object") == "response"
+                ):
+                    sid = parsed.get("id")
+                if isinstance(sid, str) and sid.strip():
+                    self._record_session_state(ctx.session_id, remote_id=sid.strip())
+
+            # 2. 检测上游流内错误帧
+            if stream_spec.error_text and parsed is not None:
+                err_val = extract_jsonpath(parsed, stream_spec.error_text)
+                if isinstance(err_val, str) and err_val.strip():
+                    raise AdapterError(
+                        AdapterErrorCode.UPSTREAM_UNAVAILABLE,
+                        self.sanitize_text(err_val),
+                        retryable=True,
+                    )
+
+            # 3. 先按 delta_when 抽取并下发本帧增量，防止结束帧同时携带末尾文本时被丢弃
+            should_extract = not stream_spec.delta_when or eval_stream_condition(
+                stream_spec.delta_when,
+                event_name=ev_name,
+                raw_data=raw_stripped,
+                parsed_json=parsed,
+            )
+            if should_extract:
+                piece: Any = None
+                if parsed is not None and stream_spec.delta_text:
+                    piece = extract_jsonpath(parsed, stream_spec.delta_text)
+                elif parsed is None and not stream_spec.delta_when:
+                    piece = raw_data
+
+                if isinstance(piece, str) and piece:
+                    accumulated.append(piece)
+                    await self._emit(
+                        OutboundEvent.text_delta(
+                            bot_id=self.bot_id,
+                            session_id=ctx.session_id,
+                            text=piece,
+                            final=False,
+                            task_id=task_id,
+                            node_id=ctx.node_id,
+                        )
+                    )
+
+            # 4. 检测结束条件
+            if stream_spec.done_when and eval_stream_condition(
+                stream_spec.done_when,
+                event_name=ev_name,
+                raw_data=raw_stripped,
+                parsed_json=parsed,
+            ):
+                return True
+            return False
+
+        async for raw_line in resp.aiter_lines():
+            line = raw_line.rstrip("\r")
+            if line == "":
+                if saw_sse_prefix and await _flush_event():
+                    break
+                continue
+            if line.startswith(":"):
+                saw_sse_prefix = True
+                continue
+            if line.startswith("event:"):
+                saw_sse_prefix = True
+                current_event = line[6:].strip()
+            elif line.startswith("data:"):
+                saw_sse_prefix = True
+                # W3C SSE 规范：仅剥离冒号后紧邻的至多一个空格，绝不破坏英文 token 前导空格
+                payload_part = line[6:] if line.startswith("data: ") else line[5:]
+                data_lines.append(payload_part)
+            elif not saw_sse_prefix:
+                # 若尚未见过 SSE 前缀，先收集原行：可能是 NDJSON 单行也可能是多行格式化 JSON
+                non_sse_lines.append(line)
+                stripped_line = line.strip()
+                if stripped_line.startswith("{") and stripped_line.endswith("}"):
+                    try:
+                        json.loads(stripped_line)
+                    except ValueError:
+                        continue
+                    data_lines.append(stripped_line)
+                    non_sse_lines.clear()
+                    if await _flush_event():
+                        break
+
+        if saw_sse_prefix:
+            await _flush_event()
+        elif non_sse_lines and not accumulated:
+            # 兜底处理未标注 application/json 的多行格式化 JSON 或纯文本响应
+            raw_joined = "\n".join(non_sse_lines).encode("utf-8")
+            fallback_extracted = self._extract_non_stream_text(
+                raw_joined, stream_spec, ctx.session_id
+            )
+            if fallback_extracted:
+                accumulated.append(fallback_extracted)
+        return "".join(accumulated)
+
+    async def _consume_ndjson_response(
+        self,
+        resp: httpx.Response,
+        *,
+        ctx: TurnContext,
+        task_id: str,
+        stream_spec: RecipeStreamSpec,
+    ) -> str:
+        accumulated: list[str] = []
+        async for raw_line in resp.aiter_lines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                parsed = json.loads(line)
+            except ValueError:
+                continue
+            if stream_spec.session_id:
+                sid = extract_jsonpath(parsed, stream_spec.session_id)
+                if isinstance(sid, str) and sid.strip():
+                    self._record_session_state(ctx.session_id, remote_id=sid.strip())
+            if stream_spec.delta_when and not eval_stream_condition(
+                stream_spec.delta_when,
+                event_name="message",
+                raw_data=line,
+                parsed_json=parsed,
+            ):
+                continue
+            piece = extract_jsonpath(parsed, stream_spec.delta_text or stream_spec.fallback_text)
+            if isinstance(piece, str) and piece:
+                accumulated.append(piece)
+                await self._emit(
+                    OutboundEvent.text_delta(
+                        bot_id=self.bot_id,
+                        session_id=ctx.session_id,
+                        text=piece,
+                        final=False,
+                        task_id=task_id,
+                        node_id=ctx.node_id,
+                    )
+                )
+            if stream_spec.done_when and eval_stream_condition(
+                stream_spec.done_when,
+                event_name="message",
+                raw_data=line,
+                parsed_json=parsed,
+            ):
+                break
+        return "".join(accumulated)
+
+    def _extract_non_stream_text(
+        self, body_bytes: bytes, stream_spec: RecipeStreamSpec, session_id: str
+    ) -> str:
+        raw_text = body_bytes.decode("utf-8", errors="replace").strip()
+        if not raw_text:
+            return ""
+        try:
+            parsed = json.loads(raw_text)
+        except ValueError:
+            return raw_text
+
+        if stream_spec.session_id:
+            sid = extract_jsonpath(parsed, stream_spec.session_id)
+            if isinstance(sid, str) and sid.strip():
+                self._record_session_state(session_id, remote_id=sid.strip())
+
+        expr = (
+            stream_spec.fallback_text
+            or stream_spec.delta_text
+            or (
+                "$.choices[0].message.content | $.output_text"
+                " | $.answer | $.reply | $.text | $.output | $.message"
+            )
+        )
+        extracted = extract_jsonpath(parsed, expr)
+        if isinstance(extracted, str):
+            return extracted.strip()
+        if isinstance(extracted, list):
+            parts = [str(item) for item in extracted if isinstance(item, str)]
+            if parts:
+                return "\n".join(parts).strip()
+        if isinstance(parsed, Mapping):
+            for fallback_key in ("reply", "answer", "text", "output", "content", "message"):
+                val = parsed.get(fallback_key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        return raw_text
+
+    async def _run_turn_stream(
+        self,
+        *,
+        ctx: TurnContext,
+        task_id: str,
+        user_text: str,
+        method: str,
+        url: str,
+        query_params: dict[str, str],
+        headers: dict[str, str],
+        body: Any,
+        stream_spec: RecipeStreamSpec,
+    ) -> None:
+        try:
+            await self._emit(
+                OutboundEvent.agent_status(
+                    bot_id=self.bot_id,
+                    session_id=ctx.session_id,
+                    state=TerminalState.THINKING,
+                    detail="正在请求流式对话接口",
+                    task_id=task_id,
+                    node_id=ctx.node_id,
+                )
+            )
+            async with self._client.stream(
+                method,
+                url,
+                params=query_params or None,
+                headers=headers,
+                json=body if method in {"POST", "PUT", "PATCH"} else None,
+            ) as resp:
+                if resp.status_code in {401, 403}:
+                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
+                    raise AdapterError(
+                        AdapterErrorCode.AUTH_INVALID,
+                        self.sanitize_text(f"上游鉴权失败（HTTP {resp.status_code}）: {err_body}"),
+                        upstream_status=resp.status_code,
+                        retryable=False,
+                    )
+                if resp.status_code == 429:
+                    raise AdapterError(
+                        AdapterErrorCode.RATE_LIMITED,
+                        "上游接口触发频率限制（HTTP 429）",
+                        upstream_status=429,
+                        retryable=True,
+                    )
+                if resp.status_code >= 400:
+                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:240]
+                    raise AdapterError(
+                        AdapterErrorCode.UPSTREAM_UNAVAILABLE,
+                        self.sanitize_text(f"上游接口返回 HTTP {resp.status_code}: {err_body}"),
+                        upstream_status=resp.status_code,
+                        retryable=resp.status_code >= 500,
+                    )
+
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if "text/event-stream" in ctype or (
+                    stream_spec.format == "sse" and "application/json" not in ctype
+                ):
+                    full_text = await self._consume_sse_response(
+                        resp, ctx=ctx, task_id=task_id, stream_spec=stream_spec
+                    )
+                    if full_text:
+                        await self._emit(
+                            OutboundEvent.text_delta(
+                                bot_id=self.bot_id,
+                                session_id=ctx.session_id,
+                                text=full_text,
+                                final=True,
+                                task_id=task_id,
+                                node_id=ctx.node_id,
+                            )
+                        )
+                elif "application/x-ndjson" in ctype or stream_spec.format == "ndjson":
+                    full_text = await self._consume_ndjson_response(
+                        resp, ctx=ctx, task_id=task_id, stream_spec=stream_spec
+                    )
+                    if full_text:
+                        await self._emit(
+                            OutboundEvent.text_delta(
+                                bot_id=self.bot_id,
+                                session_id=ctx.session_id,
+                                text=full_text,
+                                final=True,
+                                task_id=task_id,
+                                node_id=ctx.node_id,
+                            )
+                        )
+                else:
+                    raw_bytes = await resp.aread()
+                    full_text = self._extract_non_stream_text(
+                        raw_bytes, stream_spec, ctx.session_id
+                    )
+                    if full_text:
+                        await self._emit(
+                            OutboundEvent.text_delta(
+                                bot_id=self.bot_id,
+                                session_id=ctx.session_id,
+                                text=full_text,
+                                final=True,
+                                task_id=task_id,
+                                node_id=ctx.node_id,
+                            )
+                        )
+
+            self._append_history(ctx.session_id, user_text, full_text)
+            await self._mark_task_status(task_id, "completed")
+            await self._emit(
+                OutboundEvent.task_done(
+                    bot_id=self.bot_id,
+                    session_id=ctx.session_id,
+                    final_state=TaskDoneFinalState.COMPLETED,
+                    summary_text=full_text[:256] if full_text else "已完成对话",
+                    task_id=task_id,
+                    node_id=ctx.node_id,
+                )
+            )
+        except asyncio.CancelledError:
+            raise
+        except AdapterError as exc:
+            await self._mark_task_status(task_id, "error")
+            await self._emit(
+                OutboundEvent.task_error(
+                    bot_id=self.bot_id,
+                    session_id=ctx.session_id,
+                    error=exc,
+                    task_id=task_id,
+                    node_id=ctx.node_id,
+                )
+            )
+        except httpx.TimeoutException as exc:
+            await self._mark_task_status(task_id, "error")
+            await self._emit(
+                OutboundEvent.task_error(
+                    bot_id=self.bot_id,
+                    session_id=ctx.session_id,
+                    error=AdapterError(
+                        AdapterErrorCode.UPSTREAM_TIMEOUT,
+                        self.sanitize_text(f"流式请求超时: {exc}"),
+                        retryable=True,
+                        cause=exc,
+                    ),
+                    task_id=task_id,
+                    node_id=ctx.node_id,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            await self._mark_task_status(task_id, "error")
+            await self._emit(
+                OutboundEvent.task_error(
+                    bot_id=self.bot_id,
+                    session_id=ctx.session_id,
+                    error=AdapterError(
+                        AdapterErrorCode.UPSTREAM_UNAVAILABLE,
+                        self.sanitize_text(f"流式请求异常: {exc}"),
+                        retryable=True,
+                        cause=exc,
+                    ),
+                    task_id=task_id,
+                    node_id=ctx.node_id,
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # Adapter-ABI/1.0 标准接口
+    # ------------------------------------------------------------------
+
+    async def health_check(self) -> HealthStatus:
+        start = time.monotonic()
+        if not self._base_url:
+            return HealthStatus(
+                healthy=False,
+                status=HealthState.UNAVAILABLE,
+                latency_ms=0.0,
+                detail="尚未配置目标服务地址（base_url / webhook_url）",
+            )
+        try:
+            base = validate_http_url(self._base_url)
+        except AdapterError as exc:
+            return HealthStatus(
+                healthy=False,
+                status=HealthState.UNAVAILABLE,
+                latency_ms=0.0,
+                detail=exc.message,
+            )
+
+        probe_path = (
+            self._recipe.discovery.probe_path.strip()
+            if (self._recipe and self._recipe.discovery.probe_path)
+            else ("/v1/models" if self._preset in {"openai-chat", "openai-responses"} else "")
+        )
+        headers: dict[str, str] = {}
+        token = self._effective_api_key()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        if probe_path:
+            parsed_base = urlsplit(base)
+            # 当配置为完整 Webhook 路径（如 n8n /webhook/botbod）且探活路径为根级健康端点时，
+            # 应探测同源根路径，避免拼出 /webhook/botbod/healthz 必然 404。
+            if (
+                "webhook_url" in self._config
+                and not self._config.get("base_url")
+                and parsed_base.path.strip("/")
+                and probe_path in {"/health", "/healthz"}
+            ):
+                origin = urlunsplit((parsed_base.scheme, parsed_base.netloc, "", "", ""))
+                probe_url = _join_url_dedup_prefix(origin, probe_path)
+            else:
+                probe_url = _join_url_dedup_prefix(base, probe_path)
+        else:
+            probe_url = base
+        try:
+            resp = await self._client.get(probe_url, headers=headers, timeout=6.0)
+            elapsed = (time.monotonic() - start) * 1000.0
+            if resp.status_code in {401, 403}:
+                return HealthStatus(
+                    healthy=False,
+                    status=HealthState.UNAVAILABLE,
+                    latency_ms=elapsed,
+                    detail=(
+                        f"服务端可达但鉴权被拒（HTTP {resp.status_code}），"
+                        "请核对 API Key / Token"
+                    ),
+                )
+            if resp.status_code < 400 or resp.status_code == 405:
+                return HealthStatus(
+                    healthy=True,
+                    status=HealthState.OK,
+                    latency_ms=elapsed,
+                    detail=f"流式接口连通正常（HTTP {resp.status_code}）",
+                )
+            return HealthStatus(
+                healthy=False,
+                status=HealthState.DEGRADED,
+                latency_ms=elapsed,
+                detail=f"探活端点返回 HTTP {resp.status_code}",
+            )
+        except httpx.HTTPError as exc:
+            return HealthStatus(
+                healthy=False,
+                status=HealthState.UNAVAILABLE,
+                latency_ms=(time.monotonic() - start) * 1000.0,
+                detail=f"服务暂不可达：{self.sanitize_text(str(exc))}",
+            )
+
+    async def dispatch_turn(self, turn_ctx: TurnContext | Mapping[str, Any]) -> DispatchAck:
+        ctx = validate_turn_context(turn_ctx)
+        user_text = (ctx.text or "").strip()
+        if ctx.modality == TurnModality.TEXT and not user_text:
+            raise AdapterError(
+                AdapterErrorCode.INVALID_TURN_CONTEXT,
+                "文本轮次内容不能为空",
+                retryable=False,
+            )
+
+        method, url, query_params, headers, body, stream_spec = self._resolve_request_and_stream(
+            ctx, user_text
+        )
+        task_id = f"hdec-{uuid.uuid4().hex[:14]}"
+        accepted_at_ms = int(time.time() * 1000)
+        await self._track_task(
+            task_id=task_id,
+            session_id=ctx.session_id,
+            node_id=ctx.node_id,
+            status="running",
+        )
+        self._spawn_task_coro(
+            task_id,
+            self._run_turn_stream(
+                ctx=ctx,
+                task_id=task_id,
+                user_text=user_text,
+                method=method,
+                url=url,
+                query_params=query_params,
+                headers=headers,
+                body=body,
+                stream_spec=stream_spec,
+            ),
+        )
+        return DispatchAck(
+            accepted=True,
+            task_id=task_id,
+            status=DispatchTaskStatus.RUNNING,
+            accepted_at_ms=accepted_at_ms,
+        )
+
+    async def close(self) -> None:
+        await super().close()
+        if self._owns_client:
+            await self._client.aclose()
+
+
+__all__ = ["HttpDeclarativeDriver"]

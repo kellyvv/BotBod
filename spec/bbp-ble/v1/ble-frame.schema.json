@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/bbp-ble/v1/ble-frame.schema.json",
+  "title": "BBP-BLE/1.0 自主蓝牙挂件空口帧与会话契约",
+  "description": "校验 BotBod 自主超低功耗蓝牙挂件与手机伴侣中继核之间的紧凑帧元数据、手势枚举、认证证明及会话密封字段。",
+  "type": "object",
+  "required": ["magic", "version", "frame_type", "flags", "payload_len"],
+  "properties": {
+    "magic": { "const": "BB" },
+    "version": { "const": 1 },
+    "frame_type": {
+      "type": "string",
+      "enum": [
+        "ping",
+        "status",
+        "auth_challenge",
+        "auth_proof",
+        "gesture",
+        "approval_prompt",
+        "audio_chunk",
+        "queue_ack",
+        "bot_switch",
+        "error"
+      ]
+    },
+    "flags": {
+      "type": "object",
+      "required": ["end_of_stream", "encrypted", "offline_replay", "reserved_bits"],
+      "properties": {
+        "end_of_stream": { "type": "boolean" },
+        "encrypted": { "type": "boolean" },
+        "offline_replay": { "type": "boolean" },
+        "reserved_bits": { "const": 0 }
+      },
+      "additionalProperties": false
+    },
+    "payload_len": { "type": "integer", "minimum": 0, "maximum": 240 },
+    "gesture": {
+      "type": "string",
+      "enum": [
+        "ptt_press",
+        "ptt_release",
+        "double_press",
+        "long_press",
+        "approval_approve",
+        "approval_deny",
+        "bot_next"
+      ]
+    },
+    "seq": { "type": "integer", "minimum": 0, "maximum": 65535 }
+  },
+  "additionalProperties": true
+}

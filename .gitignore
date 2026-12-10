@@ -1,0 +1,81 @@
+# Python 与虚拟环境
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.installed.cfg
+*.egg
+
+# 测试、静态检查与覆盖率缓存
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# 协同状态与编辑器临时文件
+.agents/
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 密钥、环境变量与运行时数据
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+var/
+data/
+logs/
+
+# 固件与前端构建产物
+firmware/**/build/
+firmware/**/build_*/
+firmware/**/sdkconfig
+firmware/**/sdkconfig.old
+firmware/**/managed_components/
+firmware/**/dependencies.lock
+firmware/botbod-zephyr/tests/build_test_*
+companion/build/
+console-ui/tsconfig.tsbuildinfo
+web/dist/
+node_modules/
+
+# 大体积预编译固件与 60 FPS 角色媒体流通过 GitHub Releases 分发（可用 scripts/fetch_release_assets.sh 一键拉取）
+web/firmware/botbod-waveshare-s3-175c/*.bbdv
+web/firmware/botbod-waveshare-s3-175c/*.bin
+
+# 保留固件原创像素与真 3D 形象发布包与清单（仅放行 firmware/assets/dist/，不影响根 dist/ 与 web/dist/）
+!firmware/assets/dist/
+!firmware/assets/dist/*.bbpix
+!firmware/assets/dist/*.bbhd
+!firmware/assets/dist/*.mav
+!firmware/assets/dist/manifest.json
+!firmware/assets/dist/*_manifest.json
+!firmware/assets/dist/*_preview.png
+!firmware/assets/dist/*_preview.mp4
+!firmware/assets/dist/*_preview.gif
+!firmware/assets/dist/*_contact_sheet.png
+
+# 原创 9 套扩展角色底图 png 通过 Release (botbod-avatar-sources-*.tar.gz) 分发，仓库内保留 char.json 声明式配置
+firmware/assets/src/*/*.png
+!firmware/assets/src/botbod_idle.png

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "botbod-companion"
+version = "1.0.0"
+description = "BotBod 自主手机蓝牙伴侣中继核（BBP-BLE/1.0 与 BBP-Lite/1.0 闭环实现）"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+network = [
+    "httpx>=0.28.0",
+    "websockets>=14.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "botbod-adapter-coze"
+version = "0.1.0"
+description = "BotBod 字节扣子（Coze）OpenAPI v3 SSE 与全双工实时语音对照适配器"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "botbod-adapter-sdk>=0.1.0",
+    "httpx>=0.28.0",
+    "pydantic>=2.10.0",
+    "websockets>=14.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["botbod_adapter_coze*"]

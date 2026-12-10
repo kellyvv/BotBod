@@ -1,0 +1,72 @@
+# BotBod 自主超低功耗蓝牙挂件配置项定义
+
+mainmenu "BotBod 自主低功耗蓝牙挂件配置"
+
+config BOTBOD_BLE_PENDANT
+	bool "启用 BotBod 自主低功耗蓝牙挂件应用"
+	default y
+	help
+	  启用基于 BBP-BLE/1.0 自主规范的超低功耗蓝牙物理挂件应用，
+	  提供物理审批三态拦截、双按切换智能体、推键对讲与手势事件、
+	  离线音频段环形缓冲计数及安全复位门控能力。
+
+if BOTBOD_BLE_PENDANT
+
+config BOTBOD_DEFAULT_BOT_COUNT
+	int "默认可切换云端智能体数量"
+	range 1 16
+	default 4
+	help
+	  物理双按或切智能体模式下循环切换的云端智能体槽位上限。
+
+config BOTBOD_DEBOUNCE_MS
+	int "物理按键软件消抖窗口（毫秒）"
+	range 5 200
+	default 30
+	help
+	  物理按键状态变化后的最小防抖间隔，过滤机械触点抖动。
+
+config BOTBOD_DOUBLE_PRESS_WINDOW_MS
+	int "双按判定最大间隔窗口（毫秒）"
+	range 150 1000
+	default 400
+	help
+	  两次独立短按间隔小于该阈值时映射为双按切换智能体手势。
+
+config BOTBOD_LONG_PRESS_MS
+	int "长按判定时间阈值（毫秒）"
+	range 400 3000
+	default 800
+	help
+	  持续按住按键达到该时间阈值时触发推键对讲或审批拒绝动作。
+
+config BOTBOD_APPROVAL_TIMEOUT_MS
+	int "待审批状态最大有效期（毫秒）"
+	range 5000 300000
+	default 60000
+	help
+	  挂件进入待审批模式后的最长等待时间，超时自动触发故障闭锁拒绝。
+
+config BOTBOD_OFFLINE_RING_CAPACITY
+	int "离线音频段环形缓冲槽位上限"
+	range 1 64
+	default 16
+	help
+	  挂件断网期间本地环形缓冲可登记的最大离线语音段数量。
+
+config BOTBOD_SAFE_HOLD
+	bool "冷启默认允许进入安全维护模式"
+	default n
+	help
+	  仅在明确启用安全维护编译选项时允许开机长按进入受控安全模式。
+
+config BOTBOD_LOG_LEVEL
+	int "BotBod 固件日志级别"
+	range 0 4
+	default 3
+	help
+	  控制 Zephyr 日志输出等级，严禁输出任何预共享密钥或认证凭据。
+
+endif
+
+source "Kconfig.zephyr"

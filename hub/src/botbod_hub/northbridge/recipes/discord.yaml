@@ -1,0 +1,25 @@
+id: discord
+name: Discord Gateway 机器人
+driver: im-gateway
+icon: discord
+category: im-channel
+priority: 52
+suggested_bot_id: discord-bot
+description: 免公网穿透直连 Discord Gateway WebSocket，实时与频道里的任意真实 AI Bot 双向语音互动。
+tags: [免穿透, Gateway, Discord]
+defaults:
+  provider: discord_gateway
+fields:
+  - key: discord_bot_token
+    label: Discord Bot Token
+    secret: true
+    required: true
+    placeholder: 在 Discord Developer Portal 获取的 Bot Token
+  - key: discord_channel_id
+    label: 目标频道 ID
+    required: true
+    placeholder: "123456789012345678"
+    description: 开启开发者模式右键频道复制 ID
+  - key: message_prefix
+    label: 可选消息前缀（如 <@BotID>）
+    advanced: true

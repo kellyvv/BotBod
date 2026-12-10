@@ -1,0 +1,33 @@
+id: openclaw-acp
+name: 本机 OpenClaw ACP
+driver: acp-local
+icon: openclaw
+category: local-agent
+priority: 7
+suggested_bot_id: openclaw-acp
+description: 通过标准 ACP JSON-RPC（openclaw acp）零延迟直连本机 OpenClaw 自主智能体，免公网并支持硬件按键确认。
+tags: [免公网, ACP 标准, 实体确认]
+discovery:
+  cli_binary: openclaw
+  cli_args: [acp]
+fields:
+  - key: command
+    label: 可执行命令
+    default: openclaw
+    required: true
+  - key: args
+    label: 启动参数
+    default: acp
+  - key: protocol_mode
+    label: 协议模式
+    default: acp
+    enum:
+      - acp
+      - cli_stream
+    advanced: true
+  - key: working_dir
+    label: 工作目录（可选）
+    default: ""
+    advanced: true
+defaults:
+  agent_preset: openclaw-acp

@@ -1,0 +1,287 @@
+{
+  "schema_version": "1.0",
+  "valid_manifests": [
+    {
+      "schema_version": "1.0",
+      "id": "grok-bot",
+      "display_name": "xAI Grok Bot",
+      "version": "0.1.0",
+      "maturity": "native",
+      "compatible_hub": ">=0.1.0,<0.2.0",
+      "capabilities": {
+        "async_task": true,
+        "realtime_voice": false,
+        "outbound_mcp": true,
+        "approval_native": true
+      }
+    },
+    {
+      "schema_version": "1.0",
+      "id": "local-companion",
+      "display_name": "本地伴侣守护桥（Unix 套接字）",
+      "version": "0.1.0",
+      "maturity": "companion-sdk",
+      "compatible_hub": ">=0.1.0,<0.2.0",
+      "capabilities": {
+        "async_task": true,
+        "realtime_voice": false,
+        "outbound_mcp": true,
+        "approval_native": true
+      }
+    },
+    {
+      "schema_version": "1.0",
+      "id": "openai-dots",
+      "display_name": "OpenAI Dots",
+      "version": "0.1.0",
+      "maturity": "bridge-hybrid",
+      "compatible_hub": ">=0.1.0,<0.2.0",
+      "capabilities": {
+        "async_task": true,
+        "realtime_voice": false,
+        "outbound_mcp": true,
+        "approval_native": true
+      }
+    },
+    {
+      "schema_version": "1.0",
+      "id": "coze",
+      "display_name": "字节扣子（Coze）",
+      "version": "0.1.0",
+      "maturity": "native",
+      "compatible_hub": ">=0.1.0,<0.2.0",
+      "capabilities": {
+        "async_task": true,
+        "realtime_voice": true,
+        "outbound_mcp": true,
+        "approval_native": true
+      }
+    },
+    {
+      "schema_version": "1.0",
+      "id": "lab-proto",
+      "display_name": "实验室原型",
+      "version": "0.1.0",
+      "maturity": "experimental",
+      "compatible_hub": ">=0.1.0,<0.2.0",
+      "capabilities": {
+        "async_task": true,
+        "realtime_voice": false,
+        "outbound_mcp": true,
+        "approval_native": true
+      }
+    }
+  ],
+  "invalid_manifests": [
+    {
+      "name": "bad_maturity",
+      "data": {
+        "schema_version": "1.0",
+        "id": "grok-bot",
+        "display_name": "xAI Grok Bot",
+        "version": "0.1.0",
+        "maturity": "beta",
+        "compatible_hub": ">=0.1.0,<0.2.0",
+        "capabilities": {
+          "async_task": true,
+          "realtime_voice": false,
+          "outbound_mcp": true,
+          "approval_native": true
+        }
+      }
+    },
+    {
+      "name": "uppercase_id",
+      "data": {
+        "schema_version": "1.0",
+        "id": "GrokBot",
+        "display_name": "xAI Grok Bot",
+        "version": "0.1.0",
+        "maturity": "native",
+        "compatible_hub": ">=0.1.0,<0.2.0",
+        "capabilities": {
+          "async_task": true,
+          "realtime_voice": false,
+          "outbound_mcp": true,
+          "approval_native": true
+        }
+      }
+    }
+  ],
+  "interface_cases": {
+    "health_status": {
+      "healthy": true,
+      "status": "ok",
+      "latency_ms": 12.5,
+      "detail": "ready"
+    },
+    "turn_context": {
+      "turn_id": "turn-abi-01",
+      "node_id": "esp32-desk-01",
+      "bot_id": "grok-bot",
+      "session_id": "sess-01",
+      "modality": "text",
+      "text": "帮我总结今日日程",
+      "user_intent_summary": "查询只读日程摘要"
+    },
+    "dispatch_ack": {
+      "accepted": true,
+      "task_id": "task-abi-01",
+      "status": "queued",
+      "accepted_at_ms": 1796335200100
+    },
+    "cancel_ack": {
+      "task_id": "task-abi-01",
+      "cancelled": true,
+      "final_state": "cancelled"
+    },
+    "approval_decision": {
+      "approval_id": "99999999-9999-4999-8999-999999999999",
+      "interaction_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "decision": "approve",
+      "nonce_token": "nonce_abi_0123456789abcdef0123456789abcdef",
+      "source": "physical_button"
+    },
+    "approval_ack": {
+      "accepted": true,
+      "approval_id": "99999999-9999-4999-8999-999999999999"
+    },
+    "voice_session": {
+      "session_id": "vs-01",
+      "node_id": "esp32-desk-01",
+      "sample_rate": 24000,
+      "channels": 1,
+      "frame_samples": 960,
+      "codec": "pcm16le"
+    },
+    "voice_stream_handle": {
+      "stream_id": "vstream-01",
+      "session_id": "vs-01",
+      "active": true,
+      "codec": "pcm16le",
+      "sample_rate": 24000
+    }
+  },
+  "error_codes": [
+    "AUTH_INVALID",
+    "AUTH_EXPIRED",
+    "PERMISSION_DENIED",
+    "RATE_LIMITED",
+    "UPSTREAM_TIMEOUT",
+    "UPSTREAM_UNAVAILABLE",
+    "INVALID_TURN_CONTEXT",
+    "TASK_NOT_FOUND",
+    "APPROVAL_EXPIRED",
+    "UNSUPPORTED_CAPABILITY",
+    "BRIDGE_DISCONNECTED",
+    "PROTOCOL_ERROR",
+    "INTERNAL_ERROR"
+  ],
+  "valid_events": [
+    {
+      "event_type": "agent_status",
+      "bot_id": "grok-bot",
+      "session_id": "sess-01",
+      "task_id": "task-abi-01",
+      "node_id": "esp32-desk-01",
+      "ts_ms": 1796335200200,
+      "payload": {
+        "state": "thinking",
+        "detail": "正在整理日程"
+      }
+    },
+    {
+      "event_type": "text_delta",
+      "bot_id": "grok-bot",
+      "session_id": "sess-01",
+      "task_id": "task-abi-01",
+      "node_id": "esp32-desk-01",
+      "ts_ms": 1796335200400,
+      "payload": {
+        "text": "今日共有两场关键会议。",
+        "final": false
+      }
+    },
+    {
+      "event_type": "assistant_card",
+      "bot_id": "grok-bot",
+      "session_id": "sess-01",
+      "task_id": "task-abi-01",
+      "node_id": "esp32-desk-01",
+      "ts_ms": 1796335200600,
+      "payload": {
+        "card_id": "card-abi-01",
+        "title": "今日日程",
+        "body": "15:00 架构评审；17:00 安全复核。"
+      }
+    },
+    {
+      "event_type": "approval_prompt",
+      "bot_id": "grok-bot",
+      "session_id": "sess-01",
+      "task_id": "task-abi-01",
+      "node_id": "esp32-desk-01",
+      "ts_ms": 1796335200800,
+      "payload": {
+        "approval_id": "99999999-9999-4999-8999-999999999999",
+        "interaction_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "title": "确认发送日报",
+        "summary": "向团队发送今日工作摘要邮件",
+        "risk_level": "high"
+      }
+    },
+    {
+      "event_type": "tts_audio",
+      "bot_id": "grok-bot",
+      "session_id": "sess-01",
+      "task_id": "task-abi-01",
+      "node_id": "esp32-desk-01",
+      "ts_ms": 1796335201000,
+      "payload": {
+        "mime_type": "audio/opus",
+        "chunk_b64": "T3B1c0hlYWREZW1vQ2h1bms=",
+        "final": true
+      }
+    },
+    {
+      "event_type": "device_invoke",
+      "bot_id": "grok-bot",
+      "session_id": "sess-01",
+      "task_id": "task-abi-01",
+      "node_id": "esp32-desk-01",
+      "ts_ms": 1796335201200,
+      "payload": {
+        "invoke_id": "inv-abi-01",
+        "command": "device.led_blink",
+        "params": {
+          "color": "blue"
+        }
+      }
+    },
+    {
+      "event_type": "task_done",
+      "bot_id": "grok-bot",
+      "session_id": "sess-01",
+      "task_id": "task-abi-01",
+      "node_id": "esp32-desk-01",
+      "ts_ms": 1796335201500,
+      "payload": {
+        "final_state": "completed",
+        "summary_text": "已为您播报今日日程。"
+      }
+    },
+    {
+      "event_type": "task_error",
+      "bot_id": "grok-bot",
+      "session_id": "sess-01",
+      "ts_ms": 1796335205000,
+      "payload": {
+        "code": "UPSTREAM_TIMEOUT",
+        "message": "云端响应超时",
+        "retryable": true,
+        "retry_after_ms": 1500,
+        "upstream_status": 504
+      }
+    }
+  ]
+}

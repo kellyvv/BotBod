@@ -1,0 +1,211 @@
+{
+  "schema_version": 1,
+  "license": "Apache-2.0",
+  "pack_id": "starling-fluff",
+  "display_name": "Starling Fluff HD",
+  "encoder_backend": "h264_videotoolbox",
+  "target_bitrate_kbps": 497,
+  "target_quality": 74,
+  "mav_file": "starling_fluff_hd.mav",
+  "mav": {
+    "format": "MAVPK02",
+    "size_bytes": 636690,
+    "width": 320,
+    "height": 320,
+    "fps": 16,
+    "clip_count": 6,
+    "coverage": 63,
+    "total_frames": 164,
+    "total_duration_ms": 10250,
+    "min_frame_bytes": 2371,
+    "max_frame_bytes": 13452,
+    "avg_frame_bytes": 3873,
+    "source_hex": "6d09aa0ad41654f41bec798993329dbd9526532459d2998d5864ccb5588133c9",
+    "header_crc32_hex": "0x8e917162",
+    "payload_crc32_hex": "0x51525eee",
+    "pack_sha256": "a9659919e8b942140b5662f98ca68146661931549c7adeda2a38c209636b4e91",
+    "clips": [
+      {
+        "kind": 0,
+        "name": "idle",
+        "loop": true,
+        "frames": 32,
+        "duration_ms": 2000,
+        "bytes": 106205,
+        "min_frame_bytes": 2371,
+        "max_frame_bytes": 13005,
+        "avg_frame_bytes": 3311,
+        "crc32_hex": "0x5f217a3c"
+      },
+      {
+        "kind": 1,
+        "name": "waking",
+        "loop": true,
+        "frames": 24,
+        "duration_ms": 1500,
+        "bytes": 91330,
+        "min_frame_bytes": 2954,
+        "max_frame_bytes": 13093,
+        "avg_frame_bytes": 3797,
+        "crc32_hex": "0x18132c47"
+      },
+      {
+        "kind": 2,
+        "name": "working",
+        "loop": true,
+        "frames": 28,
+        "duration_ms": 1750,
+        "bytes": 104978,
+        "min_frame_bytes": 2789,
+        "max_frame_bytes": 12633,
+        "avg_frame_bytes": 3741,
+        "crc32_hex": "0x4434b39e"
+      },
+      {
+        "kind": 3,
+        "name": "making_something",
+        "loop": true,
+        "frames": 28,
+        "duration_ms": 1750,
+        "bytes": 114259,
+        "min_frame_bytes": 2539,
+        "max_frame_bytes": 12638,
+        "avg_frame_bytes": 4073,
+        "crc32_hex": "0x64efdb6c"
+      },
+      {
+        "kind": 4,
+        "name": "waiting_for_subagents",
+        "loop": true,
+        "frames": 28,
+        "duration_ms": 1750,
+        "bytes": 107687,
+        "min_frame_bytes": 3057,
+        "max_frame_bytes": 13452,
+        "avg_frame_bytes": 3838,
+        "crc32_hex": "0xfe039386"
+      },
+      {
+        "kind": 5,
+        "name": "milestone_level_up",
+        "loop": false,
+        "frames": 24,
+        "duration_ms": 1500,
+        "bytes": 112071,
+        "min_frame_bytes": 3163,
+        "max_frame_bytes": 12726,
+        "avg_frame_bytes": 4662,
+        "crc32_hex": "0x67391054"
+      }
+    ]
+  },
+  "previews": {
+    "preview_mp4": "starling_fluff_hd_preview.mp4",
+    "preview_mp4_bytes": 2145313,
+    "preview_gif": "starling_fluff_hd_preview.gif",
+    "preview_gif_bytes": 6618996,
+    "contact_sheet_png": "starling_fluff_hd_contact_sheet.png",
+    "contact_sheet_bytes": 721262,
+    "total_preview_frames": 164
+  },
+  "stream_verified": {
+    "stream_ok": true,
+    "format": "MAVPK02",
+    "verified_frames": 164,
+    "loop_passes_verified": 5,
+    "width": 320,
+    "height": 320,
+    "fps": 16,
+    "coverage": 63,
+    "total_duration_ms": 10250,
+    "sps_profiles": [
+      66
+    ],
+    "sps_levels": [
+      21
+    ],
+    "max_ref_frames": 1,
+    "min_frame_bytes": 2371,
+    "max_frame_bytes": 13452,
+    "clips": [
+      {
+        "kind": 0,
+        "name": "idle",
+        "loop": true,
+        "frames": 32,
+        "duration_ms": 2000,
+        "idr_frames": 1,
+        "sps_profile_idc": 66,
+        "sps_level_idc": 21,
+        "sps_max_ref_frames": 1,
+        "coded_width": 320,
+        "coded_height": 320
+      },
+      {
+        "kind": 1,
+        "name": "waking",
+        "loop": true,
+        "frames": 24,
+        "duration_ms": 1500,
+        "idr_frames": 1,
+        "sps_profile_idc": 66,
+        "sps_level_idc": 21,
+        "sps_max_ref_frames": 1,
+        "coded_width": 320,
+        "coded_height": 320
+      },
+      {
+        "kind": 2,
+        "name": "working",
+        "loop": true,
+        "frames": 28,
+        "duration_ms": 1750,
+        "idr_frames": 1,
+        "sps_profile_idc": 66,
+        "sps_level_idc": 21,
+        "sps_max_ref_frames": 1,
+        "coded_width": 320,
+        "coded_height": 320
+      },
+      {
+        "kind": 3,
+        "name": "making_something",
+        "loop": true,
+        "frames": 28,
+        "duration_ms": 1750,
+        "idr_frames": 1,
+        "sps_profile_idc": 66,
+        "sps_level_idc": 21,
+        "sps_max_ref_frames": 1,
+        "coded_width": 320,
+        "coded_height": 320
+      },
+      {
+        "kind": 4,
+        "name": "waiting_for_subagents",
+        "loop": true,
+        "frames": 28,
+        "duration_ms": 1750,
+        "idr_frames": 1,
+        "sps_profile_idc": 66,
+        "sps_level_idc": 21,
+        "sps_max_ref_frames": 1,
+        "coded_width": 320,
+        "coded_height": 320
+      },
+      {
+        "kind": 5,
+        "name": "milestone_level_up",
+        "loop": false,
+        "frames": 24,
+        "duration_ms": 1500,
+        "idr_frames": 1,
+        "sps_profile_idc": 66,
+        "sps_level_idc": 21,
+        "sps_max_ref_frames": 1,
+        "coded_width": 320,
+        "coded_height": 320
+      }
+    ]
+  }
+}

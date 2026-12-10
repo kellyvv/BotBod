@@ -1,0 +1,106 @@
+{
+  "schema_version": "1.0",
+  "id": "im-socket",
+  "display_name": "免穿透 IM 机器人（Telegram / Slack）",
+  "version": "0.1.0",
+  "maturity": "native",
+  "compatible_hub": ">=0.1.0,<0.2.0",
+  "entrypoint": "botbod_adapter_im_socket.adapter:ImSocketAdapter",
+  "description": "免公网 IP、免域名、免内网穿透的双向长连适配器：支持 Telegram Bot API 长轮询（getUpdates）与 Slack Socket Mode WebSocket 长连，轻松将群内/私聊里的任意真实 Bot 接入物理硬件。",
+  "capabilities": {
+    "async_task": true,
+    "realtime_voice": false,
+    "outbound_mcp": true,
+    "approval_native": true
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "provider": {
+        "type": "string",
+        "title": "免穿透 IM 通道类型",
+        "enum": ["telegram_polling", "slack_socket"],
+        "default": "telegram_polling",
+        "description": "telegram_polling（Telegram 官方长轮询，只需 Bot Token + Chat ID）或 slack_socket（Slack Socket Mode，只需 xoxb + xapp 令牌）"
+      },
+      "telegram_bot_token": {
+        "type": "string",
+        "title": "Telegram Bot Token（@BotFather 获取）",
+        "writeOnly": true,
+        "description": "形如 123456:ABC-DEF... 的 Telegram 机器人令牌"
+      },
+      "telegram_chat_id": {
+        "type": "string",
+        "title": "Telegram 目标会话 / 群组 ID",
+        "description": "硬件对话所在的个人 Chat ID 或群组 ID（如 -1001234567890）"
+      },
+      "telegram_api_base": {
+        "type": "string",
+        "title": "Telegram API 基础地址（可选）",
+        "default": "https://api.telegram.org",
+        "description": "默认官方地址，也可填自建反代地址"
+      },
+      "telegram_poll_timeout_s": {
+        "type": "integer",
+        "title": "Telegram 长轮询等待秒数",
+        "minimum": 1,
+        "maximum": 50,
+        "default": 20,
+        "description": "getUpdates 单次长轮询挂起超时秒数"
+      },
+      "slack_bot_token": {
+        "type": "string",
+        "title": "Slack Bot Token（xoxb-...）",
+        "writeOnly": true,
+        "description": "Slack 应用的 Bot User OAuth Token，用于发送消息与读取身份"
+      },
+      "slack_app_token": {
+        "type": "string",
+        "title": "Slack App-Level Token（xapp-...）",
+        "writeOnly": true,
+        "description": "启用 Socket Mode 必需的应用级令牌（含 connections:write 权限）"
+      },
+      "slack_channel_id": {
+        "type": "string",
+        "title": "Slack 目标频道 ID",
+        "description": "硬件对话绑定的 Slack 频道编号（如 C0123456789）"
+      },
+      "slack_api_base": {
+        "type": "string",
+        "title": "Slack API 基础地址（可选）",
+        "default": "https://slack.com/api",
+        "description": "默认官方 Web API 地址"
+      },
+      "slack_thread_ts": {
+        "type": "string",
+        "title": "Slack 固定线程时间戳（可选）",
+        "default": "",
+        "description": "留空则在频道直接发言；填写后固定在同一对话线程内收发"
+      },
+      "slack_bot_user_id": {
+        "type": "string",
+        "title": "自身 Slack 机器人用户 ID（防回声，可选）",
+        "default": "",
+        "description": "填写后自动忽略自身发出的消息，避免循环播报"
+      },
+      "message_prefix": {
+        "type": "string",
+        "title": "硬件发消息可选前缀（如 @目标Bot）",
+        "default": "",
+        "description": "例如在群里想专门艾特某个 Bot 时填写 @my_ai_bot"
+      },
+      "timeout_s": {
+        "type": "number",
+        "title": "单次 HTTP 请求超时（秒）",
+        "minimum": 0.5,
+        "maximum": 60.0,
+        "default": 15.0,
+        "description": "发消息与探活 HTTP 请求的超时上限"
+      }
+    },
+    "required": ["provider"],
+    "additionalProperties": false
+  },
+  "author": "BotBod Contributors",
+  "license": "Apache-2.0"
+}

@@ -1,0 +1,420 @@
+{
+  "schema_version": "1.0",
+  "valid_envelopes": [
+    {
+      "version": "1.0",
+      "type": "device.manifest",
+      "id": "env-001",
+      "ts": 1796335200000,
+      "seq": 0,
+      "payload": {
+        "node_id": "cat1-4g-badge-01",
+        "model_id": "esp32-4g-cat1",
+        "display_name": "随身蜂窝工牌",
+        "firmware_version": "1.0.0",
+        "active_bot_id": "coze",
+        "audio": {
+          "codecs": [
+            "opus",
+            "lc3"
+          ],
+          "sample_rates": [
+            16000
+          ],
+          "frame_ms": 20
+        },
+        "screen": {
+          "has_screen": true,
+          "shape": "epd",
+          "width": 200,
+          "height": 200
+        },
+        "capabilities": {
+          "buttons": true,
+          "sensors": true,
+          "camera": false,
+          "offline_queue": true
+        },
+        "guide": "# 随身蜂窝工牌\n支持离线按键录音与墨水屏卡片。"
+      },
+      "future_ext_hint": "ignored-by-v1"
+    },
+    {
+      "version": "1.0",
+      "type": "turn.start",
+      "id": "env-002",
+      "ts": 1796335201000,
+      "seq": 1,
+      "payload": {
+        "turn_id": "turn-001",
+        "bot_id": "grok-bot",
+        "modality": "voice",
+        "codec": "opus",
+        "sample_rate": 16000,
+        "offline_queued": false
+      }
+    },
+    {
+      "version": "1.0",
+      "type": "turn.audio",
+      "id": "env-002a",
+      "ts": 1796335201200,
+      "seq": 2,
+      "payload": {
+        "turn_id": "turn-001",
+        "seq": 0,
+        "encoding": "opus",
+        "data_b64": "AQIDBG9wdXNfZnJhbWU="
+      }
+    },
+    {
+      "version": "1.0",
+      "type": "turn.text",
+      "id": "env-002b",
+      "ts": 1796335201500,
+      "seq": 3,
+      "payload": {
+        "turn_id": "turn-002",
+        "text": "帮我查看今日天气与日程",
+        "role": "user"
+      }
+    },
+    {
+      "version": "1.0",
+      "type": "turn.end",
+      "id": "env-003",
+      "ts": 1796335202000,
+      "seq": 4,
+      "payload": {
+        "turn_id": "turn-001",
+        "reason": "button_released",
+        "total_audio_frames": 25
+      }
+    },
+    {
+      "version": "1.0",
+      "type": "turn.cancel",
+      "id": "env-003a",
+      "ts": 1796335202050,
+      "seq": 5,
+      "payload": {
+        "turn_id": "turn-002",
+        "reason": "user_interrupt"
+      }
+    },
+    {
+      "version": "1.0",
+      "type": "turn.ack",
+      "id": "env-004",
+      "ts": 1796335202100,
+      "seq": 6,
+      "payload": {
+        "turn_id": "turn-001",
+        "accepted": true,
+        "task_id": "task-001",
+        "state": "thinking",
+        "bot_id": "grok-bot"
+      }
+    },
+    {
+      "version": "1.0",
+      "type": "turn.delta",
+      "id": "env-004a",
+      "ts": 1796335202400,
+      "seq": 7,
+      "payload": {
+        "turn_id": "turn-001",
+        "text_delta": "今天下午三点有架构评审，",
+        "final_chunk": false
+      }
+    },
+    {
+      "version": "1.0",
+      "type": "turn.done",
+      "id": "env-004b",
+      "ts": 1796335202800,
+      "seq": 8,
+      "payload": {
+        "turn_id": "turn-001",
+        "final_text": "今天下午三点有架构评审，会议室 B2。",
+        "finish_reason": "completed"
+      }
+    },
+    {
+      "version": "1.0",
+      "type": "bot.switch",
+      "id": "env-005",
+      "ts": 1796335203000,
+      "seq": 9,
+      "payload": {
+        "direction": "request",
+        "target_bot_id": "bytedance-xiaodou"
+      }
+    },
+    {
+      "version": "1.0",
+      "type": "ui.card",
+      "id": "env-006",
+      "ts": 1796335204000,
+      "seq": 10,
+      "payload": {
+        "card_id": "card-01",
+        "title": "会议提醒",
+        "body": "15 分钟后开始架构评审。",
+        "urgency": "normal",
+        "ttl_seconds": 120,
+        "actions": [
+          {
+            "action_id": "ack",
+            "label": "收到"
+          }
+        ]
+      }
+    },
+    {
+      "version": "1.0",
+      "type": "ui.state",
+      "id": "env-006a",
+      "ts": 1796335204500,
+      "seq": 11,
+      "payload": {
+        "card_id": "card-01",
+        "state": "interacted",
+        "selected_action_id": "ack"
+      }
+    },
+    {
+      "version": "1.0",
+      "type": "approval.request",
+      "id": "env-007",
+      "ts": 1796335205000,
+      "seq": 12,
+      "payload": {
+        "approval_id": "77777777-7777-4777-8777-777777777777",
+        "interaction_id": "88888888-8888-4888-8888-888888888888",
+        "nonce_token": "bb_nonce_once_abcdef0123456789abcdef0123456789",
+        "bot_id": "grok-bot",
+        "action": "send_message",
+        "title": "确认发送消息",
+        "summary": "向工作群发送今日进展通报",
+        "risk_level": "medium",
+        "ttl_seconds": 60,
+        "expires_at_ms": 1796335265000,
+        "options": [
+          "确认放行",
+          "拒绝执行"
+        ]
+      }
+    },
+    {
+      "version": "1.0",
+      "type": "approval.decision",
+      "id": "env-008",
+      "ts": 1796335210000,
+      "seq": 13,
+      "payload": {
+        "approval_id": "77777777-7777-4777-8777-777777777777",
+        "interaction_id": "88888888-8888-4888-8888-888888888888",
+        "nonce_token": "bb_nonce_once_abcdef0123456789abcdef0123456789",
+        "decision": "approve",
+        "source": "physical_button",
+        "decided_at_ms": 1796335210000
+      }
+    },
+    {
+      "version": "1.0",
+      "type": "device.invoke",
+      "id": "env-009",
+      "ts": 1796335211000,
+      "seq": 14,
+      "payload": {
+        "invoke_id": "inv-bbp-01",
+        "command": "device.led_blink",
+        "params": {
+          "color": "amber",
+          "times": 2
+        },
+        "timeout_ms": 5000
+      }
+    },
+    {
+      "version": "1.0",
+      "type": "device.result",
+      "id": "env-010",
+      "ts": 1796335211200,
+      "seq": 15,
+      "payload": {
+        "invoke_id": "inv-bbp-01",
+        "ok": true,
+        "payload": {
+          "done": true
+        }
+      }
+    }
+  ],
+  "invalid_envelopes": [
+    {
+      "name": "bad_version",
+      "data": {
+        "version": "2.0",
+        "type": "turn.start",
+        "id": "env-002",
+        "ts": 1796335201000,
+        "seq": 1,
+        "payload": {
+          "turn_id": "turn-001",
+          "bot_id": "grok-bot",
+          "modality": "voice",
+          "codec": "opus",
+          "sample_rate": 16000,
+          "offline_queued": false
+        }
+      }
+    },
+    {
+      "name": "missing_turn_id",
+      "data": {
+        "version": "1.0",
+        "type": "turn.text",
+        "id": "env-bad-1",
+        "ts": 1796335200000,
+        "seq": 10,
+        "payload": {
+          "text": "missing turn_id",
+          "role": "user"
+        }
+      }
+    },
+    {
+      "name": "short_nonce_token",
+      "data": {
+        "version": "1.0",
+        "type": "approval.decision",
+        "id": "env-008",
+        "ts": 1796335210000,
+        "seq": 13,
+        "payload": {
+          "approval_id": "77777777-7777-4777-8777-777777777777",
+          "interaction_id": "88888888-8888-4888-8888-888888888888",
+          "nonce_token": "too_short",
+          "decision": "approve",
+          "source": "physical_button",
+          "decided_at_ms": 1796335210000
+        }
+      }
+    }
+  ],
+  "guide_utf8_cjk_oversize": {
+    "version": "1.0",
+    "type": "device.manifest",
+    "id": "env-001",
+    "ts": 1796335200000,
+    "seq": 0,
+    "payload": {
+      "node_id": "cat1-4g-badge-01",
+      "model_id": "esp32-4g-cat1",
+      "display_name": "随身蜂窝工牌",
+      "firmware_version": "1.0.0",
+      "active_bot_id": "coze",
+      "audio": {
+        "codecs": [
+          "opus",
+          "lc3"
+        ],
+        "sample_rates": [
+          16000
+        ],
+        "frame_ms": 20
+      },
+      "screen": {
+        "has_screen": true,
+        "shape": "epd",
+        "width": 200,
+        "height": 200
+      },
+      "capabilities": {
+        "buttons": true,
+        "sensors": true,
+        "camera": false,
+        "offline_queue": true
+      },
+      "guide": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中"
+    },
+    "future_ext_hint": "ignored-by-v1"
+  },
+  "approval_security_negatives": {
+    "expired_decision": {
+      "expires_at_ms": 1796335265000,
+      "decided_at_ms": 1796335265001,
+      "expected_final": "deny",
+      "expected_fail_closed": true
+    },
+    "replayed_nonce": {
+      "nonce_token": "bb_nonce_once_abcdef0123456789abcdef0123456789",
+      "second_use_expected_final": "deny",
+      "expected_fail_closed": true
+    }
+  },
+  "audio_frame_headers": {
+    "valid": [
+      {
+        "name": "opus_16k_mono_20ms",
+        "header_hex": "42421001011200500000000000000000",
+        "decoded": {
+          "magic": "BB",
+          "version": 1,
+          "flags": {
+            "end_of_stream": false,
+            "offline_replay": false,
+            "reserved_bits": 0
+          },
+          "codec": "opus",
+          "sample_rate_hz": 16000,
+          "channels": 1,
+          "frame_ms": 20,
+          "payload_len": 80,
+          "seq": 0,
+          "timestamp_ms": 0
+        }
+      },
+      {
+        "name": "lc3_24k_mono_10ms_offline_eos",
+        "header_hex": "424213020211003c0000000c00000078",
+        "decoded": {
+          "magic": "BB",
+          "version": 1,
+          "flags": {
+            "end_of_stream": true,
+            "offline_replay": true,
+            "reserved_bits": 0
+          },
+          "codec": "lc3",
+          "sample_rate_hz": 24000,
+          "channels": 1,
+          "frame_ms": 10,
+          "payload_len": 60,
+          "seq": 12,
+          "timestamp_ms": 120
+        }
+      }
+    ],
+    "invalid_headers_hex": [
+      {
+        "name": "bad_magic",
+        "header_hex": "58581001011200500000000000000000"
+      },
+      {
+        "name": "reserved_codec",
+        "header_hex": "42421009011200500000000000000000"
+      },
+      {
+        "name": "nonzero_reserved_flags",
+        "header_hex": "42421801011200500000000000000000"
+      },
+      {
+        "name": "oversize_payload_len",
+        "header_hex": "42421001011240010000000000000000"
+      }
+    ]
+  }
+}

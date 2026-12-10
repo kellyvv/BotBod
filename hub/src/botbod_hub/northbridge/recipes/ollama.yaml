@@ -1,0 +1,32 @@
+id: ollama
+name: Ollama 本地大模型
+driver: http-declarative
+preset: openai-chat
+icon: ollama
+category: selfhost-workflow
+priority: 15
+suggested_bot_id: ollama-bot
+description: 免 API Key、纯局域网隐私直连本机或局域网 Ollama，自动发现已下载模型并边吐字边语音朗读。
+tags: [本地离线, 免 API Key, 自动发现]
+discovery:
+  default_urls:
+    - http://127.0.0.1:11434
+  probe_path: /api/tags
+  port_hints: [11434]
+fields:
+  - key: base_url
+    label: Ollama 服务地址
+    default: http://127.0.0.1:11434
+    required: true
+    placeholder: http://127.0.0.1:11434
+    description: 本机或局域网 Ollama HTTP 地址
+  - key: model
+    label: 本地模型名称
+    default: qwen2.5:7b
+    required: true
+    placeholder: qwen2.5:7b / llama3.2 / deepseek-r1:8b
+    description: 请填写 ollama list 中已拉取的模型名
+  - key: system_prompt
+    label: 角色设定（可选）
+    default: 你是用户的桌面智能语音伙伴，请用简短自然的中文口语回复。
+    advanced: true

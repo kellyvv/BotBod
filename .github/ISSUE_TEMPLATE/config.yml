@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Live Web Flasher & 60 FPS Avatar Gallery
+    url: https://kellyvv.github.io/BotBod/avatars.html
+    about: Flash Waveshare 1.75C and hot-swap 10 original 60 FPS avatars directly in Chrome/Edge
+  - name: Prebuilt Firmware & Avatar Packs (Releases)
+    url: https://github.com/kellyvv/BotBod/releases
+    about: Download prebuilt firmware images, BBDV01 streams and avatar source kits

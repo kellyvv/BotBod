@@ -1,0 +1,33 @@
+id: codex-cli
+name: 本机 OpenAI Codex CLI
+driver: acp-local
+icon: codex
+category: local-agent
+priority: 8
+suggested_bot_id: codex-cli
+description: 零公网直连本机 OpenAI Codex CLI 自主编程与办公代理，复用本地订阅并支持硬件按键确认危险动作。
+tags: [免公网, 免 API Key, 本机代理]
+discovery:
+  cli_binary: codex
+fields:
+  - key: command
+    label: 可执行命令
+    default: codex
+    required: true
+    placeholder: codex
+  - key: args
+    label: 启动参数（可选）
+    default: ""
+    advanced: true
+  - key: protocol_mode
+    label: 协议模式
+    default: acp
+    enum:
+      - acp
+      - cli_stream
+  - key: working_dir
+    label: 工作目录（可选）
+    default: ""
+    advanced: true
+defaults:
+  agent_preset: codex-cli

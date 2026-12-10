@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/bbp-lite/v1/extensions.schema.json",
+  "title": "BBP-Lite/1.0 富终端自主扩展信封契约",
+  "description": "定义 BBP-Lite/1.0 在 16 种核心原语之外的富终端自主扩展原语：多智能体枚举（bot.list）、全双工实时语音会话（voice.session）、局域网三层隧道代理（tunnel.frame）与结构化错误上报（device.error）。",
+  "type": "object",
+  "required": ["version", "type", "id", "ts", "seq", "payload"],
+  "properties": {
+    "version": { "const": "1.0" },
+    "type": {
+      "type": "string",
+      "enum": ["bot.list", "voice.session", "tunnel.frame", "device.error"]
+    },
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+    "ts": { "type": "integer", "minimum": 0 },
+    "seq": { "type": "integer", "minimum": 0 },
+    "payload": { "type": "object" }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "botId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$"
+    },
+    "botListPayload": {
+      "type": "object",
+      "required": ["direction"],
+      "properties": {
+        "direction": { "type": "string", "enum": ["request", "result"] }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "direction": { "const": "result" } } },
+          "then": {
+            "required": ["active_bot_id", "bots"],
+            "properties": {
+              "active_bot_id": { "$ref": "#/$defs/botId" },
+              "bots": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["id", "display_name", "enabled", "healthy"],
+                  "properties": {
+                    "id": { "$ref": "#/$defs/botId" },
+                    "display_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "enabled": { "type": "boolean" },
+                    "healthy": { "type": "boolean" },
+                    "realtime_voice": { "type": "boolean" }
+                  },
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      ],
+      "additionalProperties": true
+    },
+    "voiceSessionPayload": {
+      "type": "object",
+      "required": ["session_id", "action"],
+      "properties": {
+        "session_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "action": {
+          "type": "string",
+          "enum": ["open", "opened", "barge_in", "close", "closed", "error"]
+        },
+        "bot_id": { "$ref": "#/$defs/botId" },
+        "codec": { "type": "string", "enum": ["opus", "lc3", "pcm16le"] },
+        "sample_rate": { "type": "integer", "enum": [16000, 24000, 48000] },
+        "frame_ms": { "type": "integer", "enum": [10, 20, 40] },
+        "reason": { "type": "string", "maxLength": 256 }
+      },
+      "additionalProperties": true
+    },
+    "tunnelFramePayload": {
+      "type": "object",
+      "required": ["tunnel_id", "kind"],
+      "properties": {
+        "tunnel_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "kind": {
+          "type": "string",
+          "enum": ["open", "opened", "batch", "keepalive", "close", "error"]
+        },
+        "lan_subnet": { "type": "string", "minLength": 7, "maxLength": 32 },
+        "device_ip": { "type": "string", "minLength": 7, "maxLength": 45 },
+        "mtu": { "type": "integer", "minimum": 576, "maximum": 9000 },
+        "batch_b64": { "type": "string", "maxLength": 16384 },
+        "packet_count": { "type": "integer", "minimum": 0, "maximum": 128 },
+        "reason": { "type": "string", "maxLength": 256 }
+      },
+      "additionalProperties": true
+    },
+    "deviceErrorPayload": {
+      "type": "object",
+      "required": ["category", "code", "message"],
+      "properties": {
+        "category": {
+          "type": "string",
+          "enum": ["crash", "audio", "display", "network", "security", "storage", "internal"]
+        },
+        "code": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "reboot_count": { "type": "integer", "minimum": 0 },
+        "firmware_version": { "type": "string", "maxLength": 64 }
+      },
+      "additionalProperties": true
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "type": { "const": "bot.list" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/botListPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "voice.session" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/voiceSessionPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "tunnel.frame" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/tunnelFramePayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "device.error" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/deviceErrorPayload" } } }
+    }
+  ]
+}

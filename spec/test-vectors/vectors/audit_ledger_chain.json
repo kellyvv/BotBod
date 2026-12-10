@@ -1,0 +1,185 @@
+{
+  "schema_version": "1.0",
+  "genesis_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+  "valid_chain": [
+    {
+      "ts": "2026-12-03T22:00:00+00:00",
+      "command": "botbod_speak",
+      "params_summary": {
+        "node_id": "esp32-desk-01",
+        "text": "您好",
+        "auth": "***"
+      },
+      "layer1": "allow",
+      "layer2": "allow",
+      "final": "allow",
+      "reason": "策略与作用域均放行",
+      "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "hash": "727ae12bbbd00d40337de1c157321f2d872e584300dd03f90eecaec0b7805270"
+    },
+    {
+      "ts": "2026-12-03T22:00:05+00:00",
+      "command": "file.write",
+      "params_summary": {
+        "path": "/var/lib/botbod/card.txt",
+        "data_len": 19,
+        "data_sha256": "b96b64f209ac1e1f003d231e5fddaac64c975c0d1c682a0118a83ae13a619508"
+      },
+      "layer1": "confirm",
+      "layer2": "allow",
+      "final": "confirm",
+      "reason": "写文件需确认且载体已脱敏摘要",
+      "prev_hash": "727ae12bbbd00d40337de1c157321f2d872e584300dd03f90eecaec0b7805270",
+      "hash": "e2e9e113c8127961812c8af60a6dfa2db1c6473decd446f069a755ff3d0f2ad0"
+    },
+    {
+      "ts": "2026-12-03T22:00:10+00:00",
+      "command": "botbod_ask_approval",
+      "params_summary": {
+        "action": "send_email",
+        "header": "api_key=***"
+      },
+      "layer1": "confirm",
+      "layer2": "allow",
+      "final": "allow",
+      "reason": "用户实体按键确认放行",
+      "prev_hash": "e2e9e113c8127961812c8af60a6dfa2db1c6473decd446f069a755ff3d0f2ad0",
+      "hash": "db7280341a8a3088a38e3c196d813d79524c4ca0d5e26933f622b9ee9037b9ac"
+    },
+    {
+      "ts": "2026-12-03T22:00:20+00:00",
+      "command": "botbod_capture_snapshot",
+      "params_summary": {
+        "node_id": "esp32-desk-01",
+        "led_indicator_lit": true,
+        "data_len": 18,
+        "data_sha256": "44b6b37cb3597bad50d5a69490a66b86b8c80a958eca28cabdddca08e6efb3df"
+      },
+      "layer1": "allow",
+      "layer2": "not_evaluated",
+      "final": "allow",
+      "reason": "本地相机已授权且指示灯点亮（通用 data_b64 已脱敏）",
+      "prev_hash": "db7280341a8a3088a38e3c196d813d79524c4ca0d5e26933f622b9ee9037b9ac",
+      "hash": "3ca73c43d9c90d31c1761f6c7ac33f9975d4467d9ad5f2f07ab9acd7235a5f2b"
+    }
+  ],
+  "tamper_cases": {
+    "modified_second_row": {
+      "rows": [
+        {
+          "ts": "2026-12-03T22:00:00+00:00",
+          "command": "botbod_speak",
+          "params_summary": {
+            "node_id": "esp32-desk-01",
+            "text": "您好",
+            "auth": "***"
+          },
+          "layer1": "allow",
+          "layer2": "allow",
+          "final": "allow",
+          "reason": "策略与作用域均放行",
+          "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+          "hash": "727ae12bbbd00d40337de1c157321f2d872e584300dd03f90eecaec0b7805270"
+        },
+        {
+          "ts": "2026-12-03T22:00:05+00:00",
+          "command": "file.write",
+          "params_summary": {
+            "path": "/var/lib/botbod/card.txt",
+            "data_len": 19,
+            "data_sha256": "b96b64f209ac1e1f003d231e5fddaac64c975c0d1c682a0118a83ae13a619508"
+          },
+          "layer1": "confirm",
+          "layer2": "allow",
+          "final": "confirm",
+          "reason": "写文件需确认且载体已脱敏摘要!",
+          "prev_hash": "727ae12bbbd00d40337de1c157321f2d872e584300dd03f90eecaec0b7805270",
+          "hash": "e2e9e113c8127961812c8af60a6dfa2db1c6473decd446f069a755ff3d0f2ad0"
+        },
+        {
+          "ts": "2026-12-03T22:00:10+00:00",
+          "command": "botbod_ask_approval",
+          "params_summary": {
+            "action": "send_email",
+            "header": "api_key=***"
+          },
+          "layer1": "confirm",
+          "layer2": "allow",
+          "final": "allow",
+          "reason": "用户实体按键确认放行",
+          "prev_hash": "e2e9e113c8127961812c8af60a6dfa2db1c6473decd446f069a755ff3d0f2ad0",
+          "hash": "db7280341a8a3088a38e3c196d813d79524c4ca0d5e26933f622b9ee9037b9ac"
+        },
+        {
+          "ts": "2026-12-03T22:00:20+00:00",
+          "command": "botbod_capture_snapshot",
+          "params_summary": {
+            "node_id": "esp32-desk-01",
+            "led_indicator_lit": true,
+            "data_len": 18,
+            "data_sha256": "44b6b37cb3597bad50d5a69490a66b86b8c80a958eca28cabdddca08e6efb3df"
+          },
+          "layer1": "allow",
+          "layer2": "not_evaluated",
+          "final": "allow",
+          "reason": "本地相机已授权且指示灯点亮（通用 data_b64 已脱敏）",
+          "prev_hash": "db7280341a8a3088a38e3c196d813d79524c4ca0d5e26933f622b9ee9037b9ac",
+          "hash": "3ca73c43d9c90d31c1761f6c7ac33f9975d4467d9ad5f2f07ab9acd7235a5f2b"
+        }
+      ],
+      "expected_fail_line": 2,
+      "expected_reason": "hash_mismatch"
+    },
+    "deleted_second_row": {
+      "rows": [
+        {
+          "ts": "2026-12-03T22:00:00+00:00",
+          "command": "botbod_speak",
+          "params_summary": {
+            "node_id": "esp32-desk-01",
+            "text": "您好",
+            "auth": "***"
+          },
+          "layer1": "allow",
+          "layer2": "allow",
+          "final": "allow",
+          "reason": "策略与作用域均放行",
+          "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+          "hash": "727ae12bbbd00d40337de1c157321f2d872e584300dd03f90eecaec0b7805270"
+        },
+        {
+          "ts": "2026-12-03T22:00:10+00:00",
+          "command": "botbod_ask_approval",
+          "params_summary": {
+            "action": "send_email",
+            "header": "api_key=***"
+          },
+          "layer1": "confirm",
+          "layer2": "allow",
+          "final": "allow",
+          "reason": "用户实体按键确认放行",
+          "prev_hash": "e2e9e113c8127961812c8af60a6dfa2db1c6473decd446f069a755ff3d0f2ad0",
+          "hash": "db7280341a8a3088a38e3c196d813d79524c4ca0d5e26933f622b9ee9037b9ac"
+        },
+        {
+          "ts": "2026-12-03T22:00:20+00:00",
+          "command": "botbod_capture_snapshot",
+          "params_summary": {
+            "node_id": "esp32-desk-01",
+            "led_indicator_lit": true,
+            "data_len": 18,
+            "data_sha256": "44b6b37cb3597bad50d5a69490a66b86b8c80a958eca28cabdddca08e6efb3df"
+          },
+          "layer1": "allow",
+          "layer2": "not_evaluated",
+          "final": "allow",
+          "reason": "本地相机已授权且指示灯点亮（通用 data_b64 已脱敏）",
+          "prev_hash": "db7280341a8a3088a38e3c196d813d79524c4ca0d5e26933f622b9ee9037b9ac",
+          "hash": "3ca73c43d9c90d31c1761f6c7ac33f9975d4467d9ad5f2f07ab9acd7235a5f2b"
+        }
+      ],
+      "expected_fail_line": 2,
+      "expected_reason": "prev_hash_mismatch"
+    }
+  }
+}

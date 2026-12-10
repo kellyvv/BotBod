@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0",
+  "id": "abi-probe",
+  "display_name": "ABI 契约探测虚拟插件",
+  "version": "0.1.0",
+  "maturity": "experimental",
+  "compatible_hub": ">=0.1.0,<0.2.0",
+  "capabilities": {
+    "async_task": true,
+    "realtime_voice": true,
+    "outbound_mcp": true,
+    "approval_native": true
+  },
+  "description": "纯黑盒端到端测试专用的 Adapter-ABI/1.0 虚拟试验插件",
+  "entrypoint": "plugin:AbiProbePlugin",
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "webhook_url": { "type": "string" },
+      "webhook_secret": { "type": "string", "writeOnly": true },
+      "secondary_secret": { "type": "string", "writeOnly": true },
+      "tolerance_seconds": { "type": "integer", "minimum": 1 },
+      "realtime_voice": { "type": "boolean" },
+      "fault_error_code": { "type": "string" }
+    },
+    "required": []
+  },
+  "author": "BotBod E2E Suite",
+  "license": "Apache-2.0"
+}

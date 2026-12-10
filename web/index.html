@@ -1,0 +1,935 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>BotBod Web Flasher</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <!-- 固定 esp-web-tools 10.4.0 版本以配合 flasher-hooks.js 原型钩子机制 -->
+  <script type="module" src="https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-button.js?module"></script>
+  <style>
+    :root {
+      --bg: #f5f6f8; --card: #fff; --text: #1d1f23; --muted: #646b75; --line: #e1e4e9;
+      --accent: #2f6fed; --accent-text: #fff; --ok: #1b7f37; --error: #c4262e;
+      --warn-bg: #fff6e6; --warn-line: #f0a020;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #131416; --card: #1d1f23; --text: #e8eaed; --muted: #9aa0a8; --line: #33363c;
+        --accent: #5b8ff9; --accent-text: #0b1020; --ok: #4cc26b; --error: #ff6b6b;
+        --warn-bg: #2e2510; --warn-line: #c88a1c;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 3rem 1rem; background: var(--bg); color: var(--text);
+      font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    main { max-width: 38rem; margin: 0 auto; }
+    h1 { font-size: 1.75rem; margin: 0 0 0.25rem; }
+    .lede { color: var(--muted); margin: 0 0 2rem; }
+    a { color: var(--accent); }
+    code { font: 0.9em ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+    .card {
+      background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+      padding: 1.25rem 1.5rem; margin-bottom: 1rem;
+      transition: border-color 0.2s, box-shadow 0.2s, opacity 0.2s;
+    }
+    .step.active { border-color: var(--accent); box-shadow: 0 6px 24px rgb(47 111 237 / 0.12); }
+    .step.waiting { opacity: 0.6; }
+    .step.waiting:hover, .step.waiting:focus-within { opacity: 1; }
+    .step-head { display: flex; align-items: center; gap: 0.75rem; min-height: 2rem; }
+    .step-head h2 { font-size: 1.1rem; margin: 0; }
+    .badge {
+      flex: none; width: 1.75rem; height: 1.75rem; border-radius: 50%; display: grid; place-items: center;
+      font-size: 0.9rem; font-weight: 600; background: var(--line); color: var(--text);
+    }
+    .active .badge { background: var(--accent); color: var(--accent-text); }
+    .done .badge { background: var(--ok); color: #fff; }
+    .summary { margin-left: auto; display: flex; gap: 0.75rem; align-items: baseline; font-size: 0.9rem; flex-wrap: wrap; }
+    .summary a { color: var(--muted); }
+    .step-body { margin-top: 1rem; }
+    .step-body p { margin: 0 0 0.75rem; }
+
+    label.field { display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.35rem; margin-top: 0.65rem; }
+    input[type="password"], input[type="url"], select {
+      width: 100%; font: inherit; color: inherit; background: var(--bg);
+      border: 1px solid var(--line); border-radius: 8px; padding: 0.6rem 0.75rem;
+    }
+    input[type="password"], input[type="url"] { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .button {
+      font: inherit; font-weight: 600; border: 0; border-radius: 8px; padding: 0.65rem 1.25rem; cursor: pointer;
+      background: var(--accent); color: var(--accent-text);
+    }
+    .button.secondary { background: var(--line); color: var(--text); }
+    .button:disabled { opacity: 0.5; cursor: default; }
+    .install-row { margin: 1rem 0 0.75rem; }
+
+    .note { color: var(--muted); font-size: 0.875rem; }
+    .warning {
+      background: var(--warn-bg); border-left: 3px solid var(--warn-line); border-radius: 6px;
+      padding: 0.6rem 0.8rem; font-size: 0.9rem; margin: 0.75rem 0 0;
+    }
+    .checkbox { display: flex; gap: 0.5rem; align-items: center; font-size: 0.875rem; color: var(--muted); margin-top: 0.75rem; }
+    .status { margin: 0.75rem 0 0; font-size: 0.9rem; }
+    .status:empty, .warning:empty, [hidden] { display: none; }
+    .status.ok { color: var(--ok); }
+    .status.error { color: var(--error); }
+
+    .settings-grid {
+      display: grid; grid-template-columns: max-content 1fr; gap: 0.75rem 1rem; align-items: center; margin: 1rem 0;
+    }
+    .settings-grid label { font-size: 0.9rem; font-weight: 600; }
+    .settings-grid .control { display: flex; align-items: center; gap: 0.75rem; }
+    .settings-grid input[type="range"] { flex: 1; accent-color: var(--accent); }
+    .settings-grid input[type="checkbox"] { width: 1.1rem; height: 1.1rem; accent-color: var(--accent); }
+    .settings-grid input[type="number"] {
+      width: 6.5rem; font: inherit; color: inherit; background: var(--bg);
+      border: 1px solid var(--line); border-radius: 8px; padding: 0.35rem 0.5rem;
+    }
+    .settings-grid output { min-width: 3.5rem; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+    fieldset.bare { border: 0; padding: 0; margin: 0; min-width: 0; }
+    .button-row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+    .device-line { margin: 0.75rem 0 0; font-size: 0.9rem; }
+    details.fields { margin-top: 1rem; font-size: 0.875rem; }
+    details.fields summary { cursor: pointer; color: var(--muted); }
+    .status-table { width: 100%; border-collapse: collapse; margin-top: 0.5rem; }
+    .status-table td { border-top: 1px solid var(--line); padding: 0.3rem 0.5rem 0.3rem 0; vertical-align: top; overflow-wrap: anywhere; }
+    .status-table td:first-child { color: var(--muted); width: 45%; }
+
+    .remember { margin-top: 0.75rem; }
+    .remember-row { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; }
+    .remember-row .checkbox { margin-top: 0; }
+    .remember .note { margin: 0.35rem 0 0; }
+    .button.small { padding: 0.35rem 0.75rem; font-size: 0.85rem; }
+    .log-row { display: flex; gap: 0.75rem; align-items: center; margin-top: 1rem; }
+
+    details.card summary { cursor: pointer; font-weight: 600; }
+    details.card[open] summary { margin-bottom: 0.75rem; }
+    footer { text-align: center; margin-top: 2rem; }
+
+    :lang(zh-CN) body, body:lang(zh-CN) {
+      font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    }
+    :lang(ja) body, body:lang(ja) {
+      font-family: system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", Meiryo, "Noto Sans JP", sans-serif;
+    }
+    .page-head { display: flex; align-items: flex-start; gap: 1rem; }
+    .page-head h1 { flex: 1; }
+    .console-nav-row { margin-bottom: 0.75rem; display: flex; flex-wrap: wrap; gap: 0.5rem; }
+    .back-console {
+      display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.875rem; font-weight: 600;
+      text-decoration: none; padding: 0.3rem 0.7rem; border-radius: 999px;
+      border: 1px solid var(--line); background: var(--card); color: var(--accent);
+    }
+    .back-console:hover { border-color: var(--accent); }
+    .lang { flex: none; display: flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; margin-top: 0.3rem; }
+    .lang button {
+      font: inherit; font-size: 0.85rem; border: 0; padding: 0.3rem 0.65rem; cursor: pointer;
+      background: var(--card); color: var(--muted);
+    }
+    .lang button[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); font-weight: 600; }
+    .note:empty { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <nav class="console-nav-row">
+      <a class="back-console" href="console.html" data-i18n="nav.backConsole">Back to BotBod Console</a>
+      <a class="back-console" href="avatars.html" data-i18n="nav.avatarGallery">60 FPS Avatar Gallery</a>
+    </nav>
+    <header class="page-head">
+      <h1 data-i18n="page.title">BotBod Web Flasher</h1>
+      <div class="lang" role="group" aria-label="Language" data-i18n-label="lang.label">
+        <button type="button" data-lang="zh-CN" lang="zh-CN" aria-pressed="false">简体中文</button>
+        <button type="button" data-lang="en" lang="en" aria-pressed="true">EN</button>
+        <button type="button" data-lang="ja" lang="ja" aria-pressed="false">日本語</button>
+      </div>
+    </header>
+    <p class="lede" data-i18n="page.lede">Flash open-source BotBod firmware onto your ESP32 board straight from Chrome or Edge on a desktop computer.</p>
+    <noscript>
+      <p class="warning" lang="zh-CN">本网页烧录台需要启用 JavaScript，请开启后使用桌面端 Chrome 或 Edge 浏览器访问。</p>
+      <p class="warning" lang="en">This web flasher needs JavaScript. Turn it on and use Chrome or Edge on a desktop computer.</p>
+      <p class="warning" lang="ja">このWebフラッシャーにはJavaScriptが必要です。JavaScriptを有効にし、PCのChromeまたはEdgeをご利用ください。</p>
+    </noscript>
+
+    <section class="card step" id="step-token">
+      <div class="step-head">
+        <span class="badge" id="token-badge">1</span>
+        <h2 data-i18n="token.heading">Hub Configuration &amp; Device Token</h2>
+        <span class="summary" id="token-saved" hidden>
+          <code id="hub-hint"></code>
+          <code id="token-hint"></code>
+          <a href="#" id="change-token" data-i18n="token.change">Change</a>
+          <a href="#" id="clear-token" data-i18n="token.clear">Clear</a>
+        </span>
+      </div>
+      <div class="step-body" id="token-entry">
+        <p><span data-i18n="token.intro.before">Your device needs a self-hosted hub URL and a </span><code>bbsdk_</code><span data-i18n="token.intro.after"> device token to pair (generated in your BotBod hub console). They are sent over USB serial after flashing and retained across partition-safe updates.</span></p>
+        <label class="field" for="hub-url" data-i18n="hub.label">BotBod hub URL (optional)</label>
+        <input id="hub-url" type="url" placeholder="https://hub.botbod.invalid" autocomplete="off" spellcheck="false">
+        <p class="note" data-i18n="hub.note">Enter your self-hosted hub origin (for example https://hub.botbod.invalid or http://127.0.0.1:8000), or leave blank to send the device token only.</p>
+        <p id="hub-check" class="status"></p>
+        <label class="field" for="token" data-i18n="token.label">BotBod device token</label>
+        <input id="token" type="password" placeholder="bbsdk_…" autocomplete="off" spellcheck="false">
+        <p id="token-check" class="status"></p>
+      </div>
+      <div class="remember">
+        <div class="remember-row">
+          <label class="checkbox"><input type="checkbox" id="token-remember"> <span data-i18n="token.remember">Remember hub URL and token in this browser</span></label>
+          <button id="token-forget" class="button secondary small" hidden data-i18n="token.forgetSaved">Forget saved credentials</button>
+        </div>
+        <p class="note" id="token-remember-note" data-i18n="token.rememberNote">Off unless you tick it. When enabled, credentials are saved unencrypted in this browser's local storage once delivered to a device, so anyone using this browser profile can read them. Untick or press Forget saved credentials to delete them.</p>
+      </div>
+    </section>
+
+    <section class="card step" id="step-install">
+      <div class="step-head">
+        <span class="badge">2</span>
+        <h2 data-i18n="install.heading">Install</h2>
+      </div>
+      <div class="step-body">
+        <label class="field" for="board" data-i18n="install.board">Board</label>
+        <select id="board"></select>
+        <p id="board-note" class="warning"></p>
+        <p id="worn-note" class="warning" hidden data-i18n="transfer.wrist">Take the wearable device off your wrist and set it down first: moving it can wake it and stall the update.</p>
+        <label class="checkbox" id="all-ports-row">
+          <input type="checkbox" id="all-ports"> <span data-i18n="install.allPorts">Show all serial ports, not just this board's USB device</span>
+        </label>
+        <p id="token-warning" class="warning" hidden data-i18n="install.noToken">You haven't entered a device token yet. You can still flash firmware now, then send a token before pairing.</p>
+        <div class="install-row">
+          <esp-web-install-button id="install">
+            <button slot="activate" class="button" id="install-activate" data-i18n="install.button">Connect &amp; install</button>
+            <span slot="unsupported" data-i18n="install.unsupported">Your browser doesn't support Web Serial. Use Chrome or Edge on a desktop computer.</span>
+            <span slot="not-allowed" data-i18n="install.notAllowed">Web Serial needs a secure (https or localhost) connection.</span>
+          </esp-web-install-button>
+        </div>
+        <p class="note" data-i18n="install.note">Keep this tab in front while installing. Partition-offset updates keep pairing, Wi-Fi settings, and credentials in NVS. After flashing finishes, the page verifies the running version and provisions your hub settings.</p>
+        <p class="note" data-i18n="install.dialogLanguage"></p>
+        <p id="install-status" class="status"></p>
+        <p id="settings-holds-port" class="note" hidden data-i18n="install.holdsPort">Device settings below is connected to a device. Disconnect it there before installing.</p>
+        <div class="log-row">
+          <button id="save-log" class="button secondary" data-i18n="log.save">Save log</button>
+          <span class="note" data-i18n="log.note">Something went wrong? Save this page's log for troubleshooting. Every token and secret is masked with its length and SHA-256 fingerprint.</span>
+        </div>
+      </div>
+    </section>
+
+    <details class="card" id="already">
+      <summary data-i18n="already.summary">Already installed? Send configuration or check version</summary>
+      <p class="note" data-i18n="already.note">For a device running compatible firmware. Pick its console port when asked.</p>
+      <div class="button-row">
+        <button id="send-token" class="button secondary" data-i18n="already.send">Send configuration to device</button>
+        <button id="check-version" class="button secondary" data-i18n="already.checkVersion">Check version</button>
+      </div>
+      <p class="note" id="settings-holds-token" hidden data-i18n="already.holds">Disconnect Device settings below first.</p>
+      <p id="token-status" class="status"></p>
+    </details>
+
+    <details class="card" id="settings">
+      <summary data-i18n="settings.summary">Device settings</summary>
+      <p class="note" data-i18n="settings.intro">Read and update display and audio settings over USB serial. Only these five allowed parameters are modified; Wi-Fi and pairing credentials remain untouched.</p>
+      <div class="button-row">
+        <button id="settings-connect" class="button secondary" data-i18n="settings.connect">Connect to device</button>
+        <button id="settings-reload" class="button secondary" hidden data-i18n="settings.reload">Reload</button>
+      </div>
+      <p id="settings-device" class="device-line" hidden></p>
+      <form id="settings-form" hidden>
+        <fieldset id="settings-fields" class="bare">
+          <div class="settings-grid">
+            <label for="set-brightness" data-i18n="setting.brightness">Brightness</label>
+            <div class="control">
+              <input id="set-brightness" type="range" min="10" max="100" step="1">
+              <output id="out-brightness" for="set-brightness"></output>
+            </div>
+            <label for="set-sleep" data-i18n="setting.sleep">Screen sleep</label>
+            <div class="control">
+              <input id="set-sleep" type="number" min="0" max="3600" step="1" inputmode="numeric" required>
+              <span class="note" data-i18n="setting.sleepUnit">seconds; 0 keeps it on</span>
+            </div>
+            <label for="set-volume" data-i18n="setting.volume">Speaker volume</label>
+            <div class="control">
+              <input id="set-volume" type="range" min="0" max="100" step="1">
+              <output id="out-volume" for="set-volume"></output>
+            </div>
+            <label for="set-speaker" data-i18n="setting.speaker">Speaker</label>
+            <div class="control">
+              <input id="set-speaker" type="checkbox"> <span class="note" data-i18n="setting.speakerOn">On</span>
+            </div>
+            <label for="set-mic_gain" data-i18n="setting.mic_gain">Microphone gain</label>
+            <div class="control">
+              <input id="set-mic_gain" type="range" min="0" max="36" step="1">
+              <output id="out-mic_gain" for="set-mic_gain"></output>
+            </div>
+          </div>
+        </fieldset>
+        <div class="button-row">
+          <button id="settings-save" type="submit" class="button" data-i18n="settings.save">Save changes</button>
+          <span id="settings-changes" class="note"></span>
+        </div>
+      </form>
+      <p id="settings-status" class="status"></p>
+      <details class="fields" id="settings-all" hidden>
+        <summary data-i18n="settings.all">Everything the device reports</summary>
+        <table class="status-table"><tbody id="settings-rows"></tbody></table>
+      </details>
+    </details>
+
+    <footer class="note">
+      <span data-i18n="footer.boot.before">Board not showing up? Some boards need you to hold </span><strong>BOOT</strong><span data-i18n="footer.boot.after"> while plugging in USB.</span><span data-i18n="footer.built.before"> Built from </span><code id="commit">main</code><span data-i18n="footer.built.after">.</span>
+    </footer>
+  </main>
+
+  <script type="module">
+    import {
+      createSessionLog, fingerprint, logFileName, stopMessage, transferLines, versionsMatch,
+    } from "./flasher-core.js";
+    import { installFlasherHooks } from "./flasher-hooks.js";
+    import { installPacedSerial } from "./paced-serial.js";
+    import { isBotBodToken, sendProvisioning, validateHubUrl } from "./botbod-provisioning.js";
+    import { createTokenMemory } from "./token-memory.js";
+    import { readGadgetVersion } from "./version-read.js";
+    import { DeviceSettingsSession, SETTINGS, statusRows } from "./device-settings.js";
+    import { createManifestLoader } from "./manifest-loader.js";
+    import {
+      LocalizedError, hasString, initLanguage, language, message, render, renderRich, setLanguage, t, translatePage,
+    } from "./i18n.js";
+
+    const log = createSessionLog();
+    log.teeConsole();
+    log.add("page", `BotBod Web Flasher, ${navigator.userAgent}`);
+
+    const $ = (id) => document.getElementById(id);
+
+    let storage = null;
+    try {
+      storage = window.localStorage;
+    } catch {
+      // 存储被策略禁用时静默跳过。
+    }
+
+    const statuses = new Map();
+    const redraws = [];
+    initLanguage({ storage, languages: navigator.languages ?? [navigator.language] });
+    const redraw = () => {
+      translatePage(document);
+      for (const [el, [text]] of statuses) el.textContent = render(text);
+      for (const fn of redraws) fn();
+    };
+    for (const langBtn of document.querySelectorAll("[data-lang]")) {
+      langBtn.addEventListener("click", () => {
+        setLanguage(langBtn.dataset.lang, { storage });
+        log.add("page", `language ${language()}`);
+        redraw();
+      });
+    }
+    redraw();
+    log.add("page", `language ${language()}`);
+
+    const select = $("board");
+    const button = $("install");
+    const hubUrlInput = $("hub-url");
+    const tokenInput = $("token");
+    const allPorts = $("all-ports");
+    const pacing = "SerialPort" in window ? installPacedSerial(SerialPort) : null;
+
+    const showStatus = (el, text, kind = "") => {
+      const before = el.textContent;
+      statuses.set(el, [text, kind]);
+      el.textContent = render(text);
+      el.className = `status ${kind}`;
+      if (el.textContent && el.textContent !== before) log.add("status", el.textContent);
+    };
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    const [boards, build] = await Promise.all([
+      fetch("boards.json").then((r) => r.json()),
+      fetch("build.json").then((r) => r.json()).catch(() => null),
+    ]);
+    log.add("page", `built from ${build?.commit ?? "an unknown commit"}`);
+    for (const { board, name } of boards) {
+      select.add(new Option(name, board));
+    }
+
+    let manifestInvalid = false;
+    let tokenSending = false;
+    let versionReading = false;
+
+    // 设备参数设置状态与界面渲染（须在清单加载器触发 onInstallDisabled 前就绪）
+    const SETTING_KEYS = Object.keys(SETTINGS);
+    const field = (key) => $(`set-${key}`);
+    let settings = null;
+    let confirmed = null;
+    let settingsBusy = false;
+    let settingsClosing = null;
+    const draft = () =>
+      Object.fromEntries(SETTING_KEYS.map((key) => [
+        key,
+        key === "speaker" ? field(key).checked : field(key).value === "" ? NaN : Number(field(key).value),
+      ]));
+    const edits = () => {
+      if (!confirmed) return [];
+      const values = draft();
+      return SETTING_KEYS.filter((key) => values[key] !== confirmed.device[key]);
+    };
+    const renderSettings = () => {
+      const online = Boolean(settings?.online);
+      const changed = edits();
+      $("settings-connect").textContent = t(online ? "settings.disconnect" : "settings.connect");
+      $("settings-connect").disabled = settingsBusy || !pacing || Boolean(settingsClosing) || versionReading || tokenSending;
+      const holding = Boolean(settings || settingsClosing);
+      $("install-activate").disabled = holding || tokenSending || manifestInvalid;
+      $("send-token").disabled = !pacing || holding || tokenSending;
+      $("check-version").disabled = !pacing || holding || tokenSending || versionReading;
+      if (versionReading) $("install-activate").disabled = $("send-token").disabled = true;
+      $("settings-holds-port").hidden = $("settings-holds-token").hidden = !holding;
+      $("settings-reload").hidden = !online;
+      $("settings-reload").disabled = settingsBusy;
+      $("settings-form").hidden = !confirmed;
+      $("settings-fields").disabled = settingsBusy || !online;
+      $("settings-save").disabled =
+        settingsBusy || !online || !changed.length || !$("settings-form").checkValidity();
+      $("settings-changes").textContent = changed.length ? t("settings.unsaved", { count: changed.length }) : "";
+      $("out-brightness").textContent = `${field("brightness").value}%`;
+      $("out-volume").textContent = `${field("volume").value}%`;
+      $("out-mic_gain").textContent = `${field("mic_gain").value} dB`;
+      $("settings-device").hidden = $("settings-all").hidden = !confirmed;
+      if (confirmed) {
+        const { name, fw, wifi } = confirmed.device;
+        const unknown = message("settings.unknown");
+        $("settings-device").textContent = t("settings.device", {
+          board: confirmed.board, name: name || "BotBod Device", fw: fw || unknown, wifi: wifi?.state || unknown,
+        });
+      }
+      $("settings-rows").replaceChildren(
+        ...(confirmed ? statusRows(confirmed) : []).map((cells) => {
+          const tr = document.createElement("tr");
+          for (const text of cells) {
+            const td = document.createElement("td");
+            td.textContent = text;
+            tr.append(td);
+          }
+          return tr;
+        }),
+      );
+    };
+
+    const showBoardNote = () => {
+      const currentBoard = loader.currentBoard();
+      if (!currentBoard) return;
+      const key = `note.${currentBoard.board}`;
+      renderRich($("board-note"), hasString(key) ? t(key) : "");
+    };
+
+    const loader = createManifestLoader({
+      boards,
+      select,
+      button,
+      pacing,
+      showBoardNote,
+      onWorn: (worn) => { $("worn-note").hidden = !worn; },
+      onAllPorts: (hasUsb) => { $("all-ports-row").hidden = !hasUsb; },
+      onManifestError: (err) => {
+        manifestInvalid = Boolean(err);
+        showStatus($("install-status"), err || "", err ? "error" : "");
+      },
+      onInstallDisabled: () => { renderSettings(); },
+    });
+
+    redraws.push(showBoardNote);
+    const selectBoard = async () => {
+      if (await loader.update()) {
+        const b = loader.currentBoard();
+        const m = loader.currentManifest();
+        const nvsNote = Array.isArray(b?.nvs_range)
+          ? ` (NVS 0x${b.nvs_range[0].toString(16)}..0x${b.nvs_range[1].toString(16)} protected)`
+          : "";
+        log.add("page", `board ${b.board}: this page installs ${m?.version ?? "(no manifest)"}${nvsNote}`);
+      }
+    };
+    select.addEventListener("change", selectBoard);
+    await selectBoard();
+
+    // 中枢地址与自主设备令牌管理（仅纯文本提示，记忆默认关闭）
+    const memory = createTokenMemory(storage, isBotBodToken, validateHubUrl);
+    const token = () => memory.token();
+    const hubUrl = () => memory.hubUrl();
+    const remember = $("token-remember");
+    const showRemember = () => {
+      remember.checked = memory.remember();
+      $("token-forget").hidden = !memory.saved();
+    };
+    const showToken = (entering = false) => {
+      const saved = token();
+      const savedHub = hubUrl();
+      const done = Boolean(saved) && !entering;
+      $("step-token").className = `card step ${done ? "done" : "active"}`;
+      $("step-install").className = `card step ${done ? "active" : "waiting"}`;
+      $("token-badge").textContent = done ? "✓" : "1";
+      $("token-saved").hidden = !done;
+      $("token-entry").hidden = done;
+      $("hub-hint").textContent = savedHub || "";
+      $("hub-hint").hidden = !savedHub;
+      $("token-hint").textContent = saved ? `${saved.slice(0, 12)}…` : "";
+      $("token-warning").hidden = Boolean(saved);
+      if (entering && savedHub && !hubUrlInput.value) hubUrlInput.value = savedHub;
+      showRemember();
+    };
+
+    if (hubUrl()) {
+      hubUrlInput.value = hubUrl();
+      log.add("hub", `remembered hub (${hubUrl()})`);
+    }
+    if (token()) log.add("token", `remembered on this computer (${fingerprint(token())})`);
+
+    hubUrlInput.addEventListener("input", () => {
+      const raw = hubUrlInput.value.trim();
+      if (!raw) {
+        memory.enterHubUrl("");
+        showStatus($("hub-check"), "");
+        return;
+      }
+      if (memory.enterHubUrl(raw)) {
+        showStatus($("hub-check"), "");
+        log.add("hub", `configured hub (${raw})`);
+      } else {
+        showStatus($("hub-check"), message("hub.invalid"), "error");
+      }
+    });
+
+    tokenInput.addEventListener("input", () => {
+      const rawHub = hubUrlInput.value.trim();
+      if (rawHub && !validateHubUrl(rawHub)) {
+        showStatus($("hub-check"), message("hub.invalid"), "error");
+        return;
+      }
+      const value = tokenInput.value.trim();
+      if (memory.enter(value)) {
+        tokenInput.value = "";
+        showStatus($("token-check"), "");
+        log.add("token", `entered (${fingerprint(value)})`);
+        showToken();
+        select.focus();
+      } else {
+        showStatus($("token-check"), value ? message("token.invalid") : "", "error");
+      }
+    });
+
+    tokenInput.addEventListener("blur", () => {
+      if (!tokenInput.value.trim()) showToken();
+    });
+    $("change-token").addEventListener("click", (e) => {
+      e.preventDefault();
+      showToken(true);
+      tokenInput.focus();
+    });
+    $("clear-token").addEventListener("click", (e) => {
+      e.preventDefault();
+      memory.clear();
+      hubUrlInput.value = "";
+      showStatus($("hub-check"), "");
+      showStatus($("token-check"), "");
+      log.add("token", "cleared (and any saved copy deleted)");
+      showToken();
+      tokenInput.focus();
+    });
+    remember.addEventListener("change", () => {
+      memory.setRemember(remember.checked);
+      log.add("token", remember.checked ? `remember on (${memory.saved() ? "saved" : "saved once delivered"})` : "remember off (saved copy deleted)");
+      showRemember();
+    });
+    $("token-forget").addEventListener("click", () => {
+      memory.forget();
+      log.add("token", "saved copy forgotten");
+      showRemember();
+    });
+    showToken();
+    if (token()) select.focus();
+
+    const send = async (port, statusEl, says = {}) => {
+      if (tokenSending) return;
+      const value = token();
+      const targetHub = hubUrlInput.value.trim();
+      if (targetHub && !validateHubUrl(targetHub)) {
+        if ($("token-entry").hidden) showToken(true);
+        showStatus($("hub-check"), message("hub.invalid"), "error");
+        showStatus(statusEl, message("hub.invalid"), "error");
+        hubUrlInput.focus();
+        return;
+      }
+      memory.enterHubUrl(targetHub);
+      showStatus(statusEl, says.sending ?? message("token.sending"));
+      log.add("token", `sending provisioning (${targetHub || "no-hub"}, ${fingerprint(value)})`);
+      tokenSending = true;
+      renderSettings();
+      try {
+        await sendProvisioning(port, { hubUrl: targetHub, token: value }, {
+          onWriteTimeout: (error) => showStatus(statusEl, error, "error"),
+        });
+        memory.sent(value);
+        log.add("token", `the device stored configuration and restarts${memory.saved() ? "; saved on this computer" : ""}`);
+        showRemember();
+        showStatus(statusEl, says.sent ?? message("token.sent"), "ok");
+      } catch (e) {
+        log.add("token", `failed: ${e.message}`);
+        showStatus(statusEl, says.failed?.(e) ?? e, "error");
+      } finally {
+        tokenSending = false;
+        renderSettings();
+      }
+    };
+
+    const readVersion = async (port, what, options = {}) => {
+      const holds = options.open !== false;
+      if (holds) {
+        versionReading = true;
+        renderSettings();
+      }
+      try {
+        const found = await readGadgetVersion(port, { ...options, onLine: (line) => log.add("gadget", line) });
+        log.add("version", found ? `${what}: ${found.version} (${found.source === "answer" ? "asked" : "boot log"})` : `${what}: the device didn't say`);
+        return found;
+      } catch (e) {
+        log.add("version", `${what}: ${e.message}`);
+        return null;
+      } finally {
+        if (holds) {
+          versionReading = false;
+          renderSettings();
+        }
+      }
+    };
+    const portName = (port) => {
+      const { usbVendorId: v, usbProductId: p } = port?.getInfo?.() ?? {};
+      return v === undefined ? "a serial port" : `USB ${v.toString(16).padStart(4, "0")}:${p.toString(16).padStart(4, "0")}`;
+    };
+
+    let installRun = null;
+    let busy = false;
+    window.addEventListener("beforeunload", (e) => {
+      if (busy) e.preventDefault();
+    });
+
+    if (pacing) {
+      let lastLogged = "";
+      installFlasherHooks({
+        getSelection: () => {
+          const b = loader.currentBoard();
+          return { usb: allPorts.checked ? null : b?.usb, minFlashBytes: loader.minimumFlashBytes() };
+        },
+        onErase: () => {
+          if (installRun) installRun.erased = true;
+          log.add("install", "erasing the flash");
+        },
+        onWrite: () => {
+          if (installRun) installRun.writeStarted = true;
+          log.add("install", "writing the firmware");
+        },
+        onInstalled: (port) => {
+          if (installRun) installRun.installed = true;
+          log.add("install", `written over ${portName(port)}`);
+        },
+        log: (text) => log.add("page", text),
+        dialog: {
+          onConnected: (dialog) => {
+            const b = loader.currentBoard();
+            const m = loader.currentManifest();
+            if (installRun?.dialog === dialog) {
+              if (installRun.erased || installRun.writeStarted) return;
+            } else {
+              installRun = {
+                dialog, board: b, manifest: m, port: dialog.port, started: false, erased: false, writeStarted: false,
+                installed: false, oldVersion: null,
+              };
+              log.add("install", `connected to ${portName(dialog.port)} for ${b?.name ?? "?"}; this page installs ${m?.version ?? "?"}`);
+              showStatus($("install-status"), "");
+            }
+            const s = installRun;
+            if (s.oldRead) return;
+            const abort = new AbortController();
+            s.oldRead = {
+              abort,
+              done: readVersion(s.port, "before", { open: false, timeoutMs: 4500, askEveryMs: 1500, signal: abort.signal })
+                .then((found) => (s.oldVersion = found?.version ?? null)),
+            };
+          },
+          beforeInstall: async () => {
+            const s = installRun;
+            if (!s) return;
+            s.started = true;
+            busy = true;
+            s.oldRead?.abort.abort();
+            await s.oldRead?.done;
+            log.add("install", "install confirmed");
+          },
+          onState: (state) => {
+            const b = loader.currentBoard();
+            const pct = state.state === "writing" ? Math.floor((state.details?.percentage ?? 0) / 10) * 10 : null;
+            const line = pct === null ? `${state.state}: ${state.message}` : `writing: ${pct}%`;
+            if (line !== lastLogged) {
+              lastLogged = line;
+              log.add("install", line);
+              if (state.state === "error") log.add("install", `error ${state.details?.error ?? ""}`, state.details?.details ?? "");
+            }
+            if (state.state === "erasing" || state.state === "writing") {
+              showStatus($("install-status"), transferLines(b));
+            }
+          },
+          transferLines: () => transferLines(loader.currentBoard()),
+          onFinished: () => log.add("install", "written; closing the installer to check the version"),
+        },
+      });
+    }
+
+    const portClosed = async (port) => {
+      for (let i = 0; i < 20 && (port.readable || port.writable); i++) await sleep(100);
+      if (port.readable || port.writable) await port.close().catch(() => {});
+    };
+
+    document.addEventListener("closed", async (e) => {
+      if (e.target.localName !== "ewt-install-dialog" || !installRun) return;
+      const s = installRun;
+      installRun = null;
+      const status = $("install-status");
+      s.oldRead?.abort.abort();
+      await s.oldRead?.done;
+      await portClosed(s.port);
+
+      if (!s.installed) {
+        busy = false;
+        const stopped = stopMessage({
+          erased: s.erased, writeStarted: s.writeStarted, cancelled: !s.started, oldVersion: s.oldVersion,
+        });
+        showStatus(status, stopped, s.started || s.erased ? "error" : "");
+        return;
+      }
+
+      showStatus(status, [message("install.checking"), ...transferLines(s.board)]);
+      const expected = s.manifest?.version ?? null;
+      let stalled = false;
+      const found = await readVersion(s.port, "after", {
+        onWriteTimeout: (error) => { stalled = true; showStatus(status, error, "error"); },
+      });
+      busy = false;
+      if (!found) {
+        if (!stalled) showStatus(status, message("install.noVersion"), "error");
+        return;
+      }
+      const { version } = found;
+      if (!versionsMatch(expected, found.version)) {
+        showStatus(
+          status,
+          expected ? message("install.wrongVersion", { version, expected }) : message("install.wrongVersionUnknown", { version }),
+          "error",
+        );
+        return;
+      }
+      log.add("version", `matches the manifest's ${expected}`);
+      if (!token()) {
+        showStatus(status, message("install.needToken", { version }), "error");
+        tokenInput.focus();
+        return;
+      }
+      await send(s.port, status, {
+        sending: message("install.sendingToken", { version }),
+        sent: message("install.done", { version }),
+        failed: (error) => message("install.tokenFailed", { version, error }),
+      });
+    });
+
+    const askForPort = async () => {
+      try {
+        return await navigator.serial.requestPort();
+      } catch {
+        return null;
+      }
+    };
+
+    $("send-token").disabled = !pacing;
+    $("send-token").addEventListener("click", async () => {
+      if (!token()) {
+        showStatus($("token-status"), message("already.needToken"), "error");
+        tokenInput.focus();
+        return;
+      }
+      const rawHub = hubUrlInput.value.trim();
+      if (rawHub && !validateHubUrl(rawHub)) {
+        if ($("token-entry").hidden) showToken(true);
+        showStatus($("hub-check"), message("hub.invalid"), "error");
+        showStatus($("token-status"), message("hub.invalid"), "error");
+        hubUrlInput.focus();
+        return;
+      }
+      const port = await askForPort();
+      if (port) await send(port, $("token-status"));
+    });
+
+    $("check-version").disabled = !pacing;
+    $("check-version").addEventListener("click", async () => {
+      const port = await askForPort();
+      if (!port) return;
+      const status = $("token-status");
+      showStatus(status, message("version.asking"));
+      let stalled = false;
+      const found = await readVersion(port, "check", {
+        onWriteTimeout: (error) => { stalled = true; showStatus(status, error, "error"); },
+      });
+      const b = loader.currentBoard();
+      const expected = loader.currentManifest()?.version;
+      if (!found) {
+        if (!stalled) showStatus(status, message("version.none"), "error");
+        return;
+      }
+      const params = { version: found.version, board: b?.name ?? "" };
+      if (versionsMatch(expected, found.version)) {
+        showStatus(status, message("version.current", params), "ok");
+      } else if (expected) {
+        showStatus(status, message("version.other", { ...params, expected }));
+      } else {
+        showStatus(status, message("version.noBuild", params));
+      }
+    });
+
+    $("save-log").addEventListener("click", () => {
+      log.add("page", "log saved");
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([log.text()], { type: "text/plain" }));
+      link.download = logFileName(loader.currentBoard()?.board, new Date());
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    });
+
+    // 设备参数设置交互控制与串口闭环回读事件绑定
+    const showSettings = (status) => {
+      confirmed = status;
+      if (status) {
+        for (const key of SETTING_KEYS) {
+          if (key === "speaker") field(key).checked = status.device[key];
+          else field(key).value = status.device[key];
+        }
+      }
+      renderSettings();
+    };
+    const settingsTask = async (fn) => {
+      settingsBusy = true;
+      renderSettings();
+      try {
+        await fn();
+      } catch (e) {
+        showStatus($("settings-status"), e instanceof Error && e.code ? e : message("settings.talkFailed"), "error");
+      } finally {
+        settingsBusy = false;
+        renderSettings();
+      }
+    };
+    const closeSettings = async () => {
+      const old = settings;
+      settings = null;
+      if (!old) return;
+      const closing = old.close();
+      settingsClosing = closing;
+      showSettings(null);
+      try {
+        await closing;
+        showStatus($("settings-status"), message("settings.disconnected"));
+      } catch (e) {
+        showStatus($("settings-status"), e, "error");
+      } finally {
+        if (settingsClosing === closing) settingsClosing = null;
+        renderSettings();
+      }
+    };
+    $("settings-connect").addEventListener("click", () =>
+      settingsTask(async () => {
+        if (settings) return closeSettings();
+        let port;
+        try {
+          port = await navigator.serial.requestPort();
+        } catch {
+          return;
+        }
+        const session = new DeviceSettingsSession(port, {
+          onCloseStuck: (e) => showStatus($("settings-status"), e, "error"),
+          onDisconnect: (e) => {
+            if (settings !== session) return;
+            settings = null;
+            const closing = session.close().catch(() => {});
+            settingsClosing = closing;
+            showSettings(null);
+            showStatus($("settings-status"), e.message ? e : message("settings.unplugged"), "error");
+            closing.then(() => {
+              if (settingsClosing === closing) settingsClosing = null;
+              renderSettings();
+            });
+          },
+        });
+        settings = session;
+        renderSettings();
+        showStatus($("settings-status"), message("settings.reading"));
+        let status;
+        try {
+          status = await session.connect();
+        } catch (e) {
+          if (settings !== session) return;
+          settings = null;
+          throw e;
+        }
+        if (settings !== session) return;
+        showSettings(status);
+        showStatus($("settings-status"), message("settings.current"), "ok");
+      }),
+    );
+    $("settings-reload").addEventListener("click", () =>
+      settingsTask(async () => {
+        const session = settings;
+        if (!session) return;
+        const status = await session.query();
+        if (settings !== session) return;
+        showSettings(status);
+        showStatus($("settings-status"), message("settings.current"), "ok");
+      }),
+    );
+    $("settings-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (settingsBusy || !settings || !$("settings-form").reportValidity()) return;
+      void settingsTask(async () => {
+        const session = settings;
+        const values = draft();
+        let status = confirmed;
+        let key;
+        try {
+          for (key of edits()) {
+            showStatus($("settings-status"), message("settings.saving"));
+            status = await session.set(key, values[key]);
+          }
+        } catch (e) {
+          if (settings !== session) return;
+          try {
+            if (session.online) showSettings(await session.query());
+          } catch {}
+          const setting = message(`setting.${key}`);
+          throw Object.assign(
+            e.code ? new LocalizedError("settings.saveFailed", { setting, error: e }) : new LocalizedError("settings.notSaved", { setting }),
+            { code: "SAVE" },
+          );
+        }
+        if (settings !== session) return;
+        showSettings(status);
+        showStatus($("settings-status"), message("settings.saved"), "ok");
+      });
+    });
+    for (const key of SETTING_KEYS) field(key).addEventListener("input", renderSettings);
+    select.addEventListener("change", closeSettings);
+    window.addEventListener("pagehide", () => settings?.close().catch(() => {}));
+    redraws.push(renderSettings);
+    renderSettings();
+
+    if (build?.commit) {
+      $("commit").textContent = String(build.commit).slice(0, 7);
+    }
+  </script>
+</body>
+</html>

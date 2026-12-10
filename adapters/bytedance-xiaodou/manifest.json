@@ -1,0 +1,128 @@
+{
+  "schema_version": "1.0",
+  "id": "bytedance-xiaodou",
+  "display_name": "字节小豆（开放通道过渡桥）",
+  "version": "0.1.0",
+  "maturity": "bridge-hybrid",
+  "compatible_hub": ">=0.1.0,<0.2.0",
+  "description": "字节小豆合规过渡适配器：通过独立 XiaodouTransport 抽象合法桥接飞书与钉钉开放平台私有协作通道，并预留官方开放连接器与远端协议演进位。",
+  "entrypoint": "botbod_adapter_bytedance_xiaodou:XiaodouAdapter",
+  "author": "BotBod Contributors",
+  "license": "Apache-2.0",
+  "capabilities": {
+    "async_task": true,
+    "realtime_voice": false,
+    "outbound_mcp": true,
+    "approval_native": true
+  },
+  "config_schema": {
+    "type": "object",
+    "required": [],
+    "properties": {
+      "bot_id": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+        "default": "bytedance-xiaodou",
+        "description": "智能体在事件总线中的标准标识"
+      },
+      "transport_mode": {
+        "type": "string",
+        "enum": ["feishu", "dingtalk", "open_connector"],
+        "default": "feishu",
+        "description": "当前启用的合法传输通道模式"
+      },
+      "max_device_text_bytes": {
+        "type": "integer",
+        "minimum": 128,
+        "maximum": 32768,
+        "default": 2048,
+        "description": "设备侧允许的最大文本字节预算，超长回复按 UTF-8 边界安全截断"
+      },
+      "timeout_s": {
+        "type": "number",
+        "minimum": 0.5,
+        "maximum": 60.0,
+        "default": 10.0,
+        "description": "出站开放平台请求超时时间（秒）"
+      },
+      "timestamp_tolerance_seconds": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 3600,
+        "default": 300,
+        "description": "入站事件签名时间窗容差（秒）"
+      },
+      "dedup_ttl_seconds": {
+        "type": "number",
+        "minimum": 1.0,
+        "maximum": 86400.0,
+        "default": 300.0,
+        "description": "事件幂等去重缓存存活时间（秒）"
+      },
+      "allowed_hosts": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "额外显式放行的出站主机白名单（例如本地或测试桩域名）"
+      },
+      "feishu": {
+        "type": "object",
+        "description": "飞书开放平台私有协作频道配置",
+        "properties": {
+          "base_url": { "type": "string", "default": "https://open.feishu.cn" },
+          "app_id": { "type": "string" },
+          "app_secret": { "type": "string", "writeOnly": true },
+          "chat_id": { "type": "string" },
+          "receive_id_type": { "type": "string", "default": "chat_id" },
+          "verification_token": { "type": "string", "writeOnly": true },
+          "encrypt_key": { "type": "string", "writeOnly": true },
+          "access_token": { "type": "string", "writeOnly": true },
+          "refresh_token": { "type": "string", "writeOnly": true },
+          "allowed_hosts": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
+        "additionalProperties": false
+      },
+      "dingtalk": {
+        "type": "object",
+        "description": "钉钉开放平台私有协作频道配置",
+        "properties": {
+          "base_url": { "type": "string", "default": "https://api.dingtalk.com" },
+          "app_key": { "type": "string" },
+          "app_secret": { "type": "string", "writeOnly": true },
+          "robot_code": { "type": "string" },
+          "open_conversation_id": { "type": "string" },
+          "signing_secret": { "type": "string", "writeOnly": true },
+          "verification_token": { "type": "string", "writeOnly": true },
+          "access_token": { "type": "string", "writeOnly": true },
+          "refresh_token": { "type": "string", "writeOnly": true },
+          "robot_secret": { "type": "string", "writeOnly": true },
+          "corp_secret": { "type": "string", "writeOnly": true },
+          "allowed_hosts": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
+        "additionalProperties": false
+      },
+      "open_connector": {
+        "type": "object",
+        "description": "预留官方开放连接器配置位",
+        "properties": {
+          "endpoint_url": { "type": "string" },
+          "client_id": { "type": "string" },
+          "client_secret": { "type": "string", "writeOnly": true },
+          "access_token": { "type": "string", "writeOnly": true },
+          "refresh_token": { "type": "string", "writeOnly": true },
+          "allowed_hosts": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "additionalProperties": false
+  }
+}

@@ -1,0 +1,114 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+  --bb-bg: #eef2f7;
+  --bb-surface: rgba(255, 255, 255, 0.74);
+  --bb-surface-strong: rgba(255, 255, 255, 0.9);
+  --bb-border: rgba(15, 23, 42, 0.08);
+  --bb-ink: #0f172a;
+  --bb-muted: #526075;
+  --bb-accent: #1d6ef5;
+}
+
+.dark {
+  color-scheme: dark;
+  --bb-bg: #0b111c;
+  --bb-surface: rgba(17, 25, 40, 0.72);
+  --bb-surface-strong: rgba(22, 32, 50, 0.88);
+  --bb-border: rgba(255, 255, 255, 0.09);
+  --bb-ink: #f1f5f9;
+  --bb-muted: #94a3b8;
+  --bb-accent: #3b82f6;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family:
+    -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI",
+    system-ui, sans-serif;
+  background-color: var(--bb-bg);
+  color: var(--bb-ink);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  font-feature-settings: "tnum" 1;
+}
+
+/* 供透明液态玻璃控件产生真实光学折射的柔和空间大气层画布 */
+.bb-ambient-canvas {
+  background-color: #eef2f7;
+  background-image:
+    radial-gradient(68% 58% at 12% 8%, rgba(125, 192, 255, 0.42) 0%, rgba(125, 192, 255, 0) 68%),
+    radial-gradient(56% 52% at 88% 12%, rgba(140, 232, 218, 0.34) 0%, rgba(140, 232, 218, 0) 66%),
+    radial-gradient(62% 54% at 72% 90%, rgba(186, 206, 255, 0.34) 0%, rgba(186, 206, 255, 0) 70%),
+    radial-gradient(48% 46% at 16% 88%, rgba(253, 217, 181, 0.28) 0%, rgba(253, 217, 181, 0) 66%),
+    linear-gradient(155deg, #f5f8fc 0%, #eaf0f8 52%, #e6eef7 100%);
+}
+
+.dark .bb-ambient-canvas {
+  background-color: #0b111c;
+  background-image:
+    radial-gradient(66% 56% at 14% 10%, rgba(37, 99, 235, 0.3) 0%, rgba(37, 99, 235, 0) 68%),
+    radial-gradient(54% 50% at 86% 14%, rgba(20, 184, 166, 0.22) 0%, rgba(20, 184, 166, 0) 66%),
+    radial-gradient(60% 52% at 74% 88%, rgba(56, 189, 248, 0.18) 0%, rgba(56, 189, 248, 0) 70%),
+    radial-gradient(44% 44% at 18% 86%, rgba(99, 102, 241, 0.2) 0%, rgba(99, 102, 241, 0) 66%),
+    linear-gradient(160deg, #0b111c 0%, #0e1625 54%, #09101a 100%);
+}
+
+.bb-panel {
+  background: var(--bb-surface);
+  border: 1px solid var(--bb-border);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+}
+
+.bb-panel-strong {
+  background: var(--bb-surface-strong);
+  border: 1px solid var(--bb-border);
+  backdrop-filter: blur(22px) saturate(150%);
+  -webkit-backdrop-filter: blur(22px) saturate(150%);
+}
+
+.bb-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(100, 116, 139, 0.28) transparent;
+}
+
+.bb-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.bb-scroll::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.28);
+  border-radius: 999px;
+}
+
+.bb-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

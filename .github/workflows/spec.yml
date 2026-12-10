@@ -1,0 +1,88 @@
+name: 协议契约与确定性测试向量
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "spec/**"
+      - "pyproject.toml"
+      - ".github/workflows/spec.yml"
+  push:
+    branches: [main]
+    paths:
+      - "spec/**"
+      - "pyproject.toml"
+      - ".github/workflows/spec.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spec-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  spec-contracts:
+    name: 协议契约校验与跨语言向量测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 缓存 pip 依赖
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-py312-spec-${{ hashFiles('pyproject.toml', 'spec/**') }}
+          restore-keys: |
+            ${{ runner.os }}-py312-spec-
+
+      - name: 安装协议校验与向量运行依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest pytest-asyncio jsonschema cryptography pyyaml pydantic "mcp>=2.3.0" ruff
+
+      - name: 检查 spec 代码规范（Ruff）
+        run: |
+          ruff check spec
+
+      - name: 校验 JSON Schema 文档格式与 $id 唯一性
+        run: |
+          python - <<'PY'
+          import glob, json
+          from jsonschema import Draft202012Validator
+          schemas = sorted(glob.glob("spec/**/*.schema.json", recursive=True))
+          assert schemas, "未发现任何 Schema 文件"
+          print(f"发现 Schema 文件数量: {len(schemas)}")
+          seen_ids = set()
+          for path in schemas:
+              with open(path, "r", encoding="utf-8") as fh:
+                  schema = json.load(fh)
+              Draft202012Validator.check_schema(schema)
+              schema_id = schema.get("$id")
+              assert isinstance(schema_id, str) and schema_id, f"缺少 $id: {path}"
+              assert schema_id not in seen_ids, f"存在重复 $id: {schema_id}"
+              seen_ids.add(schema_id)
+              print(f"Schema 校验通过: {path}")
+          PY
+
+      - name: 校验确定性测试向量生成一致性
+        run: |
+          python spec/test-vectors/generator.py --check
+
+      - name: 运行 spec 确定性测试向量套件
+        run: |
+          python -m pytest spec -v
+
+      - name: 执行全仓合规剥离复检
+        run: |
+          python scripts/check_compliance.py --root . --verbose

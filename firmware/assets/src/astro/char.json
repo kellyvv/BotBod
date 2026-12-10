@@ -1,0 +1,364 @@
+{
+  "pack_id": "astro-buddy",
+  "display_name_zh": "宇航员",
+  "display_name_en": "Astronaut",
+  "src_dir": ".",
+  "dynamic_props": true,
+  "composition": {
+    "content_scale": 0.86,
+    "content_offset_y": 0.02
+  },
+  "clean_base": {
+    "file": "head_clean.png",
+    "has_wings": false,
+    "head_ellipse_src": [
+      0.5,
+      0.355,
+      0.195,
+      0.16
+    ],
+    "inward_root_extend_px": 16,
+    "fill_body_holes": true,
+    "black_fg_range": [
+      10.0,
+      28.0
+    ]
+  },
+  "pivots_src": {
+    "star_center": [
+      0.5,
+      0.625
+    ],
+    "left_eye": [
+      0.435,
+      0.39
+    ],
+    "right_eye": [
+      0.565,
+      0.39
+    ],
+    "nose": [
+      0.5,
+      0.405
+    ],
+    "mouth": [
+      0.5,
+      0.425
+    ],
+    "neck": [
+      0.5,
+      0.495
+    ],
+    "neck_blend_v": [
+      0.475,
+      0.545
+    ],
+    "body_anchor": [
+      0.5,
+      0.85
+    ],
+    "left_wing": [
+      0.33,
+      0.375
+    ],
+    "right_wing": [
+      0.67,
+      0.375
+    ],
+    "curl": [
+      0.5,
+      0.215
+    ]
+  },
+  "regions_src": {
+    "eye_box_half": [
+      0.052,
+      0.044
+    ],
+    "eyes_mask_ellipses": [
+      [
+        0.435,
+        0.39,
+        0.046,
+        0.04
+      ],
+      [
+        0.565,
+        0.39,
+        0.046,
+        0.04
+      ]
+    ],
+    "mouth_box_half": [
+      0.075,
+      0.044
+    ],
+    "mouth_cheeks_ellipse": [
+      0.5,
+      0.425,
+      0.095,
+      0.048
+    ],
+    "face_lower_ellipse": [
+      0.5,
+      0.415,
+      0.125,
+      0.068
+    ],
+    "pendant_ellipse": [
+      0.5,
+      0.625,
+      0.105,
+      0.105
+    ],
+    "curl_v_range": [
+      0.2,
+      0.27
+    ],
+    "pendant_v_range": [
+      0.54,
+      0.6,
+      0.72,
+      0.8
+    ],
+    "cheek_v_range": [
+      0.4,
+      0.43,
+      0.46,
+      0.49
+    ],
+    "wing_ref_len": 0.14
+  },
+  "props_config": {
+    "face_exclude_ellipse_uv": [
+      0.5,
+      0.395,
+      0.13,
+      0.085
+    ],
+    "waking_headset": {
+      "rect_uv": [
+        0.3,
+        0.17,
+        0.71,
+        0.49
+      ],
+      "pivot_uv": [
+        0.5,
+        0.24
+      ],
+      "follow": "head",
+      "exclude_face": true,
+      "diff_lo": 15.0,
+      "diff_hi": 30.0,
+      "close_sz": 9,
+      "open_sz": 3,
+      "fill_holes": false,
+      "chroma_boost": 24.0,
+      "intro_dy": -0.052,
+      "outro_dy": -0.05
+    },
+    "working_headphones": {
+      "rect_uv": [
+        0.28,
+        0.17,
+        0.72,
+        0.48
+      ],
+      "pivot_uv": [
+        0.5,
+        0.23
+      ],
+      "follow": "head",
+      "exclude_face": true,
+      "diff_lo": 15.0,
+      "diff_hi": 30.0,
+      "close_sz": 11,
+      "open_sz": 3,
+      "fill_holes": false,
+      "chroma_boost": 24.0,
+      "intro_dy": -0.055,
+      "outro_dy": -0.055
+    },
+    "working_laptop": {
+      "rect_uv": [
+        0.21,
+        0.71,
+        0.62,
+        0.94
+      ],
+      "pivot_uv": [
+        0.4,
+        0.83
+      ],
+      "follow": "body",
+      "diff_lo": 15.0,
+      "diff_hi": 30.0,
+      "close_sz": 15,
+      "open_sz": 5,
+      "fill_holes": true,
+      "chroma_boost": 22.0,
+      "intro_dy": 0.036,
+      "outro_dy": 0.036
+    },
+    "approval_shield": {
+      "rect_uv": [
+        0.43,
+        0.55,
+        0.57,
+        0.7
+      ],
+      "pivot_uv": [
+        0.5,
+        0.625
+      ],
+      "follow": "body",
+      "gold_boost": true,
+      "diff_lo": 22.0,
+      "diff_hi": 44.0,
+      "close_sz": 13,
+      "open_sz": 5,
+      "fill_holes": true
+    },
+    "celebrate_hat": {
+      "rect_uv": [
+        0.41,
+        0.03,
+        0.59,
+        0.24
+      ],
+      "pivot_uv": [
+        0.5,
+        0.21
+      ],
+      "follow": "head",
+      "diff_lo": 14.0,
+      "diff_hi": 28.0,
+      "close_sz": 13,
+      "open_sz": 3,
+      "fill_holes": true,
+      "intro_dy": -0.058,
+      "outro_dy": -0.058
+    }
+  },
+  "contour_align": {
+    "blink_upper_shift_src": 0.015,
+    "blink_half_shift_src": 0.01,
+    "mouth_oh_shift_src": 0.009,
+    "mouth_ah_shift_src": 0.014
+  },
+  "neutral": {
+    "smile_w": 0.1,
+    "glow_color": [
+      255,
+      212,
+      128
+    ],
+    "glow_intensity": 0.06,
+    "chin_lift": 0.02,
+    "eye_twinkle": 0.14
+  },
+  "theme_colors": {
+    "waking_glow": [
+      98,
+      245,
+      228
+    ],
+    "waking_ring": [
+      82,
+      230,
+      212
+    ],
+    "working_glow": [
+      116,
+      198,
+      255
+    ],
+    "working_sparkle_a": [
+      132,
+      220,
+      255
+    ],
+    "working_sparkle_b": [
+      255,
+      212,
+      136
+    ],
+    "making_glow": [
+      255,
+      218,
+      152
+    ],
+    "approval_glow": [
+      255,
+      194,
+      68
+    ],
+    "celebrate_glow": [
+      255,
+      220,
+      156
+    ],
+    "celebrate_sparkle_a": [
+      255,
+      168,
+      206
+    ],
+    "celebrate_sparkle_b": [
+      255,
+      224,
+      118
+    ]
+  },
+  "clips": [
+    [
+      "idle",
+      61,
+      false,
+      0,
+      0
+    ],
+    [
+      "idle_blink",
+      16,
+      false,
+      0,
+      0
+    ],
+    [
+      "waking",
+      76,
+      true,
+      12,
+      12
+    ],
+    [
+      "working",
+      94,
+      true,
+      12,
+      12
+    ],
+    [
+      "making_something",
+      78,
+      true,
+      10,
+      10
+    ],
+    [
+      "waiting_for_subagents",
+      70,
+      true,
+      12,
+      12
+    ],
+    [
+      "milestone_level_up",
+      70,
+      false,
+      0,
+      0
+    ]
+  ]
+}

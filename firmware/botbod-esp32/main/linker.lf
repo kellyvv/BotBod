@@ -1,0 +1,12 @@
+# 将 LVGL 9 最核心的软渲染、遮罩与样式查询热路径常驻零等待 IRAM
+# 移除低频控制文件（lv_tlsf/lv_draw_sw），为 10 KB bb_lvgl 栈留足安全余量且开机与稳态 dma_free 双超 70 KB
+[mapping:lvgl_hot_iram]
+archive: liblvgl__lvgl.a
+entries:
+    lv_obj_style (noflash_text)
+    lv_draw_sw_mask (noflash_text)
+    lv_draw_sw_mask_rect (noflash_text)
+    lv_draw_sw_fill (noflash_text)
+    lv_draw_sw_blend (noflash_text)
+    lv_draw_sw_letter (noflash_text)
+    lv_font_fmt_txt (noflash_text)

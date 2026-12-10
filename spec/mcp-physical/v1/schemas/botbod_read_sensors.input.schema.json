@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/mcp-physical/v1/schemas/botbod_read_sensors.input.schema.json",
+  "title": "botbod_read_sensors 入参契约",
+  "description": "只读查询终端自描述声明范围内的传感器读数（需 physical:read 作用域）。",
+  "type": "object",
+  "required": ["node_id"],
+  "properties": {
+    "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "sensor_names": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,27 @@
+[Unit]
+Description=BotBod Hub 自托管智能体物理中枢服务
+Documentation=https://github.com/botbod/botbod
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=botbod
+Group=botbod
+WorkingDirectory=/opt/botbod
+StateDirectory=botbod
+LogsDirectory=botbod
+EnvironmentFile=/etc/botbod/botbod.env
+ExecStart=/opt/botbod/.venv/bin/uvicorn botbod_hub.app:create_app --factory --host ${BOTBOD_HTTP_HOST} --port ${BOTBOD_HTTP_PORT}
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/botbod /var/log/botbod
+
+[Install]
+WantedBy=multi-user.target

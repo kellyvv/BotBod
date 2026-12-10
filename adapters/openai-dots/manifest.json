@@ -1,0 +1,93 @@
+{
+  "schema_version": "1.0",
+  "id": "openai-dots",
+  "display_name": "OpenAI Dots",
+  "version": "0.1.0",
+  "maturity": "bridge-hybrid",
+  "compatible_hub": ">=0.1.0,<0.2.0",
+  "description": "OpenAI Dots 混合桥接适配器：通过可替换传输层 DotsTransport（当前默认 Slack 私有频道桥）接收用户指令并推送线程回复，配合中枢远端物理 MCP 完成传感器读取与实体审批。",
+  "entrypoint": "botbod_adapter_openai_dots.adapter:OpenAIDotsAdapter",
+  "capabilities": {
+    "async_task": true,
+    "realtime_voice": false,
+    "outbound_mcp": true,
+    "approval_native": true
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "transport_backend": {
+        "type": "string",
+        "enum": ["slack_bridge", "slack", "native", "official_native"],
+        "default": "slack_bridge",
+        "description": "传输后端标识：默认使用 Slack 私有频道桥接，预留未来官方原生个人对话接口无缝切换。"
+      },
+      "slack_api_base_url": {
+        "type": "string",
+        "default": "https://slack.com/api",
+        "description": "Slack Web API 基础地址（同时兼容配置别名 slack_api_base 与 api_base_url）。"
+      },
+      "bot_token": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "Slack Bot 令牌（xoxb-...），仅用于出站发帖与拉取线程上下文。"
+      },
+      "signing_secret": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "Slack 应用签名密钥，用于校验 X-Slack-Signature 与 5 分钟防重放窗口。"
+      },
+      "verification_token": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "可选 Slack 旧版 url_verification 握手校验令牌。"
+      },
+      "default_channel_id": {
+        "type": "string",
+        "description": "默认投递的私有 Slack 频道 ID（兼容别名 default_channel 与 channel）。"
+      },
+      "allowed_channel_ids": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "允许接收回调的 Slack 频道白名单（兼容别名 allowed_channels）；未授权频道事件将被静默审计丢弃。"
+      },
+      "self_bot_id": {
+        "type": "string",
+        "description": "中枢自身在 Slack 中的 Bot ID（B 开头），用于精准过滤自身回声。"
+      },
+      "self_user_id": {
+        "type": "string",
+        "description": "中枢自身在 Slack 中的 User ID（U 开头，兼容别名 self_bot_user_id），用于精准过滤自身回声。"
+      },
+      "dots_bot_id": {
+        "type": "string",
+        "description": "可选 OpenAI Dots 在 Slack 中的机器人 ID，辅助识别与优先放行 Dots 回复。"
+      },
+      "max_retries": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 10,
+        "default": 2,
+        "description": "遇到 HTTP 429 或瞬时网络故障时的最大重试次数。"
+      },
+      "retry_delay_s": {
+        "type": "number",
+        "minimum": 0,
+        "default": 0.25,
+        "description": "无 Retry-After 响应头时的基础退避秒数。"
+      },
+      "native_api_base_url": {
+        "type": "string",
+        "description": "预留官方个人对话 API 基础地址。"
+      },
+      "native_api_key": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "预留官方个人对话 API 凭据密钥。"
+      }
+    },
+    "additionalProperties": true
+  },
+  "author": "BotBod 团队",
+  "license": "Apache-2.0"
+}

@@ -1,0 +1,35 @@
+{
+  "schema_version": "1.0",
+  "status": "planned_placeholder",
+  "wake_phrase": "Hey BotBod",
+  "license_target": "Apache-2.0",
+  "dataset_license_requirements": [
+    "Apache-2.0",
+    "CC0-1.0"
+  ],
+  "default_enabled_in_firmware": false,
+  "firmware_kconfig": {
+    "CONFIG_BOTBOD_WAKEWORD_ENABLE": "n"
+  },
+  "audio_contract": {
+    "sample_rate_hz": 16000,
+    "channels": 1,
+    "sample_format": "s16le",
+    "window_ms": 30,
+    "stride_ms": 10,
+    "feature_channels": 40,
+    "freq_range_hz": [125, 7500]
+  },
+  "runtime_contract": {
+    "framework": "executorch-espnn-int8",
+    "state_tensor_count": 6,
+    "state_tensor_dtype": "int8",
+    "state_bytes_total": 2160,
+    "max_model_bytes": 65536
+  },
+  "planned_artifacts": [
+    "hey_botbod.pte",
+    "hey_botbod_config.json"
+  ],
+  "notes": "当前阶段仅作为开源唤醒词演进接口占位，不包含权重模型二进制，固件默认保持唤醒词关闭。"
+}

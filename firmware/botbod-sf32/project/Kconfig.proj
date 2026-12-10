@@ -1,0 +1,5 @@
+# BotBod SF32LB52 应用配置项
+config CUSTOM_MEM_MAP
+    bool
+    select custom_mem_map
+    default y

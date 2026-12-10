@@ -1,0 +1,30 @@
+id: a2a-agent
+name: A2A 远端智能体（自动发现）
+driver: a2a
+icon: a2a
+category: multi-agent-mcp
+priority: 12
+suggested_bot_id: a2a-agent
+description: 只需粘贴一个地址，自动抓取 /.well-known/agent-card.json 解析智能体技能与能力，原生支持 OpenClaw A2A、Google ADK、LangGraph、CrewAI。
+tags: [A2A 标准, 零填表, 异步长任务]
+discovery:
+  probe_path: /.well-known/agent-card.json
+fields:
+  - key: agent_url
+    label: A2A 智能体根地址
+    required: true
+    placeholder: https://my-agent.example.com 或 http://127.0.0.1:18789
+    description: 自动探测 /.well-known/agent-card.json 获取名称、技能列表与 RPC 端点
+  - key: api_key
+    label: 访问令牌（可选）
+    secret: true
+    placeholder: 若远端 Agent Card 声明需要鉴权请填写
+  - key: prefer_streaming
+    label: 优先启用 SSE 流式吐字
+    type: boolean
+    default: true
+    advanced: true
+  - key: auth_header_name
+    label: 鉴权请求头名称
+    default: Authorization
+    advanced: true

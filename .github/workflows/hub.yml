@@ -1,0 +1,75 @@
+name: 中枢核心服务与南向网关
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "hub/**"
+      - "spec/**"
+      - "adapters/**"
+      - "companion/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - ".github/workflows/hub.yml"
+  push:
+    branches: [main]
+    paths:
+      - "hub/**"
+      - "spec/**"
+      - "adapters/**"
+      - "companion/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - ".github/workflows/hub.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hub-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  hub-tests:
+    name: 中枢单元测试与契约对拍
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 缓存 pip 依赖
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-py312-hub-${{ hashFiles('pyproject.toml', 'hub/pyproject.toml', 'companion/pyproject.toml', 'adapters/*/pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-py312-hub-
+
+      - name: 探测并运行中枢测试套件
+        run: |
+          if [ ! -f "hub/pyproject.toml" ]; then
+            echo "hub/pyproject.toml 尚未创建（处于基础基线阶段），跳过中枢测试"
+            exit 0
+          fi
+          python -m pip install --upgrade pip
+          python -m pip install -e "./hub[dev]" || python -m pip install -e "./hub" pytest pytest-asyncio httpx websockets
+          python -m pip install --no-deps -e "./adapters/_sdk" -e "./companion"
+          for pkg in adapters/*/; do
+            if [ -f "${pkg}pyproject.toml" ] && [ "${pkg}" != "adapters/_sdk/" ]; then
+              python -m pip install --no-deps -e "${pkg}"
+            fi
+          done
+          if command -v ruff >/dev/null 2>&1; then
+            ruff check hub tests
+          fi
+          python -m pytest hub/tests tests/tier5 -v
+          python -m pytest tests/e2e -v

@@ -1,0 +1,94 @@
+{
+  "schema_version": "1.0",
+  "id": "local-companion",
+  "display_name": "本地伴侣守护桥（Unix 套接字）",
+  "version": "0.1.0",
+  "maturity": "companion-sdk",
+  "compatible_hub": ">=0.1.0,<0.2.0",
+  "description": "个人自用可选本地伴侣守护桥接插件（不进入默认发行配置）：仅通过用户本机自部署伴侣守护进程的 Unix 域套接字进行单行协议桥接，零默认凭据、零硬编码域名、零外网直连。",
+  "entrypoint": "botbod_adapter_local_companion.adapter:LocalCompanionAdapter",
+  "capabilities": {
+    "async_task": true,
+    "realtime_voice": false,
+    "outbound_mcp": true,
+    "approval_native": true
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "socket_path": {
+        "type": "string",
+        "minLength": 1,
+        "description": "用户本机自部署伴侣守护进程的 Unix 域套接字绝对路径（优先级低于显式入参，高于环境变量 BOTBOD_LOCAL_COMPANION_SOCKET_PATH）"
+      },
+      "max_line_bytes": {
+        "type": "integer",
+        "minimum": 1024,
+        "maximum": 4194304,
+        "default": 4194304,
+        "description": "单行 JSON 请求与响应字节上限，最高不超过 4194304 字节"
+      },
+      "connect_timeout_s": {
+        "type": "number",
+        "minimum": 0.1,
+        "maximum": 60.0,
+        "default": 2.0,
+        "description": "本机 Unix 域套接字连接超时秒数"
+      },
+      "request_timeout_s": {
+        "type": "number",
+        "minimum": 0.5,
+        "maximum": 600.0,
+        "default": 5.0,
+        "description": "单行控制或派发请求读写超时秒数"
+      },
+      "write_timeout_s": {
+        "type": "number",
+        "minimum": 0.5,
+        "maximum": 60.0,
+        "default": 10.0,
+        "description": "套接字写入与刷盘超时秒数"
+      },
+      "heartbeat_interval_s": {
+        "type": "number",
+        "minimum": 0.1,
+        "maximum": 300.0,
+        "description": "可选事件订阅流心跳探测周期（秒；未设置时仅被动接收服务端心跳与事件帧）"
+      },
+      "reply_wait_s": {
+        "type": "number",
+        "minimum": 1.0,
+        "maximum": 600.0,
+        "description": "可选同步等待回复时间窗（1 至 600 秒；未设置时默认异步非阻塞派发）"
+      },
+      "subscribe_session_id": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9-]{1,64}$",
+        "description": "可选限定订阅的会话标识，未设置时默认全局订阅事件流"
+      },
+      "token": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "禁止配置的个人服务令牌字段，若传入非空值将被立即脱敏拒绝"
+      },
+      "sdk_token": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "禁止配置的伴侣开发令牌字段，若传入非空值将被立即脱敏拒绝"
+      },
+      "access_token": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "禁止配置的访问凭据字段，若传入非空值将被立即脱敏拒绝"
+      },
+      "api_key": {
+        "type": "string",
+        "writeOnly": true,
+        "description": "禁止配置的接口密钥字段，若传入非空值将被立即脱敏拒绝"
+      }
+    },
+    "additionalProperties": true
+  },
+  "author": "BotBod 团队",
+  "license": "Apache-2.0"
+}

@@ -1,0 +1,24 @@
+id: chatgpt-mcp
+name: ChatGPT / 通用 MCP 双向信箱
+driver: mcp-bidirectional
+icon: mcp
+category: multi-agent-mcp
+priority: 22
+suggested_bot_id: chatgpt-mcp
+requires_public_url: true
+description: 让 ChatGPT 连接器、Claude Desktop、Cursor 等一切 MCP 客户端拥有听觉与声音：通过 /mcp/channel 收听硬件语音信箱并回声播报。
+tags: [双向 MCP, 语音信箱, 通用标准]
+onboarding_hint: 在 MCP 客户端挂载本中枢 /mcp/channel 并附带 Bearer 令牌即可双向听与说。
+fields:
+  - key: client_kind
+    label: MCP 客户端类型
+    default: chatgpt
+    enum:
+      - chatgpt
+      - claude_desktop
+      - cursor
+      - generic_mcp
+  - key: inbox_mode
+    label: 监听模式
+    default: wait_or_channel
+    advanced: true

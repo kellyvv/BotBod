@@ -1,0 +1,206 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/adapter-abi/v1/events.schema.json",
+  "title": "Adapter-ABI/1.0 生命周期出站事件契约",
+  "description": "定义适配器通过 subscribe_events(sink) 向中枢事件总线推送的全部 8 类标准生命周期事件。",
+  "type": "object",
+  "required": ["event_type", "bot_id", "session_id", "ts_ms", "payload"],
+  "properties": {
+    "event_type": {
+      "type": "string",
+      "enum": [
+        "agent_status",
+        "text_delta",
+        "assistant_card",
+        "approval_prompt",
+        "tts_audio",
+        "device_invoke",
+        "task_done",
+        "task_error"
+      ]
+    },
+    "bot_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$"
+    },
+    "session_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "ts_ms": { "type": "integer", "minimum": 0 },
+    "payload": { "type": "object" }
+  },
+  "$defs": {
+    "errorEnvelope": {
+      "type": "object",
+      "required": ["code", "message", "retryable", "retry_after_ms", "upstream_status"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "AUTH_INVALID",
+            "AUTH_EXPIRED",
+            "PERMISSION_DENIED",
+            "RATE_LIMITED",
+            "UPSTREAM_TIMEOUT",
+            "UPSTREAM_UNAVAILABLE",
+            "INVALID_TURN_CONTEXT",
+            "TASK_NOT_FOUND",
+            "APPROVAL_EXPIRED",
+            "UNSUPPORTED_CAPABILITY",
+            "BRIDGE_DISCONNECTED",
+            "PROTOCOL_ERROR",
+            "INTERNAL_ERROR"
+          ]
+        },
+        "message": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "retryable": { "type": "boolean" },
+        "retry_after_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "upstream_status": { "type": ["integer", "null"], "minimum": 100, "maximum": 599 }
+      },
+      "additionalProperties": false
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "event_type": { "const": "agent_status" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["state"],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "idle",
+                  "listening",
+                  "thinking",
+                  "responding",
+                  "speaking",
+                  "waiting_approval",
+                  "error",
+                  "offline"
+                ]
+              },
+              "detail": { "type": "string", "maxLength": 256 }
+            },
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "event_type": { "const": "text_delta" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["text", "final"],
+            "properties": {
+              "text": { "type": "string" },
+              "final": { "type": "boolean" }
+            },
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "event_type": { "const": "assistant_card" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["card_id", "title", "body"],
+            "properties": {
+              "card_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "title": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "body": { "type": "string", "minLength": 1, "maxLength": 2048 }
+            },
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "event_type": { "const": "approval_prompt" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["approval_id", "interaction_id", "title", "summary", "risk_level"],
+            "properties": {
+              "approval_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "interaction_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "title": { "type": "string", "minLength": 1, "maxLength": 96 },
+              "summary": { "type": "string", "minLength": 1, "maxLength": 512 },
+              "risk_level": { "type": "string", "enum": ["low", "medium", "high", "critical"] }
+            },
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "event_type": { "const": "tts_audio" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["mime_type", "chunk_b64", "final"],
+            "properties": {
+              "mime_type": { "type": "string", "enum": ["audio/mpeg", "audio/pcm", "audio/opus"] },
+              "chunk_b64": { "type": "string" },
+              "final": { "type": "boolean" }
+            },
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "event_type": { "const": "device_invoke" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["invoke_id", "command", "params"],
+            "properties": {
+              "invoke_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "command": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "params": { "type": "object" }
+            },
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "event_type": { "const": "task_done" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["final_state"],
+            "properties": {
+              "final_state": { "type": "string", "enum": ["completed", "cancelled"] },
+              "summary_text": { "type": "string" }
+            },
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "event_type": { "const": "task_error" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/errorEnvelope"
+          }
+        }
+      }
+    }
+  ],
+  "additionalProperties": false
+}

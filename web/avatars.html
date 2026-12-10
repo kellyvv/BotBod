@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>BotBod 60 FPS 角色画廊 · 一键热刷换装</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="stylesheet" href="./avatars-gallery.css">
+  <!-- 固定 esp-web-tools 10.4.0 版本，与 flasher-hooks.js 共享 USB 过滤与闪存容量保护 -->
+  <script type="module" src="https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-button.js?module"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand-mark" aria-hidden="true">BB</div>
+      <div>
+        <div class="brand-title" id="brand-title">BotBod 60 FPS 角色画廊</div>
+        <div class="brand-sub" id="brand-sub">微雪 ESP32-S3-Touch-AMOLED-1.75C 圆屏媒体流一键热刷</div>
+      </div>
+    </div>
+    <nav class="top-nav" aria-label="主导航">
+      <a class="nav-pill" href="./index.html" id="nav-flasher">完整固件刷机台</a>
+      <a class="nav-pill" href="./console.html" id="nav-console">统一控制台</a>
+      <div class="lang-switch" role="group" aria-label="Language">
+        <button type="button" data-gallery-lang="zh-CN" aria-pressed="true">简体中文</button>
+        <button type="button" data-gallery-lang="en" aria-pressed="false">EN</button>
+      </div>
+    </nav>
+  </header>
+
+  <main class="page-wrap">
+    <section class="hero">
+      <span class="hero-kicker" id="hero-kicker">466×466 AMOLED · 原生 60 FPS · BC1 块级差分流</span>
+      <h1 id="hero-title">点一下，免重编为你的 BotBod 热刷全新 60 FPS 灵魂</h1>
+      <p class="hero-desc" id="hero-desc">全部角色均已通过纯黑居中归一化、分层柔体骨骼与三段式无缝衔接渲染、MMU 零拷贝热点前置及固件同源 C11 全帧零误差校验。支持直接通过浏览器 Web Serial 仅热刷 0xC20000 媒体分区。</p>
+    </section>
+
+    <noscript>
+      <p class="status-banner error">本角色画廊需要启用 JavaScript，请开启后使用桌面端 Chrome 或 Edge 浏览器访问。</p>
+    </noscript>
+
+    <section class="control-bar" aria-label="筛选与烧录模式">
+      <div class="filter-group">
+        <button type="button" class="chip" id="filter-all" data-series="all" aria-pressed="true">全部角色</button>
+        <button type="button" class="chip" id="filter-classic7" data-series="classic7" aria-pressed="false">经典七重奏</button>
+        <button type="button" class="chip" id="filter-botbod" data-series="botbod" aria-pressed="false">BotBod 原创</button>
+        <input type="search" class="search-input" id="avatar-search" placeholder="搜索角色名或标签…" aria-label="搜索角色">
+      </div>
+      <div class="mode-box">
+        <div class="mode-toggle" role="group" aria-label="烧录模式">
+          <button type="button" id="mode-media" data-mode="media" aria-pressed="true">极速热刷形象（推荐）</button>
+          <button type="button" id="mode-full" data-mode="full" aria-pressed="false">首次完整安装（固件+形象）</button>
+        </div>
+      </div>
+    </section>
+
+    <p class="mode-hint" id="mode-hint">极速热刷模式：仅向 0xC20000 媒体分区写入所选 .bbdv 文件（微雪 1.75C 在 921600 波特率下实测约 35~100 秒，依角色包体大小而定），绝不擦除已烧录固件、Wi-Fi 与 NVS 配对配置。</p>
+    <p class="status-banner" id="gallery-status" role="status" aria-live="polite" hidden></p>
+
+    <section class="avatar-grid" id="avatar-grid" aria-label="60 FPS 角色列表"></section>
+
+    <section class="cli-box" aria-label="命令行快速热刷">
+      <h3 id="cli-heading">也支持命令行纯热刷换装（连接 USB 后单条命令直刷，无需压测等待）</h3>
+      <code class="cli-code" id="cli-command">.venv/bin/python var/flash_and_bench.py --media-only --media var/jelly_blob_466.bbdv --baud 921600 --no-bench</code>
+    </section>
+
+    <footer class="page-foot" id="footer-note">
+      提示：请先关闭其他占用串口的终端工具再点击热刷；所有清单均通过 NVS 区间 [0x11000, 0x1D000) 保护门控。
+    </footer>
+  </main>
+
+  <div class="modal-backdrop" id="avatar-modal" hidden role="dialog" aria-modal="true" aria-label="角色详情与 7 态动作预览"></div>
+
+  <script type="module" src="./avatars-gallery.js"></script>
+</body>
+</html>

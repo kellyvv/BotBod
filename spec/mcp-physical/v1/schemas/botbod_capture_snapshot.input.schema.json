@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botbod.dev/spec/mcp-physical/v1/schemas/botbod_capture_snapshot.input.schema.json",
+  "title": "botbod_capture_snapshot 入参契约",
+  "description": "请求授权物理终端拍摄单帧静态图像（需 physical:camera 作用域及本地授权开关）。",
+  "type": "object",
+  "required": ["node_id", "reason"],
+  "properties": {
+    "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "reason": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "max_width": { "type": "integer", "minimum": 64, "maximum": 1920 },
+    "require_fresh_confirm": { "type": "boolean" }
+  },
+  "additionalProperties": false
+}
