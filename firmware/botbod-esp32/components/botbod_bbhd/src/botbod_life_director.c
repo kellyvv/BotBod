@@ -163,7 +163,8 @@ void botbod_life_director_on_base_state(botbod_life_director_t *d,
     if (base_state == (uint16_t)BOTBOD_BBDV_CLIP_WORKING) {
         d->work_loop_count = 0u;
         d->next_work_sub_loops = dir_sample_work_sub_loops(d, true);
-        if (d->override_priority <= (uint8_t)BOTBOD_DIR_PRIO_SPONTANEOUS) {
+        /* 主动进入工作/思考态时清除自发、摸头与惊觉覆盖（保留调试点播与翻转眩晕），杜绝语音提交被低优互动卡滞 */
+        if (d->override_priority <= (uint8_t)BOTBOD_DIR_PRIO_STARTLE) {
             botbod_life_director_clear_override(d, now_ms);
         }
         return;
@@ -180,7 +181,15 @@ void botbod_life_director_on_base_state(botbod_life_director_t *d,
          * 保留 override_from_working 让子动作顺滑收尾回到 working 枢纽帧，再经由三段式 Outro 摘耳机优雅退场。 */
         return;
     }
-    /* 其他常规活跃态（唤醒/发言/欢呼）清掉自发覆盖 */
+    /* 主动语音交互（唤醒/发言）及时清除摸头与惊觉覆盖，避免用户按下语音键后被撒娇/惊觉死占 1~2 秒再突兀硬切 */
+    if (base_state == (uint16_t)BOTBOD_BBDV_CLIP_WAKING ||
+        base_state == (uint16_t)BOTBOD_BBDV_CLIP_SPEAKING) {
+        if (d->override_priority <= (uint8_t)BOTBOD_DIR_PRIO_STARTLE) {
+            botbod_life_director_clear_override(d, now_ms);
+        }
+        return;
+    }
+    /* 其他常规活跃态（欢呼等）清掉自发覆盖 */
     if (d->override_priority <= (uint8_t)BOTBOD_DIR_PRIO_SPONTANEOUS) {
         botbod_life_director_clear_override(d, now_ms);
     }

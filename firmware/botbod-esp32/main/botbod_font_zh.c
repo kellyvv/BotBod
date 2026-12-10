@@ -1,6 +1,6 @@
 /*
  * Copyright (c) BotBod Contributors
- * 由 gen_ui_fonts.py 生成的圆屏 16/18/22/28 px (4-bpp RLE+XOR) + 40 px (8-bpp) 字库
+ * 由 gen_ui_fonts.py 生成的 BotBod 圆屏极简风格 16/18/22/28 px (4-bpp RLE+XOR) + 40 px (8-bpp) 字库
  * - 16/18/22 px：全量 GB2312 一级汉字(3,755) + 现代高频字 + 源码汉字 + 完整中英文标点
  * - 28 px：大号精简主标题与滑动确认标题（配置 .fallback = &botbod_font_zh_22 兜底零缺字）
  * - 40 px：快捷面板大号等宽实时数字时钟（8-bpp 零拷贝静态位图）

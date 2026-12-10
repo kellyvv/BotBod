@@ -1,6 +1,6 @@
 /*
  * Copyright (c) BotBod Contributors
- * 由 gen_ui_icons.py 自动生成的圆屏 24x24 图标与有机异形快捷按钮 A8 蒙版库
+ * 由 gen_ui_icons.py 自动生成的 BotBod 圆屏极简风格 24x24 图标与有机异形快捷按钮 A8 蒙版库
  * 支持 LVGL 9 实时动态主题着色（lv_obj_set_style_image_recolor），总计约 30 KiB Flash
  * SPDX-License-Identifier: Apache-2.0
  */

@@ -114,11 +114,34 @@ bool botbod_disp_present_home(const uint16_t *avatar_buf, int32_t offset_y,
                               int32_t pill_w, int32_t pill_h,
                               const uint16_t *sub_buf, int32_t sub_x, int32_t sub_y,
                               int32_t sub_w, int32_t sub_h);
+bool botbod_disp_present_bg_pill(const uint16_t *bg_buf,
+                                 int32_t req_y0, int32_t req_y1,
+                                 const uint16_t *pill_buf, int32_t pill_x, int32_t pill_y,
+                                 int32_t pill_w, int32_t pill_h);
 bool botbod_disp_present_modal(const uint16_t *bg_buf, const uint16_t *card_buf,
                                int32_t card_x, int32_t card_y,
                                int32_t card_w, int32_t card_h,
                                int32_t card_radius,
                                int32_t req_y0, int32_t req_y1);
+bool botbod_disp_present_modal_ex(const uint16_t *bg_buf, const uint16_t *card_buf,
+                                  int32_t card_x, int32_t card_y,
+                                  int32_t card_w, int32_t card_h,
+                                  int32_t card_radius,
+                                  uint8_t card_opa, uint8_t bg_dim_q8,
+                                  int32_t req_y0, int32_t req_y1);
+/* 全屏 60 FPS 硬件双条带转场类型（复用合成器双页 PSRAM 快照与 128 位 PIE 引擎，零额外内存分配） */
+typedef enum {
+    BOTBOD_TRANS_SLIDE_UP = 0,
+    BOTBOD_TRANS_SLIDE_DOWN = 1,
+    BOTBOD_TRANS_EXIT_DOWN = 2,
+    BOTBOD_TRANS_EXIT_UP = 3,
+    BOTBOD_TRANS_PUSH_LEFT = 4,
+    BOTBOD_TRANS_POP_RIGHT = 5,
+    BOTBOD_TRANS_FADE_LIFT = 6,
+    BOTBOD_TRANS_FADE_DROP = 7,
+} botbod_disp_trans_kind_t;
+bool botbod_disp_present_transition(const uint16_t *from_buf, const uint16_t *to_buf,
+                                    botbod_disp_trans_kind_t kind, uint8_t prog_q8);
 bool botbod_disp_present_swipe(const uint16_t *page_left, const uint16_t *page_right,
                                int32_t split_x, int32_t left_src_x,
                                int32_t dot_page_idx, int32_t dot_frac_q8);
@@ -136,10 +159,14 @@ void botbod_disp_set_home_voice_arc(const uint32_t *argb8888,
 void botbod_disp_set_theme_accent(uint32_t hex_rgb);
 /* 主页字幕/回复卡叠加模式：0 = 无框纯白思考短词（透明底叠加），1 = 浅冰白 r=28 圆角实心回复卡直出 */
 void botbod_disp_set_home_sub_mode(uint8_t mode);
-/* 主页精灵硬件合成垂直构图偏移（常态 0，思考态 -34，回复态 +128，与 LVGL 仿真器像素一致） */
+/* 主页字幕/回复卡平滑透明度（0..255，255 走零开销 128 位矢量直出，中间值硬件平滑淡入淡出） */
+void botbod_disp_set_home_sub_opa(uint8_t opa);
+/* 主页精灵硬件合成垂直构图偏移（常态 0，思考态 -34，回复态 +128，支持 60 FPS 逐帧平滑插值） */
 void botbod_disp_set_home_compose_shift(int32_t shift_y);
 /* 主页回复态顶部主题微光条（随实时语音电平律动）与 3 枚小圆点硬件条带直出控制 */
 void botbod_disp_set_home_reply_chrome(bool visible, uint8_t audio_lvl_q8);
+/* 主页回复态顶部微光条与 3 枚小圆点透明度（0..255，平滑淡入淡出） */
+void botbod_disp_set_home_reply_chrome_opa(uint8_t opa);
 
 #ifdef __cplusplus
 }

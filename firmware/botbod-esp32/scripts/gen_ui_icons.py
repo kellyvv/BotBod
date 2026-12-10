@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 BotBod Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""生成 BotBod 圆屏 24x24 8-bpp 超采样抗锯齿 LVGL 9 A8 线性图标与有机异形按钮蒙版静态头文件。
+"""生成 BotBod 圆屏极简 24x24 8-bpp 超采样 LVGL 9 A8 线性图标与异形按钮蒙版静态头文件。
 
 每枚图标采用 8 倍超采样精密矢量绘制并 Lanczos 下采样输出标准 LV_COLOR_FORMAT_A8 透明蒙版，
 可在 ESP32-S3 真机上零拷贝实时跟随 6 色主题着色。
@@ -64,7 +64,7 @@ def _arc_round(
 
 
 def draw_sun() -> Image.Image:
-    """太阳外观图标（一级设置 Appearance / Display 图标）"""
+    """太阳外观图标（一级设置 Appearance / Display 线性图标）"""
     img, d = _new()
     cx, cy = 12.0, 12.0
     r_core = 4.2 * SS
@@ -80,7 +80,7 @@ def draw_sun() -> Image.Image:
 
 
 def draw_contrast() -> Image.Image:
-    """紧凑亮度对比圆标（亮度粗药丸滑块左端图标：左半实心+外环）"""
+    """紧凑亮度对比圆标（亮度粗药丸滑块左端高对比图标：左半实心+外环）"""
     img, d = _new()
     cx, cy = 12.0, 12.0
     # 外圈圆环（紧凑圆润，留足四周内距绝不挤满胶囊左端）
@@ -160,7 +160,7 @@ def draw_sparkle() -> Image.Image:
 
 
 def draw_avatar() -> Image.Image:
-    """智能体/外观笑脸图标（圆润笑脸徽章）"""
+    """智能体/外观笑脸图标（圆润极简笑脸徽章）"""
     img, d = _new()
     d.ellipse((3.2 * SS, 3.2 * SS, 20.8 * SS, 20.8 * SS), fill=255)
     # 挖空双眼与可爱弧形微笑
@@ -223,7 +223,7 @@ def draw_bolt() -> Image.Image:
 
 
 def draw_wifi() -> Image.Image:
-    """无线连接图标（Connectivity Wi-Fi 扇形弧）"""
+    """无线连接图标（连接设置 Wi-Fi 扇形弧线标）"""
     img, d = _new()
     _arc_round(d, 12.0, 18.2, 12.4, -134, -46, 2.0)
     _arc_round(d, 12.0, 18.2, 8.2, -132, -48, 2.0)
@@ -234,7 +234,7 @@ def draw_wifi() -> Image.Image:
 
 
 def draw_power() -> Image.Image:
-    """电源重启图标（Power 电源线标）"""
+    """电源重启图标（设备页电源线标）"""
     img, d = _new()
     _arc_round(d, 12.0, 12.8, 7.6, -54, 234, 2.05)
     _line_round(d, 12.0, 3.6, 12.0, 11.4, 2.05)
@@ -242,7 +242,7 @@ def draw_power() -> Image.Image:
 
 
 def draw_trash() -> Image.Image:
-    """重置设备实心垃圾桶图标（Reset 饱满圆润实心垃圾桶）"""
+    """重置设备实心垃圾桶图标（设备页饱满圆润实心垃圾桶图标）"""
     img, d = _new()
     # 顶盖与拱形小提手
     _line_round(d, 4.6, 6.6, 19.4, 6.6, 2.2)
@@ -262,7 +262,7 @@ def draw_trash() -> Image.Image:
 
 
 def draw_sliders() -> Image.Image:
-    """设备配置三轨滑条图标（Device 三轨滑条图标）"""
+    """设备配置三轨滑条图标（设备设置项图标）"""
     img, d = _new()
     for y, kx in ((6.2, 9.0), (12.0, 15.2), (17.8, 10.8)):
         _line_round(d, 4.2, y, 19.8, y, 1.85)
@@ -296,7 +296,7 @@ def draw_chevron() -> Image.Image:
 
 
 def draw_note_wave() -> Image.Image:
-    """语音笔记五柱波形图标（快捷面板中央按钮声波图标）"""
+    """语音笔记五柱波形图标（快捷面板中央主按钮声波图标）"""
     img, d = _new()
     xs = (5.0, 8.5, 12.0, 15.5, 19.0)
     hs = (3.4, 6.2, 8.2, 5.8, 3.2)
@@ -420,7 +420,7 @@ def main() -> None:
     lines = [
         "/*",
         " * Copyright (c) BotBod Contributors",
-        " * 由 gen_ui_icons.py 自动生成的圆屏 24x24 图标与有机异形快捷按钮 A8 蒙版库",
+        " * 由 gen_ui_icons.py 生成的 BotBod 圆屏极简 24x24 图标与有机异形快捷按钮 A8 蒙版库",
         " * 支持 LVGL 9 实时动态主题着色（lv_obj_set_style_image_recolor），总计约 30 KiB Flash",
         " * SPDX-License-Identifier: Apache-2.0",
         " */",
@@ -466,8 +466,8 @@ def main() -> None:
     preview_path.parent.mkdir(parents=True, exist_ok=True)
     preview_sheet.save(preview_path)
     print(
-        f"已生成 {out_h}: {len(ICONS)} 枚 24x24 图标 + 1 枚 56x56 高清角色徽标 + "
-        f"{len(SHAPES)} 枚有机异形按钮蒙版, "
+        f"已生成 {out_h}: {len(ICONS)} 枚 24x24 图标 + 1 枚 56x56 高清角色徽标 "
+        f"+ {len(SHAPES)} 枚有机异形按钮蒙版, "
         f"共 {total_bytes / 1024:.2f} KiB, 预览图: {preview_path}"
     )
 

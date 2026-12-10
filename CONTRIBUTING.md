@@ -15,6 +15,17 @@ Thank you for helping build the open-source paradigm for personal AI agent hardw
    - Use our non-GPL pipeline under `firmware/assets/avatar3d/` to render pitch-black AMOLED 60 FPS loops and pack `BBDV01` streams.
    - Ensure all artwork and generated assets are 100% original and compatible with **Apache-2.0**.
 
+## Branching & Release Model
+
+BotBod uses a structured two-tier branching model so `main` always stays flash-ready and Green CI:
+
+- **`main`** — Production release branch. Only receives verified release merges (`release/vX.Y.Z`) or urgent `hotfix/*` merges. Every release on `main` is tagged (`vX.Y.Z`), publishes prebuilt firmware and `BBDV01` avatar streams to GitHub Releases, and automatically refreshes the GitHub Pages Web Flasher.
+- **`develop`** — Default integration branch for ongoing work. Open feature and fix Pull Requests against `develop` (all CI suites run on both `main` and `develop`).
+- **`feat/<scope>-<topic>`** — Feature branches created from `develop` (e.g., `feat/esp32-v0.2.0-ui-smooth-60fps`, `feat/board-s3-box3`).
+- **`fix/<scope>-<topic>`** — Bug-fix branches created from `develop`.
+- **`release/vX.Y.Z`** — Release stabilization branch cut from `develop`, validated end-to-end (host sanitizers, compliance gate, unit tests, and real-hardware 80 MHz soak), then merged into both `main` and `develop`.
+- **`hotfix/<topic>`** — Critical production fixes cut from `main` and merged back into both `main` and `develop`.
+
 ## Mandatory Pre-PR Checklist
 
 Before opening a Pull Request, please read [`AGENTS.md`](AGENTS.md) and run our local checks:

@@ -1003,6 +1003,23 @@ int main(void) {
     }
     assert(rub_varied >= 4u);
 
+    /* 5D. 主动语音交互（唤醒/工作/发言）须立即抢占清除摸头与惊觉覆盖，同时保留调试点播与翻转眩晕 */
+    botbod_life_director_t vp;
+    botbod_life_director_init(&vp, mask16, false, 314u, 20000LL);
+    assert(botbod_life_director_on_pet(&vp, false, 20500LL, &out));
+    assert(botbod_life_director_peek_override(&vp) != BOTBOD_DIRECTOR_NONE);
+    botbod_life_director_on_base_state(&vp, BOTBOD_BBDV_CLIP_WAKING, 20600LL);
+    assert(botbod_life_director_peek_override(&vp) == BOTBOD_DIRECTOR_NONE);
+    botbod_life_director_on_base_state(&vp, BOTBOD_BBDV_CLIP_IDLE, 21000LL);
+    assert(botbod_life_director_on_startle(&vp, BOTBOD_STARTLE_SHAKE, 26000LL, &out));
+    assert(botbod_life_director_peek_override(&vp) == BOTBOD_BBDV_CLIP_ALERT_STARTLE);
+    botbod_life_director_on_base_state(&vp, BOTBOD_BBDV_CLIP_WORKING, 26100LL);
+    assert(botbod_life_director_peek_override(&vp) == BOTBOD_DIRECTOR_NONE);
+    /* 手动点播仍不被语音态误清 */
+    assert(botbod_life_director_force_clip(&vp, BOTBOD_BBDV_CLIP_IDLE_WAVE, 26200LL));
+    botbod_life_director_on_base_state(&vp, BOTBOD_BBDV_CLIP_SPEAKING, 26300LL);
+    assert(botbod_life_director_peek_override(&vp) == BOTBOD_BBDV_CLIP_IDLE_WAVE);
+
     /* 6. 空指针与越界点播防御 */
     botbod_life_director_init(NULL, 0u, false, 0u, 0LL);
     assert(!botbod_life_director_force_clip(&p, 24u, wt));
@@ -1035,3 +1052,156 @@ int main(void) {
     )
     proc = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
     assert "PASS: life director C11 tests" in proc.stdout
+
+
+def test_botbod_zh_font_gb2312_and_list_alignment_regression() -> None:
+    """核验 4-bpp 压缩中文字库覆盖全量 GB2312 一级汉字、28 px 兜底及列表偶对称。"""
+    import re
+
+    sdk = (ESP32_DIR / "sdkconfig.defaults").read_text(encoding="utf-8")
+    assert "CONFIG_LV_USE_FONT_COMPRESSED=y" in sdk, "必须开启 LVGL 9 压缩字体支持以容纳全量中文"
+
+    lv_conf = (ESP32_DIR / "tests" / "ui_sim" / "lv_conf.h").read_text(encoding="utf-8")
+    assert re.search(r"#define\s+LV_USE_FONT_COMPRESSED\s+1\b", lv_conf), (
+        "主机仿真 lv_conf.h 必须与固件一致开启 LV_USE_FONT_COMPRESSED=1"
+    )
+
+    font_src = (ESP32_DIR / "main" / "botbod_font_zh.c").read_text(encoding="utf-8")
+    assert ".fallback = &botbod_font_zh_22" in font_src, "28 px 标题字库必须配置 22 px 回退防缺字"
+
+    # 构造国标 GB2312 一级常用汉字（16~55 区，共 3,755 字）+ 现代高频日常词
+    gb2312_l1: set[int] = set()
+    for q in range(16, 56):
+        w_end = 89 if q == 55 else 94
+        for w in range(1, w_end + 1):
+            ch = bytes([0xA0 + q, 0xA0 + w]).decode("gb2312")
+            gb2312_l1.add(ord(ch))
+    assert len(gb2312_l1) == 3755
+
+    extra_required = set(
+        ord(c) for c in "北京上海深圳广州雨伞云咖啡高铁℃…，。！？；：、（）【】《》“”‘’·"
+    )
+    required_cps = gb2312_l1 | extra_required
+
+    for size in (16, 18, 22):
+        dsc_m = re.search(
+            rf"botbod_font_zh_{size}_dsc\s*=\s*\{{(.*?)\}};", font_src, re.S
+        )
+        assert dsc_m is not None, f"缺少 {size}px 字体描述符"
+        assert ".bpp = 4" in dsc_m.group(1), f"{size}px 字库须为 4-bpp 抗锯齿格式"
+        assert "LV_FONT_FMT_TXT_COMPRESSED" in dsc_m.group(1), (
+            f"{size}px 字库须启用 LVGL 9 原生压缩以严守 4 MB App 分区余量"
+        )
+
+        cm_m = re.search(
+            rf"botbod_font_zh_{size}_cmaps\[\]\s*=\s*\{{(.*?)\}};", font_src, re.S
+        )
+        assert cm_m is not None, f"缺少 {size}px cmap 表"
+        covered: set[int] = set()
+        for blk in re.findall(r"\{(.*?)\}", cm_m.group(1), re.S):
+            rs = int(re.search(r"\.range_start\s*=\s*(\w+)", blk).group(1), 0)
+            rl = int(re.search(r"\.range_length\s*=\s*(\w+)", blk).group(1), 0)
+            ul = re.search(r"\.unicode_list\s*=\s*(\w+)", blk).group(1)
+            if ul == "NULL":
+                covered.update(range(rs, rs + rl))
+            else:
+                lm = re.search(rf"{ul}\[\]\s*=\s*\{{(.*?)\}};", font_src, re.S)
+                assert lm is not None
+                for off_tok in re.findall(r"0x[0-9a-fA-F]+|\d+", lm.group(1)):
+                    covered.add(rs + int(off_tok, 0))
+        missing = required_cps - covered
+        assert not missing, (
+            f"{size}px 中文字库缺失 {len(missing)} 个必收字符，如: "
+            + "".join(chr(c) for c in sorted(missing)[:16])
+        )
+
+    # 校验列表合成器宽度与偶对称对齐（消除 s_comp_list_x0=81 与 dst_x0&~1=80 1 像素左右跳动）
+    menu_src = (ESP32_DIR / "main" / "botbod_ui_menu.c").read_text(encoding="utf-8")
+    assert "static int32_t s_comp_list_w = 306;" in menu_src
+    assert "static int32_t s_comp_list_x0 = 80;" in menu_src
+    assert "(((int32_t)w - s_comp_list_w) / 2) & ~1" in menu_src
+    assert "ui_sanitize_display_text(" in menu_src
+    assert "LV_SYMBOL_" not in menu_src, "界面标签禁止残留无字形 LV_SYMBOL 宏"
+
+    net_src = (ESP32_DIR / "main" / "botbod_net_bbp.c").read_text(encoding="utf-8")
+    assert "botbod_utf8_copy(" in net_src and "botbod_utf8_trim_tail_inplace(" in net_src
+
+    ui_core_src = (
+        ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_ui_core.c"
+    ).read_text(encoding="utf-8")
+    assert "size_t botbod_utf8_copy(" in ui_core_src
+    assert "size_t botbod_utf8_trim_tail_inplace(" in ui_core_src
+
+
+def test_smooth_transitions_and_xfade_architecture() -> None:
+    """动作切态 15 帧 S 曲线叠化、主页平滑位移插值、全操作进出动画与零暴力硬切回归检查。"""
+    import re
+
+    avatar_src = (ESP32_DIR / "main" / "botbod_bbhd_jpeg.c").read_text(encoding="utf-8")
+    m_frames = re.search(r"#define\s+BOTBOD_XFADE_FRAMES\s+(\d+)u?", avatar_src)
+    assert m_frames is not None, "缺少双槽硬件叠化帧数定义"
+    xfade_frames = int(m_frames.group(1))
+    assert 14 <= xfade_frames <= 16, (
+        f"双槽硬件叠化帧数应为 14~16 帧平滑 S 曲线，实测 {xfade_frames}"
+    )
+    assert "resume_xfade_kf" in avatar_src, "必须保留叠化中途关键帧重同步上下文防 1 帧硬跳"
+    assert "bbdv_bake_xfade_into_old_slot" in avatar_src, (
+        "叠化中途被打断必须原地烘焙真实混合帧入旧槽，彻底消除 1 帧闪回倒跳"
+    )
+    assert "((pf_xfade_old_slot >= 0 && pf_xfade_w32 < 32u) || (pf_off_y_q8 == 0))" in avatar_src, (
+        "Core 0 use_fence 必须与 Core 1 beam_chase 对齐，消除双槽叠化单缓冲跨核写穿竞态"
+    )
+    assert "rel >= prev_clip->loop_start_rel" in avatar_src, (
+        "working 起势前半段切回待机须直接 15 帧叠化回归，避免空演 1 秒多 Intro+Outro"
+    )
+    assert "uint8_t dec_slot =" in avatar_src, "阶段 2B 解码须避开冻结旧槽防止双槽混色污染"
+    # 验证 !is_kf && !seq_ok 路径绝不暴力清零 s_xfade_active
+    m_seq_guard = re.search(
+        r"if\s*\(!is_kf\s*&&\s*!seq_ok\)\s*\{(.*?)\}", avatar_src, re.S
+    )
+    assert m_seq_guard is not None
+    assert "s_xfade_active = false" not in m_seq_guard.group(1), (
+        "非关键帧失序分支禁止暴力清空 s_xfade_active 导致 1 帧硬跳"
+    )
+
+    disp_hdr = (ESP32_DIR / "main" / "botbod_disp.h").read_text(encoding="utf-8")
+    disp_src = (ESP32_DIR / "main" / "botbod_disp.c").read_text(encoding="utf-8")
+    assert "void botbod_disp_set_home_sub_opa(uint8_t opa);" in disp_hdr
+    assert "void botbod_disp_set_home_reply_chrome_opa(uint8_t opa);" in disp_hdr
+    assert (
+        "botbod_disp_present_bg_pill(" in disp_hdr
+        and "botbod_disp_present_bg_pill(" in disp_src
+    )
+    assert (
+        "botbod_disp_present_modal_ex(" in disp_hdr
+        and "botbod_disp_present_modal_ex(" in disp_src
+    )
+    assert (
+        "botbod_disp_present_transition(" in disp_hdr
+        and "botbod_disp_present_transition(" in disp_src
+    )
+    assert "if (!has_xfade && s_fctx.dma_inflight && y1 < req_y1)" in disp_src, (
+        "双槽叠化帧期间必须禁开条带间隙 Flash 窗以压平 expr 撕裂"
+    )
+    assert "void botbod_disp_set_home_sub_opa(uint8_t opa)" in disp_src
+    assert "void botbod_disp_set_home_reply_chrome_opa(uint8_t opa)" in disp_src
+
+    menu_src = (ESP32_DIR / "main" / "botbod_ui_menu.c").read_text(encoding="utf-8")
+    for token in (
+        "step_home_compose_anim_locked",
+        "set_home_shift_target_locked",
+        "animate_modal_pop_out",
+        "overlay_close_done_cb",
+        "settings_subpage_exit_done_cb",
+        "open_overlay_view_ex_locked",
+        "close_overlay_view_ex_locked",
+        "set_settings_subpage_ex_locked",
+        "start_hw_transition_locked",
+        "botbod_disp_present_transition",
+        "botbod_disp_present_modal_ex",
+        "botbod_disp_present_bg_pill",
+        "clear_reply_card_keep_shift_locked",
+    ):
+        assert token in menu_src, f"botbod_ui_menu.c 缺少平滑过渡核心符号：{token}"
+
+
