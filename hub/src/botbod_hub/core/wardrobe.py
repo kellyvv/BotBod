@@ -1034,15 +1034,25 @@ _QUESTION_GUARD_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 一键切回原版软绒白并清空氛围粒子表达
+# 一键切回原版软绒白并清空氛围粒子表达（避免“恢复默认 Grok/设置”等通用对话被误劫持）
 _RESET_TO_DEFAULT_PATTERNS: tuple[str, ...] = (
     "换回原版",
     "切回原版",
     "恢复原版",
     "变回原版",
-    "换回默认",
-    "切回默认",
-    "恢复默认",
+    "换回默认装",
+    "换回默认造型",
+    "换回默认装扮",
+    "切回默认装",
+    "切回默认造型",
+    "切回默认装扮",
+    "恢复默认装",
+    "恢复默认造型",
+    "恢复默认装扮",
+    "恢复默认外观",
+    "恢复默认穿搭",
+    "恢复默认衣服",
+    "恢复默认形态",
     "恢复原样",
     "变回原样",
     "换回纯白",
@@ -1053,8 +1063,15 @@ _RESET_TO_DEFAULT_PATTERNS: tuple[str, ...] = (
     "清空衣橱",
     "reset outfit",
     "default outfit",
-    "back to default",
+    "back to default look",
     "original look",
+)
+
+# 匹配默认套装 default 时要求的显式外观/衣橱语境，防止“恢复默认 Grok”“经典老歌”误触发变装
+_DEFAULT_OUTFIT_CONTEXT_RE = re.compile(
+    r"(?:软绒白|纯白|装扮|造型|穿搭|外观|形态|衣服|皮肤|变装|衣橱|套装|换装|"
+    r"\boutfit\b|\bcostume\b|\blook\b|\bplush\b|\bwardrobe\b)",
+    re.IGNORECASE,
 )
 
 # 氛围粒子关闭表达
@@ -1251,6 +1268,9 @@ def parse_wardrobe_voice_intent(
 
     if matched_outfit is not None:
         oid, name_zh, default_fx = matched_outfit
+        # 默认套装标签（如“默认/经典/default/original”）较泛，必须伴随明确外观/衣橱语境
+        if oid == "default" and not _DEFAULT_OUTFIT_CONTEXT_RE.search(cleaned):
+            return None
         # 较长句若没有明确换装动词且只擦边提到短词（如“今天看到一件雨衣很好玩”），不误触发
         if not has_action and len(cleaned) > 14:
             return None

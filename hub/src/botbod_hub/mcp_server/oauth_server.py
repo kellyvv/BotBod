@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import html
 import json
+import logging
 import os
 import re
 import secrets
@@ -52,6 +53,16 @@ _SUPPORTED_SCOPES: tuple[str, ...] = (
     "physical:camera",
 )
 _FULL_SCOPE_STR = " ".join(_SUPPORTED_SCOPES)
+_HTTPS_TUNNEL_SUFFIXES: tuple[str, ...] = (
+    ".trycloudflare.com",
+    ".pinggy-free.link",
+    ".free.pinggy.net",
+    ".pinggy.link",
+    ".lhr.life",
+    ".localhost.run",
+    ".ts.net",
+)
+logger = logging.getLogger(__name__)
 
 
 def _sha256_hex(raw: str) -> str:
@@ -129,8 +140,8 @@ def resolve_public_origin(request: Request, runtime: Any | None = None) -> str:
 
     if host and _SAFE_HOST_RE.match(host):
         low_host = host.lower()
-        # 经 Cloudflare / 公网隧道进入时统一使用 https 源地址
-        if low_host.endswith(".trycloudflare.com") or request.headers.get("cf-connecting-ip"):
+        # 经 Cloudflare / 常见公网隧道进入时统一使用 https 源地址
+        if low_host.endswith(_HTTPS_TUNNEL_SUFFIXES) or request.headers.get("cf-connecting-ip"):
             proto = "https"
         if not low_host.startswith(("0.0.0.0", "testserver")):
             return f"{proto}://{host}".rstrip("/")
@@ -210,7 +221,7 @@ def _render_authorize_html(
       background:#3a1620; border:1px solid #9b2c43; color:#ffd4dc;
       border-radius:10px; padding:10px 12px; font-size:13px; margin-bottom:14px;
     }}
-    .actions {{ display:flex; gap:10px; margin-top:18px; }}
+    .actions {{ display:flex; flex-direction:row-reverse; gap:10px; margin-top:18px; }}
     button {{
       flex:1; padding:11px 14px; border-radius:10px; border:0;
       font-size:14px; font-weight:600; cursor:pointer;
@@ -247,10 +258,28 @@ def _render_authorize_html(
       placeholder="请输入 BotBod 中枢管理员口令"
     />
     <div class="actions">
-      <button type="submit" name="decision" value="deny" class="btn-deny">拒绝</button>
       <button type="submit" name="decision" value="approve" class="btn-ok">确认授权</button>
+      <button type="submit" name="decision" value="deny" class="btn-deny">拒绝</button>
     </div>
   </form>
+  <script>
+    (function () {{
+      var form = document.querySelector("form.card");
+      if (!form) return;
+      var submitted = false;
+      form.addEventListener("submit", function (ev) {{
+        if (submitted) {{
+          ev.preventDefault();
+          return;
+        }}
+        submitted = true;
+        var btns = form.querySelectorAll("button[type=submit]");
+        window.setTimeout(function () {{
+          btns.forEach(function (b) {{ b.disabled = true; }});
+        }}, 0);
+      }});
+    }})();
+  </script>
 </body>
 </html>
 """
@@ -905,6 +934,11 @@ def mount_mcp_oauth_to_fastapi(
                 },
             )
         if decision != "approve":
+            logger.info(
+                "OAuth 授权页收到拒绝决定 (client_id=%s, decision=%s)",
+                client_id,
+                decision or "empty",
+            )
             return RedirectResponse(
                 url=_append_query_params(redirect_uri, {"error": "access_denied", "state": state}),
                 status_code=302,
@@ -916,6 +950,11 @@ def mount_mcp_oauth_to_fastapi(
 
         ok, err_msg = oauth.verify_console_admin(admin_password, extract_client_ip(request))
         if not ok:
+            logger.warning(
+                "OAuth 授权页口令校验未通过 (client_id=%s, bot_id=%s)",
+                client_id,
+                bot_id,
+            )
             new_csrf = oauth.issue_csrf()
             page = _render_authorize_html(
                 client_name=str(client["client_name"]),
@@ -944,6 +983,11 @@ def mount_mcp_oauth_to_fastapi(
             code_challenge=code_challenge,
             bot_id=bot_id,
             scope=scope or _FULL_SCOPE_STR,
+        )
+        logger.info(
+            "OAuth 授权已签发授权码并重定向回客户端 (client_id=%s, bot_id=%s)",
+            client_id,
+            bot_id,
         )
         return RedirectResponse(
             url=_append_query_params(redirect_uri, {"code": code, "state": state}),

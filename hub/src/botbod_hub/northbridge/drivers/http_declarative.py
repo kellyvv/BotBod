@@ -1,9 +1,10 @@
-"""北桥引擎一：流式 HTTP & 声明式映射引擎（OpenAI / OpenResponses / Dify / Coze / n8n 等）。"""
+"""北桥引擎一：流式 HTTP 与声明式映射引擎（OpenAI / Responses / Gemini / Dify / Coze / n8n）。"""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 import uuid
 from collections import OrderedDict
@@ -44,6 +45,49 @@ from botbod_hub.northbridge.recipes import (
 
 _MAX_SESSIONS = 512
 _MAX_HISTORY_TURNS = 16
+_GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+_GEMINI_DEFAULT_MODEL = "gemini-3.5-flash-lite"
+_GEMINI_DEFAULT_MAX_OUTPUT_TOKENS = 512
+_GEMINI_ENV_KEY_NAMES = ("GEMINI_API_KEY", "BOTBOD_MEDIA_API_KEY")
+
+
+def _normalize_gemini_model(raw_model: Any) -> str:
+    """规范化 Gemini 模型名称，移除多余前导斜杠与重复的 models/ 前缀。"""
+    model = str(raw_model or "").strip().lstrip("/")
+    while model.lower().startswith("models/"):
+        model = model[7:].lstrip("/")
+    return model or _GEMINI_DEFAULT_MODEL
+
+
+def _extract_gemini_parts_text(parsed: Any) -> str:
+    """提取 Gemini 响应帧中全部非思考文本分片，兼容多 parts 与首包空文本。"""
+    if isinstance(parsed, list):
+        return "".join(_extract_gemini_parts_text(item) for item in parsed)
+    if not isinstance(parsed, Mapping):
+        return ""
+    candidates = parsed.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        return ""
+    first = candidates[0]
+    if not isinstance(first, Mapping):
+        return ""
+    content = first.get("content")
+    if not isinstance(content, Mapping):
+        return ""
+    parts = content.get("parts")
+    if not isinstance(parts, list):
+        return ""
+    chunks: list[str] = []
+    for part in parts:
+        if not isinstance(part, Mapping):
+            continue
+        # 跳过 Gemini 思考模型的内部推理片段，避免直接播报思考草稿
+        if part.get("thought") is True:
+            continue
+        text = part.get("text")
+        if isinstance(text, str) and text:
+            chunks.append(text)
+    return "".join(chunks)
 
 
 def _normalize_url_slashes(url: str) -> str:
@@ -116,6 +160,11 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
                 if v is not None and v != "":
                     merged[str(k)] = v.strip() if isinstance(v, str) else v
 
+        preset = (
+            str(merged.get("preset") or (recipe.preset if recipe is not None else "") or "")
+            .strip()
+            .lower()
+        )
         secret_vals = [
             str(merged[k])
             for k in ("api_key", "token", "auth_token", "access_token", "webhook_secret")
@@ -125,14 +174,15 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
             for sk in recipe.secret_field_keys():
                 if isinstance(merged.get(sk), str) and merged[sk]:
                     secret_vals.append(str(merged[sk]))
+        if preset == "gemini-native":
+            for env_name in _GEMINI_ENV_KEY_NAMES:
+                env_val = os.environ.get(env_name, "").strip()
+                if env_val:
+                    secret_vals.append(env_val)
 
         super().__init__(bot_id=bot_id, secrets_to_mask=secret_vals)
         self._config: dict[str, Any] = merged
-        self._preset: str = (
-            str(merged.get("preset") or (recipe.preset if recipe is not None else "") or "")
-            .strip()
-            .lower()
-        )
+        self._preset: str = preset
         self._timeout_s: float = float(
             merged.get("timeout_s")
             or (recipe.request.timeout_s if recipe and recipe.request else 60.0)
@@ -140,6 +190,8 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
         self._base_url: str = (
             str(merged.get("base_url") or merged.get("webhook_url") or "").strip().rstrip("/")
         )
+        if self._preset == "gemini-native" and not self._base_url:
+            self._base_url = _GEMINI_DEFAULT_BASE_URL
 
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
@@ -156,7 +208,15 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
         for key in ("api_key", "token", "auth_token", "access_token"):
             val = self._config.get(key)
             if isinstance(val, str) and val.strip():
-                return val.strip()
+                cleaned = val.strip()
+                self.register_secrets((cleaned,))
+                return cleaned
+        if self._preset == "gemini-native":
+            for env_name in _GEMINI_ENV_KEY_NAMES:
+                env_val = os.environ.get(env_name, "").strip()
+                if env_val:
+                    self.register_secrets((env_val,))
+                    return env_val
         return ""
 
     def _resolve_request_and_stream(
@@ -269,6 +329,69 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
                 ),
             )
             return "POST", url, {}, headers, body, stream_spec
+
+        # 预设 3：Google Gemini 原生流式接口（:streamGenerateContent?alt=sse）
+        if preset == "gemini-native":
+            base = validate_http_url(
+                self._base_url or _GEMINI_DEFAULT_BASE_URL,
+                field_name="base_url",
+            )
+            token = self._effective_api_key()
+            if not token:
+                raise AdapterError(
+                    AdapterErrorCode.AUTH_INVALID,
+                    (
+                        "尚未配置 Gemini API Key，请填写 api_key "
+                        "或设置环境变量 GEMINI_API_KEY / BOTBOD_MEDIA_API_KEY"
+                    ),
+                    retryable=False,
+                )
+
+            model = _normalize_gemini_model(self._config.get("model"))
+            url = validate_http_url(
+                _join_url_dedup_prefix(base, f"/models/{model}:streamGenerateContent"),
+                field_name="url",
+            )
+            query_params = {"alt": "sse"}
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": token,
+            }
+
+            contents: list[dict[str, Any]] = []
+            for item in history[-_MAX_HISTORY_TURNS * 2 :]:
+                hist_text = str(item.get("content") or "")
+                if not hist_text:
+                    continue
+                raw_role = str(item.get("role") or "").strip().lower()
+                gemini_role = "model" if raw_role in {"assistant", "model"} else "user"
+                contents.append({"role": gemini_role, "parts": [{"text": hist_text}]})
+            contents.append({"role": "user", "parts": [{"text": user_text}]})
+
+            body = {"contents": contents}
+            if system_prompt:
+                body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+
+            max_output_tokens = _GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
+            raw_max_tokens = self._config.get("max_output_tokens")
+            if raw_max_tokens is None or raw_max_tokens == "":
+                raw_max_tokens = self._config.get("maxOutputTokens")
+            if raw_max_tokens is not None and raw_max_tokens != "":
+                try:
+                    parsed_tokens = int(raw_max_tokens)
+                    if parsed_tokens > 0:
+                        max_output_tokens = parsed_tokens
+                except (TypeError, ValueError):
+                    pass
+            body["generationConfig"] = {"maxOutputTokens": max_output_tokens}
+
+            stream_spec = RecipeStreamSpec(
+                format="sse",
+                delta_text="$.candidates[0].content.parts[0].text",
+                error_text="$.error.message",
+                fallback_text="$.candidates[0].content.parts[0].text",
+            )
+            return "POST", url, query_params, headers, body, stream_spec
 
         # 声明式自定义 YAML 配方模式
         req_spec: RecipeRequestSpec | None = self._recipe.request if self._recipe else None
@@ -406,6 +529,13 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
             # 2. 检测上游流内错误帧
             if stream_spec.error_text and parsed is not None:
                 err_val = extract_jsonpath(parsed, stream_spec.error_text)
+                if (
+                    err_val is None
+                    and self._preset == "gemini-native"
+                    and isinstance(parsed, list)
+                    and parsed
+                ):
+                    err_val = extract_jsonpath(parsed[0], stream_spec.error_text)
                 if isinstance(err_val, str) and err_val.strip():
                     raise AdapterError(
                         AdapterErrorCode.UPSTREAM_UNAVAILABLE,
@@ -422,9 +552,18 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
             )
             if should_extract:
                 piece: Any = None
-                if parsed is not None and stream_spec.delta_text:
-                    piece = extract_jsonpath(parsed, stream_spec.delta_text)
-                elif parsed is None and not stream_spec.delta_when:
+                if parsed is not None:
+                    if self._preset == "gemini-native":
+                        piece = _extract_gemini_parts_text(parsed)
+                        if not piece and stream_spec.delta_text:
+                            has_gemini_envelope = (
+                                isinstance(parsed, Mapping) and "candidates" in parsed
+                            ) or isinstance(parsed, list)
+                            if not has_gemini_envelope:
+                                piece = extract_jsonpath(parsed, stream_spec.delta_text)
+                    elif stream_spec.delta_text:
+                        piece = extract_jsonpath(parsed, stream_spec.delta_text)
+                elif not stream_spec.delta_when:
                     piece = raw_data
 
                 if isinstance(piece, str) and piece:
@@ -558,6 +697,17 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
             sid = extract_jsonpath(parsed, stream_spec.session_id)
             if isinstance(sid, str) and sid.strip():
                 self._record_session_state(session_id, remote_id=sid.strip())
+
+        if self._preset == "gemini-native":
+            gemini_text = _extract_gemini_parts_text(parsed)
+            if gemini_text:
+                return gemini_text.strip()
+            if isinstance(parsed, Mapping) and "candidates" in parsed:
+                return ""
+            if isinstance(parsed, list) and any(
+                isinstance(item, Mapping) and "candidates" in item for item in parsed
+            ):
+                return ""
 
         expr = (
             stream_spec.fallback_text
@@ -766,6 +916,92 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
                 latency_ms=0.0,
                 detail=exc.message,
             )
+
+        if self._preset == "gemini-native":
+            token = self._effective_api_key()
+            if not token:
+                return HealthStatus(
+                    healthy=False,
+                    status=HealthState.UNAVAILABLE,
+                    latency_ms=0.0,
+                    detail=(
+                        "尚未配置 Gemini API Key，请填写 api_key "
+                        "或设置环境变量 GEMINI_API_KEY / BOTBOD_MEDIA_API_KEY"
+                    ),
+                )
+            model = _normalize_gemini_model(self._config.get("model"))
+            try:
+                probe_url = validate_http_url(
+                    _join_url_dedup_prefix(base, f"/models/{model}"),
+                    field_name="url",
+                )
+            except AdapterError as exc:
+                return HealthStatus(
+                    healthy=False,
+                    status=HealthState.UNAVAILABLE,
+                    latency_ms=0.0,
+                    detail=self.sanitize_text(exc.message),
+                )
+            try:
+                resp = await self._client.get(
+                    probe_url,
+                    headers={"x-goog-api-key": token},
+                    timeout=6.0,
+                )
+                elapsed = (time.monotonic() - start) * 1000.0
+                if resp.status_code == 200:
+                    return HealthStatus(
+                        healthy=True,
+                        status=HealthState.OK,
+                        latency_ms=elapsed,
+                        detail=f"Gemini 原生接口连通正常（模型 {model}，HTTP 200）",
+                    )
+                if resp.status_code in {401, 403}:
+                    return HealthStatus(
+                        healthy=False,
+                        status=HealthState.UNAVAILABLE,
+                        latency_ms=elapsed,
+                        detail=(
+                            f"Gemini 接口鉴权失败（HTTP {resp.status_code}），"
+                            "请核对 Gemini API Key"
+                        ),
+                    )
+                if resp.status_code == 400:
+                    err_text = self.sanitize_text(resp.text[:200])
+                    lowered = err_text.lower()
+                    if "api_key_invalid" in lowered or "api key not valid" in lowered:
+                        return HealthStatus(
+                            healthy=False,
+                            status=HealthState.UNAVAILABLE,
+                            latency_ms=elapsed,
+                            detail="Gemini API Key 无效（HTTP 400），请核对密钥是否正确",
+                        )
+                    return HealthStatus(
+                        healthy=False,
+                        status=HealthState.DEGRADED,
+                        latency_ms=elapsed,
+                        detail=f"Gemini 探活请求无效（HTTP 400）：{err_text}",
+                    )
+                if resp.status_code == 404:
+                    return HealthStatus(
+                        healthy=False,
+                        status=HealthState.DEGRADED,
+                        latency_ms=elapsed,
+                        detail=f"未找到 Gemini 模型 {model} 或接口地址有误（HTTP 404）",
+                    )
+                return HealthStatus(
+                    healthy=False,
+                    status=HealthState.DEGRADED,
+                    latency_ms=elapsed,
+                    detail=f"Gemini 探活端点返回 HTTP {resp.status_code}",
+                )
+            except httpx.HTTPError as exc:
+                return HealthStatus(
+                    healthy=False,
+                    status=HealthState.UNAVAILABLE,
+                    latency_ms=(time.monotonic() - start) * 1000.0,
+                    detail=f"Gemini 服务暂不可达：{self.sanitize_text(str(exc))}",
+                )
 
         probe_path = (
             self._recipe.discovery.probe_path.strip()

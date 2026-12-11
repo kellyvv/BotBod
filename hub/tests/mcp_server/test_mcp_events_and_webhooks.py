@@ -1795,3 +1795,186 @@ async def test_full_duplex_submit_turn_botbod_speak_closes_inbox_and_offline_app
             assert resolved_evs[0]["data"]["source"] == "timeout_fail_closed"
     finally:
         await core.shutdown()
+
+
+async def test_mcp_event_subscriptions_persistence_0600_restart_recovery_and_redaction(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """验证 MCP 2.0 订阅原子落盘、0700/0600 权限、日志零泄密、冷重启恢复投递与过期/退订同步。"""
+    import logging
+    import os
+    import stat
+
+    factory = TokenMintFactory(algorithm="HS256")
+    cfg = build_isolated_config(tmp_path, oauth_public_key=factory.verification_key)
+    core = HubCore(cfg)
+    await core.startup()
+
+    persist_path = tmp_path / "secrets" / "mcp_event_subscriptions.json"
+    delivered_after_restart: list[dict[str, Any]] = []
+
+    def _capture_handler(req: httpx.Request) -> httpx.Response:
+        delivered_after_restart.append(
+            {
+                "url": str(req.url),
+                "headers": dict(req.headers),
+                "raw_body": bytes(req.content),
+                "json": json.loads(req.content.decode("utf-8")),
+            }
+        )
+        return httpx.Response(200, json={"ok": True})
+
+    ev_mgr1 = McpEventManager(
+        core,
+        config=McpEventsConfig(retry_base_delay_s=0.01),
+        http_transport=httpx.MockTransport(lambda _req: httpx.Response(200)),
+        persistence_path=persist_path,
+    )
+    core.mcp_events = ev_mgr1
+
+    try:
+        await register_virtual_device(
+            core,
+            "esp32-persist-01",
+            allowed_bots=("openai-dots-mcp",),
+            active_bot_id="openai-dots-mcp",
+        )
+        mcp_app1 = create_mcp_app(core, event_manager=ev_mgr1)
+        dots_token = factory.mint_token(subject="dots-persist", bot_id="openai-dots-mcp")
+
+        with caplog.at_level(logging.DEBUG, logger="botbod_hub.mcp_server.events"):
+            async with mcp_app1.router.lifespan_context(mcp_app1):
+                r_sub = await _post_modern_mcp(
+                    mcp_app1,
+                    "events/subscribe",
+                    {
+                        "name": "hardware.voice_message",
+                        "arguments": {"node_id": "esp32-persist-01"},
+                        "delivery": {
+                            "mode": "webhook",
+                            "url": "https://dots.persist.example/v1/mcp/events",
+                            "secret": TEST_WHSEC_A,
+                        },
+                        "ttlMs": 600_000,
+                    },
+                    bearer_token=dots_token,
+                    rpc_id=101,
+                )
+                assert r_sub.status_code == 200, r_sub.text
+                sub_id = r_sub.json()["result"]["subscriptionId"]
+
+            # 1. 校验持久化文件已原子落盘且权限严格为目录 0700、文件 0600
+            assert persist_path.is_file()
+            assert stat.S_IMODE(os.stat(persist_path.parent).st_mode) == 0o700
+            assert stat.S_IMODE(os.stat(persist_path).st_mode) == 0o600
+            saved_data = json.loads(persist_path.read_text(encoding="utf-8"))
+            assert len(saved_data["subscriptions"]) == 1
+            assert saved_data["subscriptions"][0]["subscription_id"] == sub_id
+
+            # 2. 日志与脱敏摘要绝不含 whsec_ 密钥明文
+            assert TEST_WHSEC_A not in caplog.text
+            assert TEST_WHSEC_A not in json.dumps(ev_mgr1.list_subscriptions_summary())
+
+            # 3. 混入 1 条已过期订阅和 1 条损坏条目，验证重启恢复跳过异常项并保留有效订阅
+            saved_data["subscriptions"].append(
+                {
+                    "subscription_id": "sub_expired_001",
+                    "event_name": "hardware.voice_message",
+                    "arguments": {},
+                    "url": "https://dots.persist.example/expired",
+                    "secret": TEST_WHSEC_B,
+                    "principal_key": "bot=openai-dots-mcp|sub=dots-persist|cid=test",
+                    "bot_id": "openai-dots-mcp",
+                    "created_at_ms": int(time.time() * 1000) - 200_000,
+                    "expires_at_ms": int(time.time() * 1000) - 10_000,
+                    "refresh_before_ms": int(time.time() * 1000) - 20_000,
+                }
+            )
+            saved_data["subscriptions"].append({"subscription_id": "sub_corrupted", "url": "bad"})
+            persist_path.write_text(json.dumps(saved_data), encoding="utf-8")
+
+            # 优雅关闭旧管理器不得抹除持久化文件
+            await ev_mgr1.aclose()
+            assert persist_path.is_file()
+
+            # 4. 模拟中枢重启后构造全新 McpEventManager：自动加载有效订阅并清理过期/损坏项
+            ev_mgr2 = McpEventManager(
+                core,
+                config=McpEventsConfig(retry_base_delay_s=0.01),
+                http_transport=httpx.MockTransport(_capture_handler),
+                persistence_path=persist_path,
+            )
+            core.mcp_events = ev_mgr2
+            assert ev_mgr2.subscription_count == 1
+            assert ev_mgr2.has_active_subscription(bot_id="openai-dots-mcp") is True
+            cleaned_disk = json.loads(persist_path.read_text(encoding="utf-8"))
+            assert [item["subscription_id"] for item in cleaned_disk["subscriptions"]] == [sub_id]
+
+            # 5. 重启后硬件说话直接投递到恢复的 Dots Webhook，且签名有效
+            core.voice_inbox.push_message(
+                bot_id="openai-dots-mcp",
+                node_id="esp32-persist-01",
+                session_id="sess-after-restart",
+                turn_id="turn-after-restart",
+                task_id="task-after-restart",
+                text="中枢重启后你还能收到我说话吗",
+            )
+            assert await ev_mgr2.wait_for_deliveries(timeout_s=3.0)
+            assert len(delivered_after_restart) == 1
+            hit = delivered_after_restart[0]
+            assert hit["url"] == "https://dots.persist.example/v1/mcp/events"
+            hdrs_lower = {k.lower(): v for k, v in hit["headers"].items()}
+            assert hdrs_lower["x-mcp-subscription-id"] == sub_id
+            assert verify_standard_webhook_signature(
+                secret=TEST_WHSEC_A,
+                headers=hit["headers"],
+                raw_body=hit["raw_body"],
+            )
+
+            # 6. 退订后落盘清空，再次重启不会复活
+            mcp_app2 = create_mcp_app(core, event_manager=ev_mgr2)
+            async with mcp_app2.router.lifespan_context(mcp_app2):
+                r_unsub = await _post_modern_mcp(
+                    mcp_app2,
+                    "events/unsubscribe",
+                    {"subscriptionId": sub_id},
+                    bearer_token=dots_token,
+                    rpc_id=102,
+                )
+                assert r_unsub.status_code == 200
+            assert ev_mgr2.subscription_count == 0
+            after_unsub_disk = json.loads(persist_path.read_text(encoding="utf-8"))
+            assert after_unsub_disk["subscriptions"] == []
+
+            await ev_mgr2.aclose()
+            ev_mgr3 = McpEventManager(core, persistence_path=persist_path)
+            core.mcp_events = ev_mgr3
+            assert ev_mgr3.subscription_count == 0
+            assert TEST_WHSEC_A not in caplog.text
+            assert TEST_WHSEC_B not in caplog.text
+
+        # 7. 验证默认构造纯内存不写盘，且 create_app 自动绑定 secrets 下的订阅持久化路径
+        mem_mgr = McpEventManager(core)
+        assert mem_mgr.persistence_path is None
+        await mem_mgr.aclose()
+
+        app_dir = tmp_path / "full_app"
+        app_cfg = HubConfig(
+            http_host="127.0.0.1",
+            http_port=8080,
+            mcp_port=8081,
+            db_path=app_dir / "db" / "botbod.sqlite3",
+            audit_ledger_path=app_dir / "audit" / "ledger.jsonl",
+            plugins_dir=ADAPTERS_DIR,
+            media_stub_mode="enabled",
+        )
+        boot_cfg, _ = apply_auto_bootstrap(app_cfg, auto_bootstrap=True)
+        full_app = create_app(boot_cfg, mount_mcp=True, mount_console=False)
+        expected_persist = (app_dir / "secrets" / "mcp_event_subscriptions.json").resolve()
+        assert full_app.state.mcp_events.persistence_path is not None
+        assert full_app.state.mcp_events.persistence_path.resolve() == expected_persist
+        await full_app.state.core.shutdown()
+    finally:
+        await core.shutdown()
+

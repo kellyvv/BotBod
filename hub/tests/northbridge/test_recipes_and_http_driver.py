@@ -15,6 +15,7 @@ from botbod_hub.core.hub_core import HubCore
 from botbod_hub.core.models import (
     AdapterError,
     AdapterErrorCode,
+    HealthState,
     OutboundEvent,
     TaskDoneFinalState,
     TurnContext,
@@ -51,6 +52,7 @@ def test_builtin_yaml_recipes_catalog_integrity() -> None:
 
     # 验证首批核心生态配方与 5 大引擎全部就位
     expected_ids = {
+        "gemini-direct",
         "openclaw",
         "dify",
         "fastgpt",
@@ -734,3 +736,434 @@ async def test_http_declarative_url_dedup_sse_spaces_openresponses_id_and_errors
     clause_sents, clause_rem = HubCore._pop_ready_tts_sentences(long_no_period)
     assert clause_sents == ["这是一段非常非常长的没有句末标点的连续播报内容，"]
     assert clause_rem.startswith("后面紧跟着")
+
+
+def test_gemini_direct_recipe_catalog_and_schema() -> None:
+    """验证 gemini-direct 首发配方正确加载、排在云端 API 首位且 api_key 标记 writeOnly。"""
+    reg = get_default_recipe_registry()
+    recipe = reg.get("gemini-direct")
+    assert recipe is not None
+    assert recipe.driver == "http-declarative"
+    assert recipe.preset == "gemini-native"
+    assert recipe.category == "cloud-api"
+    assert recipe.priority == 1
+    assert recipe.resolved_bot_id_suggestion() == "gemini-direct"
+
+    cloud_recipes = [item for item in reg.list_sorted() if item.category == "cloud-api"]
+    assert cloud_recipes
+    assert cloud_recipes[0].id == "gemini-direct"
+
+    schema = recipe.to_config_schema()
+    props = schema["properties"]
+    assert props["api_key"]["writeOnly"] is True
+    assert "api_key" not in schema["required"]
+    assert props["model"]["default"] == "gemini-3.5-flash-lite"
+    assert props["base_url"]["default"] == "https://generativelanguage.googleapis.com/v1beta"
+    assert props["base_url"]["x_advanced"] is True
+    assert props["system_prompt"]["x_advanced"] is True
+    assert props["system_prompt"]["default"]
+
+
+async def test_http_declarative_gemini_native_streaming_and_multiturn() -> None:
+    """验证 gemini-native 预设：请求头鉴权、多轮上下文转换、模型名规范化与 SSE 多块吐字。"""
+    seen_requests: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        seen_requests.append(
+            {
+                "method": request.method,
+                "url": str(request.url),
+                "path": request.url.path,
+                "query": dict(request.url.params),
+                "headers": dict(request.headers),
+                "body": body,
+            }
+        )
+        if request.url.path.endswith("/models/gemini-2.5-flash:streamGenerateContent"):
+            sse = (
+                # 首包空文本应平滑跳过，不发空增量事件
+                'data: {"candidates":[{"content":{"role":"model","parts":[{"text":""}]}}]}\n\n'
+                # 单帧内同时包含思考草稿与多段正文 parts，应跳过思考并完整拼出两段正文
+                'data: {"candidates":[{"content":{"role":"model","parts":['
+                '{"text":"内部思考过程不应朗读","thought":true},'
+                '{"text":"你好呀，"},'
+                '{"text":"今天过得开心吗？"}]}}]}\n\n'
+                # 后续文本分片
+                'data: {"candidates":[{"content":{"role":"model","parts":['
+                '{"text":"我随时陪你聊！"}]}}]}\n\n'
+                # 结束元信息帧不含 content，安全收尾
+                'data: {"candidates":[{"finishReason":"STOP","index":0}],'
+                '"usageMetadata":{"totalTokenCount":20}}\n\n'
+            )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=sse.encode("utf-8"),
+            )
+        return httpx.Response(404, text="not found")
+
+    transport = httpx.MockTransport(_handler)
+    recipe = get_default_recipe_registry().get("gemini-direct")
+    assert recipe is not None
+
+    driver = HttpDeclarativeDriver(
+        bot_id="gemini-direct",
+        config={
+            "api_key": "test-gemini-direct-key-123456",
+            "model": "models/gemini-2.5-flash",
+            "system_prompt": "你是可爱的桌面语音精灵，回答简短温暖。",
+        },
+        recipe=recipe,
+        http_transport=transport,
+    )
+    sink = _RecordingSink()
+    await driver.subscribe_events(sink)
+
+    ack = await driver.dispatch_turn(
+        TurnContext(
+            turn_id="g1",
+            node_id="esp32-01",
+            bot_id="gemini-direct",
+            session_id="sess-gemini",
+            modality=TurnModality.TEXT,
+            text="打个招呼吧",
+        )
+    )
+    assert ack.accepted is True
+    await asyncio.wait_for(sink.done_event.wait(), timeout=3.0)
+
+    # 校验首轮请求 URL、query 参数、请求头鉴权及请求体结构
+    first_req = seen_requests[0]
+    assert first_req["method"] == "POST"
+    assert first_req["path"] == "/v1beta/models/gemini-2.5-flash:streamGenerateContent"
+    assert "models/models/" not in first_req["url"]
+    assert first_req["query"] == {"alt": "sse"}
+    assert "test-gemini-direct-key-123456" not in first_req["url"]
+    assert first_req["headers"].get("x-goog-api-key") == "test-gemini-direct-key-123456"
+    assert "authorization" not in first_req["headers"]
+
+    first_body = first_req["body"]
+    assert first_body["contents"] == [{"role": "user", "parts": [{"text": "打个招呼吧"}]}]
+    assert first_body["systemInstruction"] == {
+        "parts": [{"text": "你是可爱的桌面语音精灵，回答简短温暖。"}]
+    }
+    assert first_body["generationConfig"] == {"maxOutputTokens": 512}
+
+    # 校验流式增量吐字、汇总帧与 task_done 收尾
+    deltas = [e for e in sink.events if e.event_type == "text_delta"]
+    assert [d.payload.text for d in deltas if not d.payload.final] == [
+        "你好呀，今天过得开心吗？",
+        "我随时陪你聊！",
+    ]
+    assert all("内部思考" not in d.payload.text for d in deltas)
+    assert [d.payload.text for d in deltas if d.payload.final] == [
+        "你好呀，今天过得开心吗？我随时陪你聊！"
+    ]
+    done_ev = next(e for e in sink.events if e.event_type == "task_done")
+    assert done_ev.payload.final_state == TaskDoneFinalState.COMPLETED
+
+    # 第二轮应将上一轮 user/assistant 历史转换为 Gemini user/model 角色
+    sink.done_event.clear()
+    await driver.dispatch_turn(
+        TurnContext(
+            turn_id="g2",
+            node_id="esp32-01",
+            bot_id="gemini-direct",
+            session_id="sess-gemini",
+            modality=TurnModality.TEXT,
+            text="讲个冷笑话",
+        )
+    )
+    await asyncio.wait_for(sink.done_event.wait(), timeout=3.0)
+
+    second_contents = seen_requests[-1]["body"]["contents"]
+    assert second_contents == [
+        {"role": "user", "parts": [{"text": "打个招呼吧"}]},
+        {"role": "model", "parts": [{"text": "你好呀，今天过得开心吗？我随时陪你聊！"}]},
+        {"role": "user", "parts": [{"text": "讲个冷笑话"}]},
+    ]
+    await driver.close()
+
+    # 自定义反代基础地址与流内错误帧脱敏验证
+    def _proxy_err_handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(
+            {
+                "method": request.method,
+                "url": str(request.url),
+                "path": request.url.path,
+                "query": dict(request.url.params),
+                "headers": dict(request.headers),
+                "body": json.loads(request.content.decode("utf-8")) if request.content else {},
+            }
+        )
+        sse = (
+            'data: {"error":{"code":429,'
+            '"message":"Quota exceeded for key test-gemini-proxy-key-556677"}}\n\n'
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse.encode("utf-8"),
+        )
+
+    proxy_drv = HttpDeclarativeDriver(
+        bot_id="gemini-proxy",
+        config={
+            "base_url": "https://proxy.example.invalid/gemini/v1beta/",
+            "api_key": "test-gemini-proxy-key-556677",
+            "model": "gemini-3.5-flash",
+        },
+        recipe=recipe,
+        http_transport=httpx.MockTransport(_proxy_err_handler),
+    )
+    sink_proxy = _RecordingSink()
+    await proxy_drv.subscribe_events(sink_proxy)
+    await proxy_drv.dispatch_turn(
+        TurnContext(
+            turn_id="g3",
+            node_id="esp32-01",
+            bot_id="gemini-proxy",
+            session_id="sess-proxy",
+            modality=TurnModality.TEXT,
+            text="测试反代",
+        )
+    )
+    await asyncio.wait_for(sink_proxy.done_event.wait(), timeout=3.0)
+    assert seen_requests[-1]["url"] == (
+        "https://proxy.example.invalid/gemini/v1beta/"
+        "models/gemini-3.5-flash:streamGenerateContent?alt=sse"
+    )
+    proxy_err = next(e for e in sink_proxy.events if e.event_type == "task_error")
+    assert "Quota exceeded" in proxy_err.payload.message
+    assert "test-gemini-proxy-key-556677" not in proxy_err.payload.message
+    await proxy_drv.close()
+
+
+async def test_http_declarative_gemini_native_env_key_fallback_and_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证配置留空 api_key 时按序兜底环境变量，且 401/403 报错严密脱敏不泄露明文。"""
+    seen_headers: list[dict[str, str]] = []
+    seen_urls: list[str] = []
+
+    def _auth_fail_handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        seen_urls.append(str(request.url))
+        key_val = request.headers.get("x-goog-api-key", "")
+        if request.url.path.endswith("gemini-403-model:streamGenerateContent"):
+            return httpx.Response(403, text=f"Forbidden for caller key {key_val}")
+        return httpx.Response(401, text=f"Unauthorized token {key_val}")
+
+    transport = httpx.MockTransport(_auth_fail_handler)
+    recipe = get_default_recipe_registry().get("gemini-direct")
+    assert recipe is not None
+
+    # 1. 未配 api_key 且无环境变量：health_check 返回清晰中文提示，dispatch_turn 抛出 AUTH_INVALID
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("BOTBOD_MEDIA_API_KEY", raising=False)
+
+    empty_drv = HttpDeclarativeDriver(
+        bot_id="gemini-empty",
+        config={},
+        recipe=recipe,
+        http_transport=transport,
+    )
+    hs_empty = await empty_drv.health_check()
+    assert hs_empty.healthy is False
+    assert hs_empty.status == HealthState.UNAVAILABLE
+    assert "Gemini API Key" in hs_empty.detail
+
+    with pytest.raises(AdapterError) as exc_info:
+        await empty_drv.dispatch_turn(
+            TurnContext(
+                turn_id="ge-1",
+                node_id="esp32-01",
+                bot_id="gemini-empty",
+                session_id="s-ge",
+                modality=TurnModality.TEXT,
+                text="你好",
+            )
+        )
+    assert exc_info.value.code == AdapterErrorCode.AUTH_INVALID
+    assert not seen_urls
+    await empty_drv.close()
+
+    # 2. 留空 api_key 时优先兜底读取 GEMINI_API_KEY，且 HTTP 403 报错必须彻底脱敏
+    primary_secret = "test-gemini-env-primary-998877"
+    media_secret = "test-gemini-media-fallback-665544"
+    monkeypatch.setenv("GEMINI_API_KEY", primary_secret)
+    monkeypatch.setenv("BOTBOD_MEDIA_API_KEY", media_secret)
+
+    drv_primary = HttpDeclarativeDriver(
+        bot_id="gemini-env-primary",
+        config={"model": "gemini-403-model"},
+        recipe=recipe,
+        http_transport=transport,
+    )
+    sink_403 = _RecordingSink()
+    await drv_primary.subscribe_events(sink_403)
+    await drv_primary.dispatch_turn(
+        TurnContext(
+            turn_id="ge-2",
+            node_id="esp32-01",
+            bot_id="gemini-env-primary",
+            session_id="s-ge2",
+            modality=TurnModality.TEXT,
+            text="测试 403 脱敏",
+        )
+    )
+    await asyncio.wait_for(sink_403.done_event.wait(), timeout=3.0)
+    assert seen_headers[-1].get("x-goog-api-key") == primary_secret
+    assert primary_secret not in seen_urls[-1]
+    err_403 = next(e for e in sink_403.events if e.event_type == "task_error")
+    assert err_403.payload.code == AdapterErrorCode.AUTH_INVALID
+    assert primary_secret not in err_403.payload.message
+    await drv_primary.close()
+
+    # 3. GEMINI_API_KEY 为空时继续兜底读取 BOTBOD_MEDIA_API_KEY，且 HTTP 401 报错同样脱敏
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    drv_media = HttpDeclarativeDriver(
+        bot_id="gemini-env-media",
+        config={"model": "gemini-401-model"},
+        recipe=recipe,
+        http_transport=transport,
+    )
+    sink_401 = _RecordingSink()
+    await drv_media.subscribe_events(sink_401)
+    await drv_media.dispatch_turn(
+        TurnContext(
+            turn_id="ge-3",
+            node_id="esp32-01",
+            bot_id="gemini-env-media",
+            session_id="s-ge3",
+            modality=TurnModality.TEXT,
+            text="测试 401 脱敏",
+        )
+    )
+    await asyncio.wait_for(sink_401.done_event.wait(), timeout=3.0)
+    assert seen_headers[-1].get("x-goog-api-key") == media_secret
+    assert media_secret not in seen_urls[-1]
+    err_401 = next(e for e in sink_401.events if e.event_type == "task_error")
+    assert err_401.payload.code == AdapterErrorCode.AUTH_INVALID
+    assert media_secret not in err_401.payload.message
+    await drv_media.close()
+
+
+async def test_http_declarative_gemini_native_health_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 gemini-native 探活：默认 base_url、模型名去重、x-goog-api-key 鉴权及异常状态分类。"""
+    seen_probes: list[dict[str, Any]] = []
+
+    def _probe_handler(request: httpx.Request) -> httpx.Response:
+        seen_probes.append(
+            {
+                "method": request.method,
+                "url": str(request.url),
+                "headers": dict(request.headers),
+            }
+        )
+        if request.url.path == "/v1beta/models/gemini-3.5-flash-lite":
+            return httpx.Response(200, json={"name": "models/gemini-3.5-flash-lite"})
+        if request.url.path == "/v1beta/models/gemini-2.5-flash-lite":
+            return httpx.Response(200, json={"name": "models/gemini-2.5-flash-lite"})
+        if request.url.path == "/v1beta/models/gemini-bad-key":
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": 400,
+                        "message": "API key not valid: test-gemini-bad-health-112233",
+                        "status": "INVALID_ARGUMENT",
+                    }
+                },
+            )
+        if request.url.path == "/v1beta/models/gemini-forbidden":
+            return httpx.Response(403, text="forbidden")
+        return httpx.Response(404, text="model not found")
+
+    transport = httpx.MockTransport(_probe_handler)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("BOTBOD_MEDIA_API_KEY", raising=False)
+
+    # 1. 不传 recipe 与 base_url 时自动落到官方默认 v1beta 地址并 200 健康
+    ok_drv = HttpDeclarativeDriver(
+        bot_id="gemini-ok",
+        config={"preset": "gemini-native", "api_key": "test-gemini-health-ok-001"},
+        http_transport=transport,
+    )
+    hs_ok = await ok_drv.health_check()
+    assert hs_ok.healthy is True
+    assert hs_ok.status == HealthState.OK
+    assert seen_probes[-1]["method"] == "GET"
+    assert (
+        seen_probes[-1]["url"]
+        == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite"
+    )
+    assert seen_probes[-1]["headers"].get("x-goog-api-key") == "test-gemini-health-ok-001"
+    assert "test-gemini-health-ok-001" not in seen_probes[-1]["url"]
+    await ok_drv.close()
+
+    # 2. 带 models/ 前缀的模型名自动规范化，不重复拼接 models/models/
+    lite_drv = HttpDeclarativeDriver(
+        bot_id="gemini-lite",
+        config={
+            "preset": "gemini-native",
+            "api_key": "test-gemini-health-ok-002",
+            "model": "models/gemini-2.5-flash-lite",
+        },
+        http_transport=transport,
+    )
+    hs_lite = await lite_drv.health_check()
+    assert hs_lite.healthy is True
+    assert (
+        seen_probes[-1]["url"]
+        == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite"
+    )
+    await lite_drv.close()
+
+    # 3. 400 API_KEY_INVALID 返回 UNAVAILABLE 且不泄露密钥明文
+    bad_key_drv = HttpDeclarativeDriver(
+        bot_id="gemini-bad-key",
+        config={
+            "preset": "gemini-native",
+            "api_key": "test-gemini-bad-health-112233",
+            "model": "gemini-bad-key",
+        },
+        http_transport=transport,
+    )
+    hs_bad = await bad_key_drv.health_check()
+    assert hs_bad.healthy is False
+    assert hs_bad.status == HealthState.UNAVAILABLE
+    assert "test-gemini-bad-health-112233" not in hs_bad.detail
+    await bad_key_drv.close()
+
+    # 4. 403 鉴权失败与 404 模型不存在分别返回 UNAVAILABLE 与 DEGRADED
+    forb_drv = HttpDeclarativeDriver(
+        bot_id="gemini-forb",
+        config={
+            "preset": "gemini-native",
+            "api_key": "test-gemini-forb-key-445566",
+            "model": "gemini-forbidden",
+        },
+        http_transport=transport,
+    )
+    hs_forb = await forb_drv.health_check()
+    assert hs_forb.healthy is False
+    assert hs_forb.status == HealthState.UNAVAILABLE
+    await forb_drv.close()
+
+    missing_drv = HttpDeclarativeDriver(
+        bot_id="gemini-missing",
+        config={
+            "preset": "gemini-native",
+            "api_key": "test-gemini-missing-key-778899",
+            "model": "gemini-nonexistent",
+        },
+        http_transport=transport,
+    )
+    hs_missing = await missing_drv.health_check()
+    assert hs_missing.healthy is False
+    assert hs_missing.status == HealthState.DEGRADED
+    await missing_drv.close()

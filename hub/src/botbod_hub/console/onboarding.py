@@ -188,41 +188,50 @@ def build_bot_onboarding_bundle(
             "3. 发送下方提示词即可开始硬件双向语音对话。",
         ]
     elif clean_target == "openai_dots":
-        snippet_label = "OpenAI Dots / MCP 2.0（2026-07-28 Events + Standard Webhooks）直连配置"
+        snippet_label = "OpenAI Dots / ChatGPT 插件直连配置（推荐 OAuth 2.1 + 永久固定域名）"
         config_snippet = (
-            f"MCP 服务端地址 (Server URL): {mcp_url}\n"
-            f"传输协议 (Transport): Streamable HTTP（原生支持 MCP 2.0 / 2026-07-28）\n"
-            f"事件扩展标识 (Extension): io.modelcontextprotocol/events\n"
-            f"事件方法 (Methods): events/list · events/subscribe · events/unsubscribe\n"
-            f"签名规范 (Webhook): Standard Webhooks HMAC-SHA256 "
-            f"(webhook-id / webhook-timestamp / webhook-signature / X-MCP-Subscription-Id)\n"
-            f"认证请求头 (Header): {auth_header}"
+            f"MCP 服务器地址 (Server URL): {mcp_url}\n"
+            "推荐认证方式 (Auth): OAuth"
+            "（ChatGPT 自定义 MCP 服务器选 OAuth，用本机管理员口令授权）\n"
+            "推荐永久固定域名: tailscale funnel --bg 8080"
+            "（免费永久 .ts.net，免去临时隧道过期重配）\n"
+            "传输协议 (Transport): Streamable HTTP（原生 MCP 2.0 / 2026-07-28）\n"
+            "事件能力 (Events): io.modelcontextprotocol/events（events/list · events/subscribe）\n"
+            "回调验签 (Webhook): Standard Webhooks HMAC-SHA256（含 X-MCP-Subscription-Id）\n"
+            f"备选静态认证头 (仅非 OAuth 客户端): {auth_header}"
         )
         prompt_text = (
-            "你已通过 BotBod 原生 MCP 2.0（2026-07-28）接入我的物理桌面硬件。\n"
-            "请先调用 events/list 发现可用硬件事件，并使用 events/subscribe（webhook 模式 + "
-            "whsec_ 签名密钥）订阅 hardware.voice_message（以及按需订阅 hardware.device_status / "
-            "hardware.approval_resolved）。\n"
-            "当收到经 Standard Webhooks 验签通过的 hardware.voice_message 事件时：\n"
-            "1. 读取 data.text（用户按硬件侧键说的话）与 data.node_id（设备编号）；\n"
-            "2. 自主处理任务后，调用 botbod_speak 用简洁自然的中文口语播报回复；\n"
-            "3. 需要展示摘要或长结论时调用 botbod_show_card 推送屏幕卡片；\n"
-            "4. 涉及外部写操作或敏感动作时，必须先调用 botbod_ask_approval 经硬件按键确认。\n"
+            "请帮我完成「BotBod 物理硬件」的语音监听初始化：\n"
+            "1. 调用 botbod_list_devices 确认我的微雪硬件在线；\n"
+            "2. 创建一个实时事件触发规则（名称为「微雪语音与圆屏回复」），"
+            "监听「BotBod 物理硬件」的 hardware.voice_message 事件；\n"
+            "3. 以后每当收到 hardware.voice_message 事件时：\n"
+            "   - 读取 data.text（我按硬件侧键说的话）与 data.node_id；\n"
+            "   - 自主处理任务后，立即调用 botbod_speak 用 1～3 句简洁自然的中文口语播报回复，"
+            "并根据回复语境主动传入 emotion（neutral/happy/excited/curious/thinking/shy/"
+            "surprised/alert/comfort）与 gesture（none/wave/celebrate/curious/pet/startle/"
+            "ponder），让角色呈现贴合语境的表情与动作；\n"
+            "   - 若有清单或长摘要，顺手调用 botbod_show_card 推送屏幕卡片；\n"
+            "   - 涉及外部写操作或敏感动作时，必须先调用 botbod_ask_approval 经硬件按键确认；\n"
+            "4. 现在先调用 botbod_speak（带 emotion=\"excited\", gesture=\"celebrate\"）"
+            "在微雪上跟我说一句「太棒啦，Dots 已经永久连上你的微雪啦」。\n"
             f"（MCP 2.0 端点：{mcp_url}）"
         )
         steps = [
             (
-                "1. 先在本页开启公网 HTTPS 隧道，并在「我的 Bot」"
-                "启用「OpenAI Dots（MCP 2.0 事件直连）」配方；"
+                "1. 给本机 8080 端口配一条永久固定 HTTPS 域名（推荐运行 "
+                "`tailscale funnel --bg 8080` 或配置 Cloudflare 固定隧道，"
+                "避免临时隧道过期换域名），"
+                "并在「我的 Bot」启用「OpenAI Dots（MCP 2.0）」并设为默认；"
             ),
             (
-                "2. 在 OpenAI Dots（或任意支持 MCP Events 的智能体平台）"
-                "中添加上方 /mcp 地址与 Bearer 请求头；"
+                "2. 打开 ChatGPT → 左下角头像「设置」→「集成」→「插件」→ 右上角「添加」"
+                "→「添加自定义 MCP 服务器」，填入上方 /mcp 地址，认证方式选 OAuth，"
+                "在跳转授权页输入本机中枢管理员口令并确认授权；"
             ),
             (
-                "3. 连接后智能体将自动发现 io.modelcontextprotocol/events "
-                "并完成 Standard Webhooks 订阅，"
-                "按住硬件侧键说话即可实时唤醒并语音回复。"
+                "3. 在 Dots 对话框点击「+」启用「BotBod 物理硬件」插件，粘贴下方一键激活话术"
+                "创建「微雪语音与圆屏回复」实时监听规则（订阅自动加密持久化，重启中枢不丢）。"
             ),
         ]
     else:

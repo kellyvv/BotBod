@@ -8,7 +8,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/Apache--2.0-1C1614.svg?style=for-the-badge)](LICENSE)
 [![浏览器一键刷入](https://img.shields.io/badge/浏览器一键刷入-E8763C.svg?style=for-the-badge&logo=googlechrome&logoColor=white)](https://kellyvv.github.io/BotBod/)
 [![在线角色画廊](https://img.shields.io/badge/挑选喜欢的外观-DF4B6D.svg?style=for-the-badge)](https://kellyvv.github.io/BotBod/avatars.html)
-[![Releases](https://img.shields.io/badge/固件下载-v0.3.0-6E6158.svg?style=for-the-badge&logo=github)](https://github.com/kellyvv/BotBod/releases)
+[![Releases](https://img.shields.io/badge/固件下载-v0.3.1-6E6158.svg?style=for-the-badge&logo=github)](https://github.com/kellyvv/BotBod/releases)
 
 <br />
 
@@ -117,10 +117,11 @@ cd BotBod
 ./deploy/quickstart.sh
 ```
 
-脚本会自动打开本地向导页 `http://127.0.0.1:8080/`，三步完成配网并选择你想连接的个人 AI：
+脚本会自动打开本地向导页 `http://127.0.0.1:8080/`，三步完成配网并选择你想连接的个人 AI —— 新手推荐先看保姆级 **[3 分钟免隧道上手与 OpenAI Dots 永久直连教程](docs/guides/openai-dots-setup.md)**：
 
+- **Google Gemini 原生直连（`gemini-direct`，新手首选）** —— **免公网隧道、1 把 API Key 全通**（`gemini-transcribe-1` 听写 + `gemini-3.5-flash-lite` 对话 + `gemini-3.8-flash-tts` 丝滑播报与语境情绪自动反应）
+- **OpenAI Dots（`openai-dots-mcp`）** —— 原生 **MCP 2.0（`2026-07-28`）+ OAuth 2.1** 实时语音事件直连，支持 1 次绑定永久域名、重启自动恢复订阅与语境表情（[保姆级永久直连教程](docs/guides/openai-dots-setup.md)）
 - **xAI Grok Bot**（[`adapters/grok-bot`](adapters/grok-bot/README.md)）
-- **OpenAI Dots**（[`adapters/openai-dots`](adapters/openai-dots/README.md)）
 - **Meta MUSE 云端伴侣**（[`adapters/muse-gadget`](adapters/muse-gadget/README.md)）
 - **字节小豆与字节扣子**（[`xiaodou`](adapters/bytedance-xiaodou/README.md) · [`coze`](adapters/coze/README.md)）
 - **任意自定义 AI / n8n / Dify / Webhook**（[`generic-webhook`](adapters/generic-webhook/README.md) · [`im-socket`](adapters/im-socket/README.md)）
@@ -136,6 +137,7 @@ cd BotBod
 - [x] 微雪 1.75C 圆屏与立创·黄山派 SF32 方屏真机支持
 - [x] 浏览器一键刷机台、在线角色画廊、本地可视化中枢与 [`AGENTS.md`](AGENTS.md) 智能体开发手册
 - [x] **60 FPS 全身一体化无线变装、AI 无限衣橱工坊、实时氛围粒子与天气/时段自动穿搭**（`v0.3.0`）
+- [x] **免隧道 1 把 Key 极速开箱（`gemini-direct`）、128 KB 异步防抖零卡顿播报、声画包络同步与 9 类语境三拍导演、OpenAI Dots MCP 2.0 永久直连教程**（`v0.3.1`）
 - [ ] **更多现成开源板卡适配**（M5Stack CoreS3、ESP32-S3-BOX-3、SenseCAP Watcher）—— [投票或认领板卡](https://github.com/kellyvv/BotBod/issues/new?template=board_request.yml)
 - [ ] **更多个人 AI 接入**（Claude、OpenAI Realtime、Ollama 本机语音）—— [提交适配需求](https://github.com/kellyvv/BotBod/issues/new?template=adapter_request.yml)
 - [ ] **开源 3D 打印桌面支架与外壳（STEP / STL）** + 社区角色创作工具包
@@ -189,7 +191,7 @@ find web/tests -type f -name "*.test.mjs" -print0 | xargs -0 node --test
 ```
 
 - 架构决策记录：[ADR-0001](docs/adr/ADR-0001-upstream-submodule-and-compliance.md) · [ADR-0002](docs/adr/ADR-0002-dual-southbound-protocols.md) · [ADR-0003](docs/adr/ADR-0003-asymmetric-mcp-and-adapters.md) · [ADR-0004](docs/adr/ADR-0004-four-track-versioning.md) · [ADR-0005](docs/adr/ADR-0005-full-autonomy-strip-muse.md) · [ADR-0006](docs/adr/ADR-0006-muse-northbound-adapter-and-r5-boundary.md)
-- 文档指引：[AI 编程智能体开发手册](AGENTS.md) · [系统总体架构](docs/architecture/overview.md) · [物理主权与安全模型](docs/architecture/security-model.md) · [适配器开发指南](docs/guides/adapter-development.md) · [硬件烧录指南](docs/guides/board-flashing.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
+- 文档指引：**[3 分钟免隧道上手与 OpenAI Dots 永久直连教程](docs/guides/openai-dots-setup.md)** · [AI 编程智能体开发手册](AGENTS.md) · [系统总体架构](docs/architecture/overview.md) · [物理主权与安全模型](docs/architecture/security-model.md) · [适配器开发指南](docs/guides/adapter-development.md) · [硬件烧录指南](docs/guides/board-flashing.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
 
 </details>
 

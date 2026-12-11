@@ -1,0 +1,36 @@
+id: gemini-direct
+name: Google Gemini 原生直连（免隧道一钥全通）
+driver: http-declarative
+preset: gemini-native
+icon: gemini
+category: cloud-api
+priority: 1
+suggested_bot_id: gemini-direct
+description: 无需公网隧道与复杂回调，填入 1 个 Gemini API Key（或直接复用语音引擎已配的 GEMINI_API_KEY），即可一钥包圆语音听写、流式对话、语音播报与 AI 变装，普通用户 3 分钟开箱说话。
+tags: [免隧道, 一钥全通, 流式, 边吐字边播报]
+onboarding_hint: 填入 1 个 Google AI Studio API Key，或留空自动复用已配置的 GEMINI_API_KEY，无需公网隧道即可立即开启硬件流式语音对话。
+fields:
+  - key: api_key
+    label: Gemini API Key（留空自动复用语音密钥）
+    secret: true
+    required: false
+    placeholder: AIzaSy...（留空自动复用 GEMINI_API_KEY）
+    description: 填写 Google AI Studio API Key；留空时将按顺序自动复用环境变量 GEMINI_API_KEY 或 BOTBOD_MEDIA_API_KEY，并通过 x-goog-api-key 请求头安全发送。
+  - key: model
+    label: 模型名称
+    default: gemini-3.5-flash-lite
+    required: true
+    placeholder: gemini-3.5-flash-lite / gemini-3.5-flash / gemini-flash-latest
+    description: 默认使用 Google 官方推荐的低延迟流式模型 gemini-3.5-flash-lite，支持自由切换任意 Gemini 模型。
+  - key: base_url
+    label: API 基础地址
+    default: https://generativelanguage.googleapis.com/v1beta
+    required: false
+    placeholder: https://generativelanguage.googleapis.com/v1beta
+    description: 默认直连 Google 官方 v1beta 接口，也可填写自定义反代基础地址。
+    advanced: true
+  - key: system_prompt
+    label: 系统提示词（可选）
+    default: 你是用户的桌面圆形屏幕 AI 语音精灵，回答简短、温暖、口语化，每次尽量控制在 2 到 3 句话以内，不要使用 Markdown 符号和列表。
+    description: 控制桌面语音精灵的口语化回复风格与篇幅。
+    advanced: true

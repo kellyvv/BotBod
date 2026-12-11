@@ -323,6 +323,50 @@ static atomic_int_fast64_t s_audio_level_ts_ms = ATOMIC_VAR_INIT(0);
 static atomic_int_fast64_t s_last_spk_write_ms = ATOMIC_VAR_INIT(-100000);
 static bool s_prev_talk = false;
 static bool s_prev_aux = false;
+static atomic_bool s_isr_talk_press = ATOMIC_VAR_INIT(false);
+static atomic_bool s_isr_aux_press = ATOMIC_VAR_INIT(false);
+static atomic_int_fast64_t s_isr_talk_last_us = ATOMIC_VAR_INIT(0);
+static atomic_int_fast64_t s_isr_aux_last_us = ATOMIC_VAR_INIT(0);
+
+static void IRAM_ATTR pwr_btn_isr_handler(void *arg) {
+    (void)arg;
+    int64_t now_us = esp_timer_get_time();
+    int64_t prev_us = atomic_load_explicit(&s_isr_talk_last_us, memory_order_relaxed);
+    if ((now_us - prev_us) >= 60000LL) {
+        atomic_store_explicit(&s_isr_talk_last_us, now_us, memory_order_relaxed);
+        atomic_store_explicit(&s_isr_talk_press, true, memory_order_release);
+    }
+}
+
+static void IRAM_ATTR boot_btn_isr_handler(void *arg) {
+    (void)arg;
+    int64_t now_us = esp_timer_get_time();
+    int64_t prev_us = atomic_load_explicit(&s_isr_aux_last_us, memory_order_relaxed);
+    if ((now_us - prev_us) >= 60000LL) {
+        atomic_store_explicit(&s_isr_aux_last_us, now_us, memory_order_relaxed);
+        atomic_store_explicit(&s_isr_aux_press, true, memory_order_release);
+    }
+}
+
+static void init_button_edge_interrupts(void) {
+    esp_err_t isr_err = gpio_install_isr_service(ESP_INTR_FLAG_LOWMED);
+    if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "安装按键 GPIO 中断服务降级 (%s)，回退电平轮询", esp_err_to_name(isr_err));
+        return;
+    }
+    /* 上方 PWR 键经外部反相器按下为高电平（上升沿），下方 BOOT 键按下为低电平（下降沿） */
+    (void)gpio_set_intr_type(BOTBOD_175C_PWR_GPIO, GPIO_INTR_POSEDGE);
+    (void)gpio_set_intr_type(BOTBOD_175C_BOOT_GPIO, GPIO_INTR_NEGEDGE);
+    esp_err_t e1 = gpio_isr_handler_add(BOTBOD_175C_PWR_GPIO, pwr_btn_isr_handler, NULL);
+    esp_err_t e2 = gpio_isr_handler_add(BOTBOD_175C_BOOT_GPIO, boot_btn_isr_handler, NULL);
+    if (e1 == ESP_OK && e2 == ESP_OK) {
+        ESP_LOGI(TAG, "微雪 1.75C 双实体按键已启用硬件边沿中断锁存 (PWR=GPIO%d 上升沿, BOOT=GPIO%d 下降沿)",
+                 (int)BOTBOD_175C_PWR_GPIO, (int)BOTBOD_175C_BOOT_GPIO);
+    } else {
+        ESP_LOGW(TAG, "实体按键中断挂接部分降级 (pwr=%s, boot=%s)，已由轮询兜底",
+                 esp_err_to_name(e1), esp_err_to_name(e2));
+    }
+}
 
 static void update_audio_level(const int16_t *pcm, size_t samples) {
     if (!pcm || samples == 0) {
@@ -370,6 +414,8 @@ esp_err_t botbod_board_init(void) {
         ESP_LOGE(TAG, "微雪 1.75C 显示子系统启动失败");
         return ESP_FAIL;
     }
+    /* 在 TE 探测与显示管线初始化完成后启用双物理按键硬件中断锁存，避免录音采音期间短按漏边沿 */
+    init_button_edge_interrupts();
     botbod_board_set_brightness(atomic_load(&s_brightness_pct));
 
     /* 显式按 16 kHz 单声道全双工初始化 I2S（避免微雪 BSP 默认 22050 Hz 造成 16 kHz 语音变调） */
@@ -495,13 +541,29 @@ bool botbod_board_is_display_asleep(void) {
 
 uint32_t botbod_board_poll_buttons(void) {
     uint32_t events = 0u;
+    bool latched_talk = atomic_exchange_explicit(&s_isr_talk_press, false, memory_order_acq_rel);
+    bool latched_aux = atomic_exchange_explicit(&s_isr_aux_press, false, memory_order_acq_rel);
     bool talk_now = (gpio_get_level(BOTBOD_175C_PWR_GPIO) == 1);
     bool aux_now = (gpio_get_level(BOTBOD_175C_BOOT_GPIO) == 0);
 
-    if (talk_now && !s_prev_talk) events |= BOTBOD_BTN_TALK_PRESS;
-    if (!talk_now && s_prev_talk) events |= BOTBOD_BTN_TALK_RELEASE;
-    if (aux_now && !s_prev_aux) events |= BOTBOD_BTN_AUX_PRESS;
-    if (!aux_now && s_prev_aux) events |= BOTBOD_BTN_AUX_RELEASE;
+    if (talk_now && !s_prev_talk) {
+        events |= BOTBOD_BTN_TALK_PRESS;
+    } else if (latched_talk && !s_prev_talk) {
+        /* 两次轮询间隙完成的快速短按由硬件中断锁存无损补发，彻底消除录音期间漏按 */
+        events |= BOTBOD_BTN_TALK_PRESS | BOTBOD_BTN_TALK_RELEASE;
+    }
+    if (!talk_now && s_prev_talk) {
+        events |= BOTBOD_BTN_TALK_RELEASE;
+    }
+
+    if (aux_now && !s_prev_aux) {
+        events |= BOTBOD_BTN_AUX_PRESS;
+    } else if (latched_aux && !s_prev_aux) {
+        events |= BOTBOD_BTN_AUX_PRESS | BOTBOD_BTN_AUX_RELEASE;
+    }
+    if (!aux_now && s_prev_aux) {
+        events |= BOTBOD_BTN_AUX_RELEASE;
+    }
 
     s_prev_talk = talk_now;
     s_prev_aux = aux_now;

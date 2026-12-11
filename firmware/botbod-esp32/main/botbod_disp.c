@@ -3473,10 +3473,14 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
     const bool has_sub_ov = (sub_buf && sub_w > 0 && sub_h > 0 && s_home_sub_opa > 0u);
     const bool has_sub_fade = has_sub_ov && (s_home_sub_opa < 250u);
     const bool has_chrome_ov = (s_home_reply_chrome_vis && s_home_reply_chrome_opa > 0u);
+    int16_t tap_fx_x = 0, tap_fx_y = 0;
+    uint32_t tap_fx_age = 0u;
+    uint8_t tap_fx_combo = 0u;
+    bool tap_fx_active = botbod_avatar_get_tap_fx_state(&tap_fx_x, &tap_fx_y, &tap_fx_age, &tap_fx_combo);
     uint64_t est_tx_us = ((uint64_t)total_bytes * 2440000ULL) / (uint64_t)qhz;
     if (has_xfade) {
         /* 双槽 1D 融合大端 PIE 混色留足 +2000us 墙钟裕量（仍远小于 80 MHz 60 Hz 门限），含叠层时 +2400us 稳保 0.00% 撕裂 */
-        est_tx_us += (has_voice_arc || has_sub_ov || has_chrome_ov) ? 2400ULL : 2000ULL;
+        est_tx_us += (has_voice_arc || has_sub_ov || has_chrome_ov || tap_fx_active) ? 2400ULL : 2000ULL;
     }
     if (has_voice_arc) {
         /* 内部 SRAM 行突发 + SWAR 并发混色后，声波双胶囊整帧额外墙钟 < 450us */
@@ -3489,13 +3493,17 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
     if (has_chrome_ov) {
         est_tx_us += 100ULL;
     }
+    if (tap_fx_active) {
+        est_tx_us += 280ULL;
+    }
     if (wardrobe_active) {
         uint64_t wd_us = (uint64_t)botbod_wardrobe_estimate_frame_us();
         est_tx_us += wd_us;
         if (has_xfade) {
-            /* 13~14 条满载变装叠加双槽叠化帧时按实际条带 CPU 下限精确判别 60/30 Hz，杜绝抢跑撕裂 */
+            /* 13~14 条满载纯程序化粒子/变身叠加双槽 PIE 混色按实测每条 ~780us 对齐至 920us 安全下限，
+             * 兼得 80 MHz 慢呼吸 + 氛围粒子 60 FPS 不抽搐与 40 MHz 降频零撕裂 */
             uint64_t stripes = (uint64_t)((req_h + (int32_t)BOTBOD_DISP_STRIPE_H - 1) / (int32_t)BOTBOD_DISP_STRIPE_H);
-            uint64_t xfade_cpu_us = stripes * 1140ULL + wd_us;
+            uint64_t xfade_cpu_us = stripes * 920ULL + wd_us;
             if (xfade_cpu_us > est_tx_us) {
                 est_tx_us = xfade_cpu_us;
             }
@@ -3533,6 +3541,9 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
             int64_t next_blank_us = blank_ts + (int64_t)period_us;
             int64_t rem_us = next_blank_us - now_us;
             int64_t wake_lead = has_xfade ? 1150LL : ((has_voice_arc || has_sub_fade) ? 980LL : (has_sub_ov ? 760LL : 520LL));
+            if (tap_fx_active && wake_lead < 760LL) {
+                wake_lead = 760LL;
+            }
             if (wardrobe_active && wake_lead < 1080LL) {
                 wake_lead = 1080LL;
             }
@@ -3608,11 +3619,6 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
     const size_t row_bytes = (size_t)w * 2u;
     uint32_t pure_render_us = 0u;
     int cur_buf = 0;
-
-    int16_t tap_fx_x = 0, tap_fx_y = 0;
-    uint32_t tap_fx_age = 0u;
-    uint8_t tap_fx_combo = 0u;
-    bool tap_fx_active = botbod_avatar_get_tap_fx_state(&tap_fx_x, &tap_fx_y, &tap_fx_age, &tap_fx_combo);
 
     for (int32_t y0 = req_y0; y0 <= req_y1; y0 += (int32_t)BOTBOD_DISP_STRIPE_H) {
         int32_t y1 = y0 + (int32_t)BOTBOD_DISP_STRIPE_H - 1;
@@ -3918,7 +3924,7 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
         } else {
             /* 仅在非叠化帧的 DMA 传输空窗开放 Core 0 3KB Flash 预读；双槽叠化与变装叠层期间均禁开，防止总线抢占引发撕裂 */
             if (!has_xfade && s_fctx.dma_inflight && y1 < req_y1) {
-                if (!wardrobe_active) {
+                if (!wardrobe_active && !tap_fx_active) {
                     int32_t inf_h = s_fctx.inflight_y2 - s_fctx.inflight_y1 + 1;
                     uint32_t inf_tx = (inf_h > 0)
                                           ? (uint32_t)(((uint64_t)w * (uint64_t)inf_h * 2ULL * 2440000ULL) / (uint64_t)qhz)

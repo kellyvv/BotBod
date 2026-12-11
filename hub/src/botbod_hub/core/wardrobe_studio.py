@@ -139,8 +139,8 @@ _CUSTOM_8_CLIPS: tuple[dict[str, Any], ...] = (
         "is_loop": False,
         "blink_crop": False,
         "motion_desc": (
-            "squishes down slightly in cozy bliss as if gently patted on the head (do not draw any "
-            "hand), nuzzling side to side with happy curved crescent smiles and rosy cheeks"
+            "squishes down softly with pure cozy bliss, nuzzling side to side with happy curved "
+            "crescent smiles and rosy cheeks, solo character centered on pure black background"
         ),
     },
 )

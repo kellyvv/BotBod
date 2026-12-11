@@ -13,6 +13,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from botbod_hub.core.emotion import VALID_EMOTIONS, VALID_GESTURES, VALID_PACES
 from botbod_hub.core.errors import sanitize_core_text
 from botbod_hub.security.redaction import RedactingLogFilter
 
@@ -49,7 +50,21 @@ BBP_EXTENSION_TYPES: tuple[str, ...] = (
     "tunnel.frame",
     "device.error",
     "wardrobe.event",
+    "avatar.cue",
 )
+
+_AVATAR_CUE_PAYLOAD_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["emotion", "gesture"],
+    "properties": {
+        "emotion": {"type": "string", "enum": list(VALID_EMOTIONS)},
+        "gesture": {"type": "string", "enum": list(VALID_GESTURES)},
+        "intensity": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+        "pace": {"type": "string", "enum": list(VALID_PACES)},
+        "source": {"type": "string", "enum": ["explicit", "inferred"]},
+    },
+    "additionalProperties": True,
+}
 
 
 class BbpProtocolError(Exception):
@@ -109,10 +124,10 @@ def get_bbp_envelope_validator() -> Draft202012Validator:
 
 @lru_cache(maxsize=1)
 def get_bbp_extension_validator() -> Draft202012Validator:
-    """加载并预编译富终端 4 种自主扩展原语 Draft 2020-12 校验器。"""
+    """加载并预编译富终端自主扩展原语（含 avatar.cue）Draft 2020-12 校验器。"""
     schema_path = _locate_schema_path("extensions.schema.json")
     if schema_path is None:
-        fallback_schema: dict[str, Any] = {
+        schema_data: dict[str, Any] = {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "required": ["version", "type", "id", "ts", "seq", "payload"],
@@ -124,11 +139,48 @@ def get_bbp_extension_validator() -> Draft202012Validator:
                 "seq": {"type": "integer", "minimum": 0},
                 "payload": {"type": "object"},
             },
+            "$defs": {
+                "avatarCuePayload": dict(_AVATAR_CUE_PAYLOAD_SCHEMA),
+            },
+            "allOf": [
+                {
+                    "if": {"properties": {"type": {"const": "avatar.cue"}}},
+                    "then": {
+                        "properties": {"payload": {"$ref": "#/$defs/avatarCuePayload"}},
+                    },
+                }
+            ],
             "additionalProperties": True,
         }
-        return Draft202012Validator(fallback_schema)
+        return Draft202012Validator(schema_data)
 
     schema_data = json.loads(schema_path.read_text(encoding="utf-8"))
+    type_enum = schema_data.setdefault("properties", {}).setdefault("type", {}).setdefault(
+        "enum", []
+    )
+    if "avatar.cue" not in type_enum:
+        type_enum.append("avatar.cue")
+    defs = schema_data.setdefault("$defs", {})
+    if "avatarCuePayload" not in defs:
+        defs["avatarCuePayload"] = dict(_AVATAR_CUE_PAYLOAD_SCHEMA)
+    all_of = schema_data.setdefault("allOf", [])
+    has_avatar_cue_branch = any(
+        isinstance(branch, Mapping)
+        and isinstance(branch.get("if"), Mapping)
+        and isinstance(branch["if"].get("properties"), Mapping)
+        and isinstance(branch["if"]["properties"].get("type"), Mapping)
+        and branch["if"]["properties"]["type"].get("const") == "avatar.cue"
+        for branch in all_of
+    )
+    if not has_avatar_cue_branch:
+        all_of.append(
+            {
+                "if": {"properties": {"type": {"const": "avatar.cue"}}},
+                "then": {
+                    "properties": {"payload": {"$ref": "#/$defs/avatarCuePayload"}},
+                },
+            }
+        )
     return Draft202012Validator(schema_data)
 
 

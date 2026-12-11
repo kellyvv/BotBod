@@ -1,5 +1,15 @@
 """BotBod 中枢核心模块统一导出入口（路由、状态机、事件总线、插件加载、会话记忆与 HubCore）。"""
 
+from botbod_hub.core.emotion import (
+    EMOTION_DEFAULT_GESTURE,
+    VALID_EMOTIONS,
+    VALID_GESTURES,
+    VALID_PACES,
+    normalize_avatar_cue,
+    normalize_emotion,
+    normalize_gesture,
+    resolve_speech_cue,
+)
 from botbod_hub.core.errors import CoreError, CoreErrorCode
 from botbod_hub.core.event_bus import EventBus, EventSubscription, OverflowPolicy
 from botbod_hub.core.hub_core import HubCore
@@ -103,6 +113,7 @@ __all__ = [
     "DeviceInvokePayload",
     "DispatchAck",
     "DispatchTaskStatus",
+    "EMOTION_DEFAULT_GESTURE",
     "ErrorEnvelope",
     "EventBus",
     "EventSubscription",
@@ -139,12 +150,19 @@ __all__ = [
     "TurnContext",
     "TurnModality",
     "TurnRequest",
+    "VALID_EMOTIONS",
+    "VALID_GESTURES",
+    "VALID_PACES",
     "VoiceCodec",
     "VoiceSession",
     "VoiceStreamHandle",
     "is_hub_version_compatible",
     "normalize_approval_decision",
     "normalize_approval_source",
+    "normalize_avatar_cue",
+    "normalize_emotion",
+    "normalize_gesture",
     "normalize_terminal_state",
     "project_approval_source",
+    "resolve_speech_cue",
 ]

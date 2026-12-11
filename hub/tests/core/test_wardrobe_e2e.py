@@ -211,6 +211,13 @@ def test_wardrobe_store_starter_outfits_and_voice_intent_edges(tmp_path: Path) -
         and i_reset.outfit_id == "default"
         and i_reset.clear_all is True
     )
+    i_reset2 = parse_wardrobe_voice_intent("恢复默认造型", known_outfits=outfits)
+    assert (
+        i_reset2 is not None
+        and i_reset2.action == "clear_all"
+        and i_reset2.outfit_id == "default"
+        and i_reset2.clear_all is True
+    )
 
     i_fx = parse_wardrobe_voice_intent("来点细雨", known_outfits=outfits)
     assert i_fx is not None and i_fx.action == "set_effect" and i_fx.effect == "rain"
@@ -232,7 +239,7 @@ def test_wardrobe_store_starter_outfits_and_voice_intent_edges(tmp_path: Path) -
         and i_custom2.custom_prompt == "红色汉服"
     )
 
-    # 非换装问句、查天气、问价格、普通动作绝不可误拦截
+    # 非换装问句、查天气、问价格、普通动作及通用“恢复默认”语句绝不可误拦截
     for non_cmd in (
         "",
         "今天北京下雨了吗？",
@@ -242,6 +249,11 @@ def test_wardrobe_store_starter_outfits_and_voice_intent_edges(tmp_path: Path) -
         "帮我做一道数学题",
         "换一个话题聊天吧",
         "帮我写一段 Python 快速排序",
+        "恢复默认 Grok",
+        "恢复默认设置",
+        "切回默认模型",
+        "一首经典老歌",
+        "default config",
     ):
         assert parse_wardrobe_voice_intent(non_cmd, known_outfits=outfits) is None, (
             f"误触发非换装语句: {non_cmd}"

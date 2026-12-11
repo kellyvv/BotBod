@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -12,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from jsonschema import Draft202012Validator, ValidationError
+
+from botbod_hub.core.emotion import VALID_EMOTIONS, VALID_GESTURES
 
 # 冻结的工具 -> OAuth 2.1 最小所需作用域映射表
 TOOL_REQUIRED_SCOPE: dict[str, str] = {
@@ -111,6 +114,52 @@ def _resolve_spec_dir() -> Path:
     raise FileNotFoundError("未找到 spec/mcp-physical/v1/tools.json 与 error.schema.json")
 
 
+_SPEAK_CUE_DESCRIPTION_SUFFIX = (
+    " 鼓励根据回复语境主动传入 emotion"
+    f"（{'/'.join(VALID_EMOTIONS)}）"
+    "与 gesture"
+    f"（{'/'.join(VALID_GESTURES)}）"
+    "触发贴合语气的微表情和动作；留空时中枢会自动按文本语境推断。"
+)
+
+
+def _augment_botbod_speak_contract(
+    description: str,
+    input_schema: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    """为 botbod_speak 向后兼容补充可选情绪与手势参数契约，不破坏既有必填项与安全约束。"""
+    augmented_schema = copy.deepcopy(input_schema)
+    props = augmented_schema.setdefault("properties", {})
+    if "emotion" not in props:
+        props["emotion"] = {
+            "type": ["string", "null"],
+            "minLength": 1,
+            "maxLength": 32,
+            "description": (
+                "可选：说话情绪表情，推荐值："
+                + "/".join(VALID_EMOTIONS)
+                + "（兼容常见中英文别名；留空或传 auto 时由中枢自动推断）。"
+            ),
+        }
+    if "gesture" not in props:
+        props["gesture"] = {
+            "type": ["string", "null"],
+            "minLength": 1,
+            "maxLength": 32,
+            "description": (
+                "可选：说话附带动作手势，推荐值："
+                + "/".join(VALID_GESTURES)
+                + "（留空时按情绪自动匹配默认手势）。"
+            ),
+        }
+    augmented_desc = (
+        description
+        if "emotion" in description and "gesture" in description
+        else f"{description}{_SPEAK_CUE_DESCRIPTION_SUFFIX}"
+    )
+    return augmented_desc, augmented_schema
+
+
 @lru_cache(maxsize=1)
 def load_mcp_contracts() -> McpContractRegistry:
     """加载并预编译 MCP-Physical/1.0 全部 6 个工具契约与统一错误 Schema。"""
@@ -125,14 +174,17 @@ def load_mcp_contracts() -> McpContractRegistry:
     contracts: dict[str, McpToolContract] = {}
     for entry in tools_raw["tools"]:
         name = str(entry["name"])
-        input_schema = dict(entry["inputSchema"])
-        output_schema = dict(entry["outputSchema"])
+        description = str(entry.get("description") or "")
+        input_schema = copy.deepcopy(dict(entry["inputSchema"]))
+        output_schema = copy.deepcopy(dict(entry["outputSchema"]))
+        if name == "botbod_speak":
+            description, input_schema = _augment_botbod_speak_contract(description, input_schema)
         Draft202012Validator.check_schema(input_schema)
         Draft202012Validator.check_schema(output_schema)
         contracts[name] = McpToolContract(
             name=name,
             title=str(entry.get("title") or name),
-            description=str(entry.get("description") or ""),
+            description=description,
             required_scope=TOOL_REQUIRED_SCOPE[name],
             input_schema=input_schema,
             output_schema=output_schema,

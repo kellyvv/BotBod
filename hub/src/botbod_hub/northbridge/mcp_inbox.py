@@ -92,6 +92,26 @@ class HardwareVoiceInbox:
         with self._lock:
             self._reply_callbacks.pop(bot_id, None)
 
+    def has_active_waiter(
+        self,
+        *,
+        bot_id: str | None = None,
+        node_id: str | None = None,
+    ) -> bool:
+        """只读检测是否存在活跃等待语音的 MCP 客户端（含 wait_for_voice 与 SSE 订阅）。"""
+        clean_bot = bot_id.strip() if isinstance(bot_id, str) and bot_id.strip() else None
+        clean_node = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
+        with self._lock:
+            for loop, _queue, bot_filter, node_filter in self._subscribers:
+                if loop.is_closed():
+                    continue
+                if clean_bot and bot_filter and bot_filter != clean_bot:
+                    continue
+                if clean_node and node_filter and node_filter != clean_node:
+                    continue
+                return True
+            return False
+
     def push_message(
         self,
         *,

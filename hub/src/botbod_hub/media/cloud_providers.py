@@ -32,8 +32,8 @@ from botbod_hub.media.providers import (
 from botbod_hub.media.resample import remix_channels_pcm16le, resample_pcm16le
 
 DEFAULT_GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
-DEFAULT_GEMINI_STT_MODEL = "gemini-3.5-transcribe"
-DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts"
+DEFAULT_GEMINI_STT_MODEL = "gemini-transcribe-1"
+DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"
 DEFAULT_GEMINI_TTS_VOICE = "Kore"
 
 DEFAULT_DASHSCOPE_API_BASE = "https://dashscope.aliyuncs.com/api/v1"
@@ -218,12 +218,12 @@ def _require_api_key(api_key: str, provider_label: str) -> str:
 
 
 # =====================================================================
-# 1. Google Gemini（gemini-3.5-transcribe / gemini-3.8-flash-lite-tts）
+# 1. Google Gemini（gemini-transcribe-1 / gemini-3.8-flash-tts）
 # =====================================================================
 
 
 class GeminiSttEngine:
-    """Google Gemini 原生 REST 语音转写引擎（支持 gemini-3.5-transcribe 等型号）。"""
+    """Google Gemini 原生 REST 语音转写引擎（默认 gemini-transcribe-1）。"""
 
     def __init__(
         self,
@@ -342,7 +342,7 @@ class GeminiSttEngine:
 
 
 class GeminiTtsEngine:
-    """Google Gemini 原生 REST 语音合成引擎（支持 gemini-3.8-flash-lite-tts / 3.8-flash-tts）。"""
+    """Google Gemini 原生 REST 语音合成引擎（默认 gemini-3.8-flash-tts）。"""
 
     def __init__(
         self,

@@ -8,7 +8,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/Apache--2.0-1C1614.svg?style=for-the-badge)](LICENSE)
 [![Flash in Chrome](https://img.shields.io/badge/Flash%20in%20Chrome-E8763C.svg?style=for-the-badge&logo=googlechrome&logoColor=white)](https://kellyvv.github.io/BotBod/)
 [![Avatar Gallery](https://img.shields.io/badge/Browse%20Characters-DF4B6D.svg?style=for-the-badge)](https://kellyvv.github.io/BotBod/avatars.html)
-[![Releases](https://img.shields.io/badge/Downloads-v0.3.0-6E6158.svg?style=for-the-badge&logo=github)](https://github.com/kellyvv/BotBod/releases)
+[![Releases](https://img.shields.io/badge/Downloads-v0.3.1-6E6158.svg?style=for-the-badge&logo=github)](https://github.com/kellyvv/BotBod/releases)
 
 <br />
 
@@ -117,10 +117,11 @@ cd BotBod
 ./deploy/quickstart.sh
 ```
 
-This opens a friendly local setup page at `http://127.0.0.1:8080/` where you pair Wi-Fi and choose any AI brain:
+This opens a friendly local setup page at `http://127.0.0.1:8080/` where you pair Wi-Fi and choose any AI brain — see the step-by-step **[3-Minute Zero-Tunnel & OpenAI Dots Permanent Setup Guide](docs/guides/openai-dots-setup.md)**:
 
+- **Google Gemini Direct (`gemini-direct`, Recommended for First Run)** — **Zero tunnel, 1 API key** for `gemini-transcribe-1` STT, `gemini-3.5-flash-lite` chat & `gemini-3.8-flash-tts` smooth audio with automatic context-aware emotions
+- **OpenAI Dots (`openai-dots-mcp`)** — Native **MCP 2.0 (`2026-07-28`) + OAuth 2.1** real-time voice event subscriptions with persistent recovery across restarts ([Step-by-step Permanent Setup Guide](docs/guides/openai-dots-setup.md))
 - **xAI Grok Bot** ([`adapters/grok-bot`](adapters/grok-bot/README.md))
-- **OpenAI Dots** ([`adapters/openai-dots`](adapters/openai-dots/README.md))
 - **Meta MUSE Companion** ([`adapters/muse-gadget`](adapters/muse-gadget/README.md))
 - **ByteDance Xiaodou & Coze** ([`xiaodou`](adapters/bytedance-xiaodou/README.md) · [`coze`](adapters/coze/README.md))
 - **Custom AI / n8n / Dify / Webhooks** ([`generic-webhook`](adapters/generic-webhook/README.md) · [`im-socket`](adapters/im-socket/README.md))
@@ -136,6 +137,7 @@ Want to port a board sitting on your desk, wire up a new personal AI, or craft y
 - [x] Round (Waveshare 1.75C) & square (Huangshan-Pi SF32) desk hardware support
 - [x] 1-click Chrome installer, character gallery, self-hosted setup dashboard & [`AGENTS.md`](AGENTS.md)
 - [x] **60 FPS Full-Body Wireless Live Wardrobe, AI Custom Outfit Studio, Ambient Particles & Auto-Dress Rules** (`v0.3.0`)
+- [x] **Zero-Tunnel Gemini Direct (`gemini-direct`), Stutter-Free 128 KB Async Audio Ring + Envelope-Synced Speech Pacer, Context-Aware 9-Emotion Director & Persistent MCP 2.0 OpenAI Dots Guide** (`v0.3.1`)
 - [ ] **More Off-the-Shelf Boards** (M5Stack CoreS3, ESP32-S3-BOX-3, SenseCAP Watcher) — **[Vote or add a board](https://github.com/kellyvv/BotBod/issues/new?template=board_request.yml)**
 - [ ] **More AI Brains** (Claude, OpenAI Realtime, local Ollama voice) — **[Request an integration](https://github.com/kellyvv/BotBod/issues/new?template=adapter_request.yml)**
 - [ ] **3D-Printable Desk Stands & Cases (STEP / STL)** + Community Character Creator Kit
@@ -189,7 +191,7 @@ find web/tests -type f -name "*.test.mjs" -print0 | xargs -0 node --test
 ```
 
 - Architecture Decision Records: [ADR-0001](docs/adr/ADR-0001-upstream-submodule-and-compliance.md) · [ADR-0002](docs/adr/ADR-0002-dual-southbound-protocols.md) · [ADR-0003](docs/adr/ADR-0003-asymmetric-mcp-and-adapters.md) · [ADR-0004](docs/adr/ADR-0004-four-track-versioning.md) · [ADR-0005](docs/adr/ADR-0005-full-autonomy-strip-muse.md) · [ADR-0006](docs/adr/ADR-0006-muse-northbound-adapter-and-r5-boundary.md)
-- Docs: [Coding Agent Guide](AGENTS.md) · [System Overview](docs/architecture/overview.md) · [Security Model](docs/architecture/security-model.md) · [Adapter Guide](docs/guides/adapter-development.md) · [Board Flashing](docs/guides/board-flashing.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
+- Docs: **[3-Minute Zero-Tunnel & OpenAI Dots Setup Guide](docs/guides/openai-dots-setup.md)** · [Coding Agent Guide](AGENTS.md) · [System Overview](docs/architecture/overview.md) · [Security Model](docs/architecture/security-model.md) · [Adapter Guide](docs/guides/adapter-development.md) · [Board Flashing](docs/guides/board-flashing.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 
 </details>
 

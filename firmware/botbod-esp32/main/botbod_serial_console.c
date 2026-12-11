@@ -79,6 +79,17 @@ static void console_task(void *arg) {
                     if (!handled) {
                         handled = botbod_wardrobe_handle_serial_cmd(line_buf, reply_buf, sizeof(reply_buf));
                     }
+                    if (!handled && strcmp(line_buf, ">talk_start") == 0) {
+                        botbod_app_poke_activity();
+                        botbod_app_set_talking_from_ui(true);
+                        snprintf(reply_buf, sizeof(reply_buf), "@talk_start ok");
+                        handled = true;
+                    } else if (!handled && strcmp(line_buf, ">talk_stop") == 0) {
+                        botbod_app_poke_activity();
+                        botbod_app_set_talking_from_ui(false);
+                        snprintf(reply_buf, sizeof(reply_buf), "@talk_stop ok");
+                        handled = true;
+                    }
                 }
                 if (handled && reply_buf[0] != '\0') {
                     console_write_line(reply_buf);

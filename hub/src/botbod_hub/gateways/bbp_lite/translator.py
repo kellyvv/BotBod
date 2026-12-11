@@ -7,6 +7,8 @@ import base64
 import binascii
 import contextlib
 import logging
+import math
+import os
 import re
 import struct
 import time
@@ -16,6 +18,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from botbod_hub.core.emotion import normalize_avatar_cue
 from botbod_hub.core.errors import CoreError, CoreErrorCode, sanitize_core_text
 from botbod_hub.core.models import (
     HubEvent,
@@ -59,6 +62,36 @@ _UUID4_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
 )
 _SUPPORTED_BBP_RATES = (8000, 16000, 24000, 48000)
+_DOWNLINK_PACING_ENV = "BOTBOD_BBP_DOWNLINK_PACING_MS"
+_DEFAULT_DOWNLINK_PACING_MS = 36.0
+_DOWNLINK_PREBUFFER_CHUNKS = 6
+_DOWNLINK_MIN_PACED_CHUNKS = 8
+_DOWNLINK_MIN_PACED_DURATION_MS = 400.0
+_MAX_TRACKED_CUE_STREAMS = 128
+
+
+def _resolve_downlink_pacing_s() -> float:
+    """读取下行音频流式节拍间隔（秒），支持 BOTBOD_BBP_DOWNLINK_PACING_MS 环境变量覆写。"""
+    raw = os.environ.get(_DOWNLINK_PACING_ENV)
+    if raw is None or not raw.strip():
+        return _DEFAULT_DOWNLINK_PACING_MS / 1000.0
+    try:
+        ms = float(raw.strip())
+    except ValueError:
+        return _DEFAULT_DOWNLINK_PACING_MS / 1000.0
+    if not math.isfinite(ms):
+        return _DEFAULT_DOWNLINK_PACING_MS / 1000.0
+    return max(0.0, min(200.0, ms)) / 1000.0
+
+
+def _is_stub_tts_payload(payload: Mapping[str, Any]) -> bool:
+    """识别离线确定性测试桩合成的 TTS 载荷，避免拖慢单测执行。"""
+    if payload.get("stub") is True:
+        return True
+    engine_id = str(payload.get("engine_id") or "").strip().lower()
+    if not engine_id:
+        return False
+    return "stub" in engine_id or "deterministic" in engine_id
 
 
 def _clip_utf8_text(text: str, max_bytes: int) -> str:
@@ -349,6 +382,10 @@ class BbpLiteTranslator:
         self._pending_mp3_buf = bytearray()
         self._pending_mp3_key: str | None = None
         self._pending_mp3_mime: str = "audio/mpeg"
+        self._pending_mp3_cue: dict[str, Any] | None = None
+        self._pending_mp3_is_stub: bool = False
+        self._avatar_cue_sent_keys: deque[str] = deque()
+        self._avatar_cue_sent_set: set[str] = set()
         self._active_voice_sessions: dict[str, _LiveVoiceSessionBridge] = {}
         self._active_tunnel_sessions: dict[str, _ActiveTunnelContext] = {}
 
@@ -356,6 +393,36 @@ class BbpLiteTranslator:
         self._pending_mp3_buf.clear()
         self._pending_mp3_key = None
         self._pending_mp3_mime = "audio/mpeg"
+        self._pending_mp3_cue = None
+        self._pending_mp3_is_stub = False
+
+    def _forget_avatar_cue_key(self, stream_key: str | None) -> None:
+        if not stream_key or stream_key not in self._avatar_cue_sent_set:
+            return
+        self._avatar_cue_sent_set.discard(stream_key)
+        with contextlib.suppress(ValueError):
+            self._avatar_cue_sent_keys.remove(stream_key)
+
+    async def _emit_avatar_cue_once(
+        self,
+        cue: dict[str, Any] | None,
+        *,
+        stream_key: str | None,
+    ) -> None:
+        """在播报音频首包前最多下发一次标准 avatar.cue 信封，避免多片流重复触发。"""
+        if cue is None:
+            return
+        if stream_key is not None:
+            if stream_key in self._avatar_cue_sent_set:
+                return
+            self._avatar_cue_sent_set.add(stream_key)
+            self._avatar_cue_sent_keys.append(stream_key)
+            while len(self._avatar_cue_sent_keys) > _MAX_TRACKED_CUE_STREAMS:
+                evicted = self._avatar_cue_sent_keys.popleft()
+                self._avatar_cue_sent_set.discard(evicted)
+        await self._send_json(
+            build_bbp_envelope("avatar.cue", cue, seq=self._next_seq())
+        )
 
     async def _flush_pending_mp3(self, *, is_final: bool) -> None:
         if not self._pending_mp3_buf:
@@ -363,12 +430,26 @@ class BbpLiteTranslator:
             return
         full_mp3 = bytes(self._pending_mp3_buf)
         mime_type = self._pending_mp3_mime
+        stream_key = self._pending_mp3_key
+        pending_cue = self._pending_mp3_cue
+        is_stub = self._pending_mp3_is_stub
         self._clear_pending_mp3()
-        await self._emit_downlink_tts_frames(full_mp3, mime_type=mime_type, is_final=is_final)
+        cue_key = stream_key if stream_key and stream_key != "_" else None
+        await self._emit_avatar_cue_once(pending_cue, stream_key=cue_key)
+        await self._emit_downlink_tts_frames(
+            full_mp3,
+            mime_type=mime_type,
+            is_final=is_final,
+            is_stub=is_stub,
+        )
+        if is_final:
+            self._forget_avatar_cue_key(cue_key)
 
     async def cleanup(self) -> None:
         """WebSocket 断连时释放全部活跃语音流桥接与局域网隧道会话（杜绝孤儿会话泄漏）。"""
         self._clear_pending_mp3()
+        self._avatar_cue_sent_keys.clear()
+        self._avatar_cue_sent_set.clear()
         for sid, bridge in list(self._active_voice_sessions.items()):
             self._active_voice_sessions.pop(sid, None)
             await bridge.close()
@@ -1509,8 +1590,19 @@ class BbpLiteTranslator:
             return
 
         if ev_type == "tts_audio":
+            stream_key = (
+                str(
+                    payload.get("message_id")
+                    or event.turn_id
+                    or event.task_id
+                    or event.session_id
+                    or ""
+                ).strip()
+                or None
+            )
             if payload.get("interrupted") is True:
                 self._clear_pending_mp3()
+                self._forget_avatar_cue_key(stream_key)
                 if not payload.get("chunk_b64"):
                     return
             chunk_b64 = payload.get("chunk_b64")
@@ -1539,34 +1631,61 @@ class BbpLiteTranslator:
                     )
                 )
 
+            raw_cue = payload.get("avatar_cue")
+            cue_dict = normalize_avatar_cue(
+                raw_cue if isinstance(raw_cue, Mapping) else None,
+                fallback_text=spoken_text,
+                urgency=str(payload.get("urgency") or "normal"),
+            )
+            is_stub = _is_stub_tts_payload(payload)
+
             mime_type = str(payload.get("mime_type") or "audio/mpeg").lower()
             is_final = bool(payload.get("final", False))
             if "mpeg" in mime_type or "mp3" in mime_type:
-                stream_key = str(
-                    payload.get("message_id")
-                    or event.turn_id
-                    or event.task_id
-                    or event.session_id
-                    or "_"
-                )
-                if self._pending_mp3_buf and self._pending_mp3_key != stream_key:
+                mp3_key = stream_key or "_"
+                if self._pending_mp3_buf and self._pending_mp3_key != mp3_key:
                     await self._flush_pending_mp3(is_final=False)
                 if not is_final:
                     max_mp3_bytes = 8 * 1024 * 1024
                     if len(self._pending_mp3_buf) + len(raw_audio) <= max_mp3_bytes:
-                        self._pending_mp3_key = stream_key
+                        self._pending_mp3_key = mp3_key
                         self._pending_mp3_mime = mime_type
+                        if self._pending_mp3_cue is None and cue_dict is not None:
+                            self._pending_mp3_cue = cue_dict
+                        self._pending_mp3_is_stub = self._pending_mp3_is_stub or is_stub
                         self._pending_mp3_buf.extend(raw_audio)
                     else:
                         self._clear_pending_mp3()
                     return
-                if self._pending_mp3_buf and self._pending_mp3_key == stream_key:
+                effective_cue = cue_dict
+                effective_is_stub = is_stub
+                if self._pending_mp3_buf and self._pending_mp3_key == mp3_key:
                     max_mp3_bytes = 8 * 1024 * 1024
                     if len(self._pending_mp3_buf) + len(raw_audio) <= max_mp3_bytes:
                         raw_audio = bytes(self._pending_mp3_buf) + raw_audio
+                    if self._pending_mp3_cue is not None:
+                        effective_cue = self._pending_mp3_cue
+                    effective_is_stub = self._pending_mp3_is_stub or is_stub
                     self._clear_pending_mp3()
+                await self._emit_avatar_cue_once(effective_cue, stream_key=stream_key)
+                await self._emit_downlink_tts_frames(
+                    raw_audio,
+                    mime_type=mime_type,
+                    is_final=is_final,
+                    is_stub=effective_is_stub,
+                )
+                self._forget_avatar_cue_key(stream_key)
+                return
 
-            await self._emit_downlink_tts_frames(raw_audio, mime_type=mime_type, is_final=is_final)
+            await self._emit_avatar_cue_once(cue_dict, stream_key=stream_key)
+            await self._emit_downlink_tts_frames(
+                raw_audio,
+                mime_type=mime_type,
+                is_final=is_final,
+                is_stub=is_stub,
+            )
+            if is_final:
+                self._forget_avatar_cue_key(stream_key)
 
     async def _emit_downlink_tts_frames(
         self,
@@ -1574,8 +1693,9 @@ class BbpLiteTranslator:
         *,
         mime_type: str,
         is_final: bool,
+        is_stub: bool = False,
     ) -> None:
-        """将 TTS 音频转换为设备受支持格式并按 16 字节 BBP-Lite 大端头分片发送。"""
+        """将 TTS 音频转换为设备受支持格式，并按 60 ms 标准 PCM 帧与柔性节拍分片发送。"""
         codec: Literal["opus", "lc3", "pcm16le"] = "pcm16le"
         sample_rate_hz: Literal[8000, 16000, 24000, 48000] = self._preferred_rate_hz
         channels: Literal[1, 2] = 1
@@ -1632,9 +1752,37 @@ class BbpLiteTranslator:
                     codec = "pcm16le"
                     frame_bytes = raw_audio
 
-        step = MAX_BBP_AUDIO_PAYLOAD_BYTES
+        frame_ms_out: Literal[10, 20, 40, 60] = self._preferred_frame_ms
+        if codec == "pcm16le":
+            frame_ms_out = 60
+            sample_align = channels * 2
+            raw_step = (sample_rate_hz * sample_align * 60) // 1000
+            bounded_step = min(MAX_BBP_AUDIO_PAYLOAD_BYTES, max(sample_align, raw_step))
+            step = max(sample_align, (bounded_step // sample_align) * sample_align)
+        else:
+            step = MAX_BBP_AUDIO_PAYLOAD_BYTES
+
         total = len(frame_bytes)
-        for offset in range(0, total, step):
+        if total == 0:
+            return
+        total_chunks = (total + step - 1) // step
+
+        # 流式柔性节拍：前 6 片（约 360 ms）零等待灌满硬件预缓冲，后续按节拍平稳推流防爆 TCP 窗口
+        pace_s = _resolve_downlink_pacing_s()
+        enable_pacing = False
+        if (
+            codec == "pcm16le"
+            and not is_stub
+            and pace_s > 0.0
+            and total_chunks >= _DOWNLINK_MIN_PACED_CHUNKS
+        ):
+            bytes_per_sec = sample_rate_hz * channels * 2
+            total_duration_ms = (total * 1000.0) / bytes_per_sec if bytes_per_sec > 0 else 0.0
+            enable_pacing = total_duration_ms > _DOWNLINK_MIN_PACED_DURATION_MS
+
+        for chunk_idx, offset in enumerate(range(0, total, step)):
+            if enable_pacing and chunk_idx >= _DOWNLINK_PREBUFFER_CHUNKS:
+                await asyncio.sleep(pace_s)
             piece = frame_bytes[offset : offset + step]
             last_piece = (offset + step >= total) and is_final
             encoded = encode_bbp_audio_frame(
@@ -1642,14 +1790,14 @@ class BbpLiteTranslator:
                 codec=codec,
                 sample_rate_hz=sample_rate_hz,
                 channels=channels,
-                frame_ms=self._preferred_frame_ms,
+                frame_ms=frame_ms_out,
                 seq=self._audio_out_seq,
                 timestamp_ms=self._audio_out_ts_ms,
                 end_of_stream=last_piece,
                 offline_replay=False,
             )
             self._audio_out_seq += 1
-            self._audio_out_ts_ms += self._preferred_frame_ms
+            self._audio_out_ts_ms += frame_ms_out
             await self._send_bytes(encoded)
 
     async def _handle_bot_list(self, payload: Mapping[str, Any], *, ref_id: str | None) -> None:

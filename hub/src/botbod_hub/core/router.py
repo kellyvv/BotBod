@@ -98,6 +98,7 @@ class BotRouter:
 
         self._lock = threading.RLock()
         self._node_active_bots: dict[str, str] = {}
+        self._authoritative_node_bindings: dict[str, str] = {}
         self._default_bot_id: str | None = None
         self._voice_aliases: dict[str, list[str]] = {}
         self._subscribed_bots: set[str] = set()
@@ -353,8 +354,78 @@ class BotRouter:
                 return self._default_bot_id
         return next(iter(loaded.keys()), None)
 
-    def bind_node_initial_bot(self, node_id: str, bot_id: str | None) -> str | None:
-        """设备注册上线时按注册报文指定的合法 active_bot_id 初始化节点路由绑定。"""
+    def set_authoritative_node_binding(
+        self,
+        node_id: str,
+        bot_id: str | None,
+    ) -> str | None:
+        """设置或清除控制台权威设备路由绑定，并同步刷新注册表、会话记忆与状态机。"""
+        clean_node = (node_id or "").strip()
+        if not clean_node:
+            return None
+        if not bot_id or not bot_id.strip():
+            with self._lock:
+                self._authoritative_node_bindings.pop(clean_node, None)
+            return None
+        clean_bot = bot_id.strip()
+        loaded = self._loader.loaded_plugins
+        if clean_bot not in loaded:
+            raise CoreError(
+                CoreErrorCode.BOT_NOT_FOUND,
+                f"设置权威绑定失败，Bot {clean_bot} 不存在或未加载",
+                node_id=clean_node,
+                bot_id=clean_bot,
+            )
+        with self._lock:
+            self._authoritative_node_bindings[clean_node] = clean_bot
+            self._node_active_bots[clean_node] = clean_bot
+        if self._registry is not None:
+            try:
+                dev = self._registry.get_device(clean_node)
+                if (
+                    dev is not None
+                    and not getattr(dev, "unregistered", False)
+                    and dev.active_bot_id != clean_bot
+                ):
+                    self._registry.set_active_bot(clean_node, clean_bot)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "同步设备 %s 控制台权威绑定 %s 至注册表失败: %s",
+                    clean_node,
+                    clean_bot,
+                    exc,
+                )
+        if self._memory is not None:
+            self._memory.set_active_bot(clean_node, clean_bot)
+        if self._state_machine is not None:
+            self._state_machine.set_active_bot(clean_node, clean_bot)
+        return clean_bot
+
+    def get_authoritative_node_binding(self, node_id: str) -> str | None:
+        """查询设备是否存在仍处于已加载状态的控制台权威路由绑定。"""
+        clean_node = (node_id or "").strip()
+        if not clean_node:
+            return None
+        loaded = self._loader.loaded_plugins
+        with self._lock:
+            bound = self._authoritative_node_bindings.get(clean_node)
+        if bound and bound in loaded:
+            return bound
+        return None
+
+    def bind_node_initial_bot(
+        self,
+        node_id: str,
+        bot_id: str | None,
+        *,
+        authoritative: bool = False,
+    ) -> str | None:
+        """设备注册上线或控制台恢复时初始化节点路由绑定（支持标记权威绑定防旧缓存覆写）。"""
+        if authoritative:
+            if not bot_id or not bot_id.strip():
+                self.set_authoritative_node_binding(node_id, None)
+                return self.get_active_bot(node_id)
+            return self.set_authoritative_node_binding(node_id, bot_id)
         if not bot_id:
             return self.get_active_bot(node_id)
         loaded = self._loader.loaded_plugins
@@ -443,6 +514,8 @@ class BotRouter:
 
         with self._lock:
             self._node_active_bots[node_id] = target_bot_id
+            if reason == "console" or node_id in self._authoritative_node_bindings:
+                self._authoritative_node_bindings[node_id] = target_bot_id
 
         if self._memory is not None:
             self._memory.set_active_bot(node_id, target_bot_id)

@@ -26,6 +26,7 @@ from botbod_hub.console import (
     apply_auto_bootstrap,
     mount_console_to_fastapi,
 )
+from botbod_hub.console.bootstrap import resolve_data_root
 from botbod_hub.core.errors import CoreError
 from botbod_hub.core.hub_core import HubCore
 from botbod_hub.core.models import (
@@ -42,6 +43,7 @@ from botbod_hub.gateways import (
 )
 from botbod_hub.mcp_server import McpMountHandle, mount_mcp_to_fastapi
 from botbod_hub.mcp_server.channel import McpChannelMountHandle, mount_mcp_channel_to_fastapi
+from botbod_hub.mcp_server.events import McpEventManager, get_or_create_mcp_event_manager
 from botbod_hub.mcp_server.oauth_server import mount_mcp_oauth_to_fastapi
 from botbod_hub.mcp_server.wardrobe import McpWardrobeMountHandle, mount_mcp_wardrobe_to_fastapi
 from botbod_hub.media import MediaPipelineError, create_media_router
@@ -1045,11 +1047,25 @@ def create_app(
         )
 
     if mount_mcp:
+        event_mgr = getattr(resolved_core, "mcp_events", None)
+        if not isinstance(event_mgr, McpEventManager) or event_mgr.closed:
+            persist_path: Path | None = None
+            if str(resolved_cfg.db_path) != ":memory:":
+                persist_path = (
+                    resolve_data_root(resolved_cfg)
+                    / "secrets"
+                    / "mcp_event_subscriptions.json"
+                )
+            event_mgr = get_or_create_mcp_event_manager(
+                resolved_core,
+                persistence_path=persist_path,
+            )
         handle = mount_mcp_to_fastapi(
             fastapi_app,
             resolved_core,
             config=resolved_cfg,
             mcp_path="/mcp",
+            event_manager=event_mgr,
         )
         mcp_handle_holder[0] = handle
         resolved_runtime.mcp_handle = handle
