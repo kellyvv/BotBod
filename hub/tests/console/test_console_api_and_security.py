@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import stat
 from pathlib import Path
@@ -182,6 +183,7 @@ def test_console_bots_mcp_token_devices_security_and_diagnostics(tmp_path: Path)
         assert bad_companion.status_code == 400
 
         # 3. 配置 grok-bot 秘密字段：保存后响应与后续查询均严禁回显明文
+        fake_whsec_payload = base64.b64encode(b"secret_value_1234567890123456").decode("ascii")
         save_grok = client.put(
             "/api/console/bots/grok-bot",
             json={
@@ -190,13 +192,13 @@ def test_console_bots_mcp_token_devices_security_and_diagnostics(tmp_path: Path)
                 "config": {
                     "transport": "webhook",
                     "webhook_url": "https://grok.example.com/hook",
-                    "webhook_secret": "whsec_c2VjcmV0X3ZhbHVlXzEyMzQ1Njc4OTAxMjM0NTY=",
+                    "webhook_secret": "whsec_" + fake_whsec_payload,
                 },
             },
             headers=headers,
         )
         assert save_grok.status_code == 200
-        assert "c2VjcmV0X3ZhbHVlXzEyMzQ1Njc4OTAxMjM0NTY=" not in save_grok.text
+        assert fake_whsec_payload not in save_grok.text
         grok_card = save_grok.json()["bot"]
         assert "webhook_secret" in grok_card["secret_fields_configured"]
         assert grok_card["is_default"] is True

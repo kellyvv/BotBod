@@ -125,7 +125,8 @@ def test_e2e_quickstart_to_mcp_device_mint_bbp_lite_alias_and_cold_restart(
                 "config": {
                     "transport": "webhook",
                     "webhook_url": "https://grok.example.com/hook",
-                    "webhook_secret": "whsec_c2VjcmV0X3ZhbHVlXzEyMzQ1Njc4OTAxMjM0NTY=",
+                    "webhook_secret": "whsec_"
+                    + base64.b64encode(b"secret_value_1234567890123456").decode("ascii"),
                 },
             },
             headers=h1,
