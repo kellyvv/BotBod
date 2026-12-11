@@ -179,6 +179,7 @@ class SecurityPolicyUpdateRequest(BaseModel):
     approval_timeout_s: float | None = Field(default=None, gt=1.0, le=600.0)
     camera_authorized_nodes: list[str] | None = None
     require_physical_for_high_risk: bool | None = None
+    require_approval_for_camera: bool | None = None
 
 
 def _is_secure_request(request: Request) -> bool:
@@ -1037,6 +1038,7 @@ def mount_console_to_fastapi(
             approval_timeout_s=body.approval_timeout_s,
             camera_authorized_nodes=body.camera_authorized_nodes,
             require_physical_for_high_risk=body.require_physical_for_high_risk,
+            require_approval_for_camera=body.require_approval_for_camera,
         )
         dnd_label = "开启" if policy["dnd_enabled"] else "关闭"
         cam_count = len(policy["camera_authorized_nodes"])

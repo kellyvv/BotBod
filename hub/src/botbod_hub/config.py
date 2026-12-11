@@ -128,6 +128,7 @@ class HubConfig(BaseModel):
     sensor_probe_timeout_s: float = Field(default=0.35, gt=0.0)
     dnd_enabled: bool = False
     camera_authorized_nodes: frozenset[str] = Field(default_factory=frozenset)
+    require_approval_for_camera: bool = False
     media_stub_mode: str = "disabled"
     disable_public_endpoints: bool = False
 
@@ -239,6 +240,10 @@ _ENV_PARSERS: dict[str, tuple[str, Any]] = {
     "BOTBOD_CAMERA_AUTHORIZED_NODES": (
         "camera_authorized_nodes",
         lambda v: _parse_nodes_set(v, field_name="camera_authorized_nodes"),
+    ),
+    "BOTBOD_REQUIRE_APPROVAL_FOR_CAMERA": (
+        "require_approval_for_camera",
+        lambda v: _parse_bool(v, field_name="require_approval_for_camera"),
     ),
     "BOTBOD_MEDIA_STUB_MODE": ("media_stub_mode", lambda v: str(v)),
     "BOTBOD_DISABLE_PUBLIC_ENDPOINTS": (

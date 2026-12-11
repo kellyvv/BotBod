@@ -1674,3 +1674,285 @@ def test_dist_directory_not_exempt_and_native_esp32_audited(tmp_path: Path) -> N
     assert "firmware/botbod-esp32/components/botbod_bbhd/CMakeLists.txt" in r1_paths
 
 
+def _write_valid_muse_gadget_manifest(base: Path) -> Path:
+    """生成满足 ADR-0006 全部边界要求的最小合规 adapters/muse-gadget/manifest.json 夹具。"""
+    api_default = "https://" + "api." + "muse.ai"
+    noise_default = "hatch." + "metaaivm.com"
+    manifest = {
+        "schema_version": "1.0",
+        "id": "muse-gadget",
+        "display_name": "Meta MUSE",
+        "version": "0.1.0",
+        "maturity": "companion-sdk",
+        "compatible_hub": ">=0.1.0,<0.2.0",
+        "entrypoint": "botbod_adapter_muse_gadget:MuseGadgetAdapter",
+        "capabilities": {
+            "async_task": True,
+            "realtime_voice": False,
+            "outbound_mcp": True,
+            "approval_native": True,
+        },
+        "config_schema": {
+            "type": "object",
+            "required": [],
+            "properties": {
+                "credentials_json": {"type": "string", "writeOnly": True},
+                "access_token": {"type": "string", "writeOnly": True},
+                "refresh_token": {"type": "string", "writeOnly": True},
+                "sdk_token": {"type": "string", "writeOnly": True, "x_advanced": True},
+                "api_url_v2": {"type": "string", "default": api_default, "x_advanced": True},
+                "noise_host": {"type": "string", "default": noise_default, "x_advanced": True},
+            },
+            "additionalProperties": False,
+        },
+        "author": "BotBod Contributors",
+        "license": "Apache-2.0",
+    }
+    return _write_text(
+        base,
+        "adapters/muse-gadget/manifest.json",
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+    )
+
+
+def test_r5_allows_muse_gadget_configurable_default_endpoints(tmp_path: Path) -> None:
+    """ADR-0006：隔离插件 adapters/muse-gadget/ 内的 2 个可配置官方默认端点应当合规放行。"""
+    api_host = "api." + "muse.ai"
+    noise_host = "hatch." + "metaaivm.com"
+    _write_valid_muse_gadget_manifest(tmp_path)
+    _write_text(
+        tmp_path,
+        "adapters/muse-gadget/src/botbod_adapter_muse_gadget/config.py",
+        (
+            f'DEFAULT_API_URL_V2 = "https://{api_host}"\n'
+            f'DEFAULT_NOISE_HOST = "{noise_host}"\n'
+        ),
+    )
+    _write_text(
+        tmp_path,
+        "adapters/muse-gadget/README.md",
+        f"# Meta MUSE 插件\n\n默认账号端点：`https://{api_host}`，默认网关：`{noise_host}`。\n",
+    )
+    report = check_compliance.run_compliance_scan(tmp_path)
+    assert report.passed, f"合法默认端点不应误报: {report.violations}"
+    assert check_compliance.main(["--root", str(tmp_path)]) == 0
+
+
+def test_r5_blocks_hardcoded_real_token_and_prefix_inside_muse_gadget(tmp_path: Path) -> None:
+    """R5 真实令牌硬编码与短前缀在 adapters/muse-gadget/ 内依然 100% 零容忍拦截。"""
+    _write_valid_muse_gadget_manifest(tmp_path)
+    fake_token = _make_fake_proprietary_token()
+    pfx = "mg" + "st_"
+
+    _write_text(tmp_path, "adapters/muse-gadget/leak_py.py", f'TOKEN = "{fake_token}"\n')
+    _write_text(tmp_path, "adapters/muse-gadget/leak_json.json", f'{{"token": "{fake_token}"}}\n')
+    _write_text(tmp_path, "adapters/muse-gadget/leak_md.md", f"示例令牌：{fake_token}\n")
+    _write_text(tmp_path, "adapters/muse-gadget/sticky.py", f'VAL = "x_{fake_token}"\n')
+    utf16_target = tmp_path / "adapters/muse-gadget/utf16_leak.bin"
+    utf16_target.write_bytes(f'TOKEN = "{fake_token}"\n'.encode("utf-16le"))
+    _write_text(tmp_path, "adapters/muse-gadget/pfx_only.py", f'PREFIX = "{pfx}"\n')
+    _write_text(tmp_path, "adapters/muse-gadget/README.md", f"# 说明\n\n短前缀 {pfx} 不可出现。\n")
+
+    report = check_compliance.run_compliance_scan(tmp_path)
+    assert not report.passed
+    r5_paths = {v.path for v in report.violations if v.rule_id == _RULE_R5}
+    assert "adapters/muse-gadget/manifest.json" not in r5_paths
+    assert r5_paths == {
+        "adapters/muse-gadget/leak_py.py",
+        "adapters/muse-gadget/leak_json.json",
+        "adapters/muse-gadget/leak_md.md",
+        "adapters/muse-gadget/sticky.py",
+        "adapters/muse-gadget/utf16_leak.bin",
+        "adapters/muse-gadget/pfx_only.py",
+        "adapters/muse-gadget/README.md",
+    }
+
+
+def test_r5_blocks_non_essential_proprietary_domains_inside_muse_gadget(tmp_path: Path) -> None:
+    """adapters/muse-gadget/ 内仍严格拦截非必需历史专有域名。"""
+    _write_valid_muse_gadget_manifest(tmp_path)
+    gadgets_host = "gadgets." + "muse.ai"
+    hatch_api_host = "hatch-api." + "meta.ai"
+
+    _write_text(tmp_path, "adapters/muse-gadget/client.py", f'URL = "https://{gadgets_host}"\n')
+    _write_text(tmp_path, "adapters/muse-gadget/extra.py", f'URL = "https://{hatch_api_host}"\n')
+    _write_text(tmp_path, "adapters/muse-gadget/README.md", f"历史域名 {gadgets_host}\n")
+
+    report = check_compliance.run_compliance_scan(tmp_path)
+    assert not report.passed
+    r5_paths = {v.path for v in report.violations if v.rule_id == _RULE_R5}
+    assert r5_paths == {
+        "adapters/muse-gadget/client.py",
+        "adapters/muse-gadget/extra.py",
+        "adapters/muse-gadget/README.md",
+    }
+
+
+def test_r5_blocks_muse_domains_leaking_to_core_southbound_firmware_and_other_adapters(
+    tmp_path: Path,
+) -> None:
+    """严防 MUSE 默认端点向中枢核心、南向网关、固件、契约、前端及其他插件泄漏。"""
+    api_host = "api." + "muse.ai"
+    noise_host = "hatch." + "metaaivm.com"
+    leaked_files = [
+        ("hub/src/botbod_hub/core/hub_core.py", f'HOST = "{api_host}"\n'),
+        ("hub/src/botbod_hub/gateways/bbp_lite/translator.py", f'HOST = "{noise_host}"\n'),
+        ("firmware/botbod-esp32/main/app.c", f'const char *h = "{api_host}";\n'),
+        ("companion/relay.py", f'HOST = "{noise_host}"\n'),
+        ("spec/bbp-lite/v1/ext.json", f'{{"host": "{api_host}"}}\n'),
+        ("web/console-app.js", f'const h = "{noise_host}";\n'),
+        ("console-ui/src/pages/BotsPage.tsx", f'export const H = "{api_host}";\n'),
+        ("adapters/grok-bot/adapter.py", f'HOST = "{noise_host}"\n'),
+        ("adapters/local-companion/adapter.py", f'HOST = "{api_host}"\n'),
+        ("adapters/meta-muse/client.py", f'HOST = "{api_host}"\n'),
+    ]
+    for rel, content in leaked_files:
+        _write_text(tmp_path, rel, content)
+
+    report = check_compliance.run_compliance_scan(tmp_path)
+    assert not report.passed
+    r5_paths = {v.path for v in report.violations if v.rule_id == _RULE_R5}
+    assert r5_paths == {rel for rel, _ in leaked_files}
+
+
+def test_r1_to_r4_and_symlinks_remain_strictly_enforced_inside_muse_gadget(
+    tmp_path: Path,
+) -> None:
+    """R1～R4 与符号链接防穿透守卫在 adapters/muse-gadget/ 内零豁免、零后门。"""
+    _write_valid_muse_gadget_manifest(tmp_path)
+    evil_avatar = "jolly" + "bot.gif"
+    ww_en = "CONFIG_MUSE_WAKEWORD_ENABLE"
+    x_tag = "x" + "264"
+    dev_pem = "dev_signing_" + "key.pem"
+
+    _write_text(tmp_path, f"adapters/muse-gadget/{evil_avatar}", "bad avatar")
+    _write_text(tmp_path, "adapters/muse-gadget/sdkconfig.defaults", f"{ww_en}=y\n")
+    _write_text(tmp_path, f"adapters/muse-gadget/{dev_pem}", "-----BEGIN PRIVATE KEY-----\n")
+    _write_text(tmp_path, "adapters/muse-gadget/Makefile", f"LDFLAGS += -l{x_tag}\n")
+
+    ext_dir = tmp_path.parent / f"ext_sym_target_{tmp_path.name}"
+    ext_dir.mkdir(exist_ok=True)
+    sym_link = tmp_path / "adapters/muse-gadget/linked_ext"
+    sym_link.symlink_to(ext_dir)
+    try:
+        report = check_compliance.run_compliance_scan(tmp_path)
+    finally:
+        if sym_link.is_symlink():
+            sym_link.unlink()
+        if ext_dir.exists():
+            ext_dir.rmdir()
+
+    assert not report.passed
+    rules = {v.rule_id for v in report.violations}
+    assert _RULE_R1 in rules
+    assert _RULE_R2 in rules
+    assert _RULE_R3 in rules
+    assert _RULE_R4 in rules
+    assert _RULE_SYMLINK in rules
+    assert _RULE_R5 not in rules
+
+
+def test_r5_enforces_muse_gadget_manifest_maturity_and_configurable_endpoints(
+    tmp_path: Path,
+) -> None:
+    """校验 adapters/muse-gadget/manifest.json 故障闭锁结构门禁（稳定退出码 1）。"""
+    # 1. maturity 越级（native / experimental）
+    for bad_maturity in ("native", "experimental"):
+        case_dir = tmp_path / f"case_mat_{bad_maturity}"
+        manifest_path = _write_valid_muse_gadget_manifest(case_dir)
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        data["maturity"] = bad_maturity
+        manifest_path.write_text(json.dumps(data), encoding="utf-8")
+        assert check_compliance.main(["--root", str(case_dir)]) == 1
+        report = check_compliance.run_compliance_scan(case_dir)
+        assert not report.passed
+        assert any(
+            v.rule_id == _RULE_R5 and v.path == "adapters/muse-gadget/manifest.json"
+            for v in report.violations
+        )
+
+    # 2. 缺少可覆写端点字段 api_url_v2 或 noise_host，或以 const/readOnly/单值枚举锁死
+    for missing_ep in ("api_url_v2", "noise_host"):
+        case_dir = tmp_path / f"case_ep_{missing_ep}"
+        manifest_path = _write_valid_muse_gadget_manifest(case_dir)
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        del data["config_schema"]["properties"][missing_ep]
+        manifest_path.write_text(json.dumps(data), encoding="utf-8")
+        assert check_compliance.main(["--root", str(case_dir)]) == 1
+        report = check_compliance.run_compliance_scan(case_dir)
+        assert any(v.rule_id == _RULE_R5 for v in report.violations)
+
+    for lock_name, lock_patch in (
+        ("const", {"const": "https://" + "api." + "muse.ai"}),
+        ("readonly", {"readOnly": True}),
+        ("enum", {"enum": ["https://" + "api." + "muse.ai"]}),
+    ):
+        case_dir = tmp_path / f"case_lock_{lock_name}"
+        manifest_path = _write_valid_muse_gadget_manifest(case_dir)
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        data["config_schema"]["properties"]["api_url_v2"].update(lock_patch)
+        manifest_path.write_text(json.dumps(data), encoding="utf-8")
+        assert check_compliance.main(["--root", str(case_dir)]) == 1
+        report = check_compliance.run_compliance_scan(case_dir)
+        assert any(v.rule_id == _RULE_R5 for v in report.violations)
+
+    # 2b. id 被篡改
+    case_id = tmp_path / "case_bad_id"
+    manifest_path = _write_valid_muse_gadget_manifest(case_id)
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data["id"] = "other-bot"
+    manifest_path.write_text(json.dumps(data), encoding="utf-8")
+    assert check_compliance.main(["--root", str(case_id)]) == 1
+
+    # 3. 令牌字段缺少 writeOnly: true
+    for secret_key in ("access_token", "refresh_token", "credentials_json"):
+        case_dir = tmp_path / f"case_wo_{secret_key}"
+        manifest_path = _write_valid_muse_gadget_manifest(case_dir)
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        data["config_schema"]["properties"][secret_key].pop("writeOnly", None)
+        manifest_path.write_text(json.dumps(data), encoding="utf-8")
+        assert check_compliance.main(["--root", str(case_dir)]) == 1
+        report = check_compliance.run_compliance_scan(case_dir)
+        assert any(v.rule_id == _RULE_R5 for v in report.violations)
+
+    # 4. 损坏 JSON 或顶层 JSON 数组（严禁崩溃返 2）
+    for name, raw in (("broken", "{not-json"), ("array", "[]")):
+        case_dir = tmp_path / f"case_json_{name}"
+        _write_text(case_dir, "adapters/muse-gadget/manifest.json", raw)
+        assert check_compliance.main(["--root", str(case_dir)]) == 1
+        report = check_compliance.run_compliance_scan(case_dir)
+        assert any(
+            v.rule_id == _RULE_R5 and v.path == "adapters/muse-gadget/manifest.json"
+            for v in report.violations
+        )
+
+    # 5. manifest.json 为符号链接
+    case_sym = tmp_path / "case_manifest_symlink"
+    (case_sym / "adapters/muse-gadget").mkdir(parents=True)
+    target_manifest = tmp_path / "real_manifest.json"
+    target_manifest.write_text("{}", encoding="utf-8")
+    (case_sym / "adapters/muse-gadget/manifest.json").symlink_to(target_manifest)
+    assert check_compliance.main(["--root", str(case_sym)]) == 1
+    report = check_compliance.run_compliance_scan(case_sym)
+    assert any(
+        v.rule_id == _RULE_R5 and v.path == "adapters/muse-gadget/manifest.json"
+        for v in report.violations
+    )
+
+
+def test_r5_rejects_path_prefix_spoofing_like_muse_gadget_evil(tmp_path: Path) -> None:
+    """精确校验路径段全等，防 adapters/muse-gadget-evil 等前缀伪造绕过。"""
+    api_host = "api." + "muse.ai"
+    _write_text(tmp_path, "adapters/muse-gadget-evil/client.py", f'API = "https://{api_host}"\n')
+    _write_text(tmp_path, "adapters/muse-gadget2/client.py", f'API = "https://{api_host}"\n')
+
+    report = check_compliance.run_compliance_scan(tmp_path)
+    assert not report.passed
+    r5_paths = {v.path for v in report.violations if v.rule_id == _RULE_R5}
+    assert r5_paths == {
+        "adapters/muse-gadget-evil/client.py",
+        "adapters/muse-gadget2/client.py",
+    }
+
+
+

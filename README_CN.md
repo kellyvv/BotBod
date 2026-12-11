@@ -8,7 +8,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/Apache--2.0-1C1614.svg?style=for-the-badge)](LICENSE)
 [![浏览器一键刷入](https://img.shields.io/badge/浏览器一键刷入-E8763C.svg?style=for-the-badge&logo=googlechrome&logoColor=white)](https://kellyvv.github.io/BotBod/)
 [![在线角色画廊](https://img.shields.io/badge/挑选喜欢的外观-DF4B6D.svg?style=for-the-badge)](https://kellyvv.github.io/BotBod/avatars.html)
-[![Releases](https://img.shields.io/badge/固件下载-v0.1.0-6E6158.svg?style=for-the-badge&logo=github)](https://github.com/kellyvv/BotBod/releases)
+[![Releases](https://img.shields.io/badge/固件下载-v0.2.0-6E6158.svg?style=for-the-badge&logo=github)](https://github.com/kellyvv/BotBod/releases)
 
 <br />
 
@@ -105,6 +105,7 @@ cd BotBod
 
 - **xAI Grok Bot**（[`adapters/grok-bot`](adapters/grok-bot/README.md)）
 - **OpenAI Dots**（[`adapters/openai-dots`](adapters/openai-dots/README.md)）
+- **Meta MUSE 云端伴侣**（[`adapters/muse-gadget`](adapters/muse-gadget/README.md)）
 - **字节小豆与字节扣子**（[`xiaodou`](adapters/bytedance-xiaodou/README.md) · [`coze`](adapters/coze/README.md)）
 - **任意自定义 AI / n8n / Dify / Webhook**（[`generic-webhook`](adapters/generic-webhook/README.md) · [`im-socket`](adapters/im-socket/README.md)）
 - **本机自部署智能体**（[`local-companion`](adapters/local-companion/README.md)）
@@ -134,7 +135,7 @@ BotBod/
 ├── AGENTS.md              # AI 编程智能体二次开发手册（板卡 HAL、AI 适配器、角色管线、合规与测试）
 ├── spec/                  # 四大冻结开放协议与跨语言确定性测试向量
 ├── hub/                   # 自托管 FastAPI 中枢、自主配网令牌与远端物理 MCP 服务
-├── adapters/              # 7 款北向 AI 适配器与公共插件 SDK
+├── adapters/              # 8 款北向 AI 适配器与公共插件 SDK
 ├── firmware/
 │   ├── botbod-esp32/      # 原生 ESP-IDF 6.0.3 固件（微雪 1.75C、60 FPS BBDV01、24 槽活体导演）
 │   ├── botbod-sf32/       # 原生思澈 SF32LB52-ULP（立创·黄山派）硬件 GPU + 六轴 IMU 固件
@@ -170,7 +171,7 @@ find web/tests -type f -name "*.test.mjs" -print0 | xargs -0 node --test
 ./firmware/botbod-esp32/scripts/build_waveshare_175c.sh --pack-web
 ```
 
-- 架构决策记录：[ADR-0001](docs/adr/ADR-0001-upstream-submodule-and-compliance.md) · [ADR-0002](docs/adr/ADR-0002-dual-southbound-protocols.md) · [ADR-0003](docs/adr/ADR-0003-asymmetric-mcp-and-adapters.md) · [ADR-0004](docs/adr/ADR-0004-four-track-versioning.md) · [ADR-0005](docs/adr/ADR-0005-full-autonomy-strip-muse.md)
+- 架构决策记录：[ADR-0001](docs/adr/ADR-0001-upstream-submodule-and-compliance.md) · [ADR-0002](docs/adr/ADR-0002-dual-southbound-protocols.md) · [ADR-0003](docs/adr/ADR-0003-asymmetric-mcp-and-adapters.md) · [ADR-0004](docs/adr/ADR-0004-four-track-versioning.md) · [ADR-0005](docs/adr/ADR-0005-full-autonomy-strip-muse.md) · [ADR-0006](docs/adr/ADR-0006-muse-northbound-adapter-and-r5-boundary.md)
 - 文档指引：[AI 编程智能体开发手册](AGENTS.md) · [系统总体架构](docs/architecture/overview.md) · [物理主权与安全模型](docs/architecture/security-model.md) · [适配器开发指南](docs/guides/adapter-development.md) · [硬件烧录指南](docs/guides/board-flashing.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
 
 </details>

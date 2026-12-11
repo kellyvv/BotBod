@@ -324,3 +324,33 @@ def test_c99_cli_rejects_oversize_cstr_without_truncation(bbp_cli_bin: Path) -> 
     )
     decoded = json.loads(ok_proc.stdout)
     assert decoded["payload"]["guide"] == ok_guide
+
+
+def test_c99_cli_accepts_ui_state_idle_envelope(bbp_cli_bin: Path) -> None:
+    """验证 C99 协议核完整支持冻结契约中的 ui.state(state='idle') 归位信封。"""
+    env_schema = json.loads((BBP_SPEC_DIR / "envelope.schema.json").read_text(encoding="utf-8"))
+    validator = Draft202012Validator(env_schema)
+
+    envelope = {
+        "version": "1.0",
+        "type": "ui.state",
+        "id": "env-ui-idle-01",
+        "seq": 42,
+        "ts": 1765392000000,
+        "payload": {
+            "widget_id": "terminal_state",
+            "state": "idle",
+        },
+    }
+    validator.validate(envelope)
+
+    proc = subprocess.run(
+        [str(bbp_cli_bin), "validate-envelope"],
+        input=json.dumps(envelope, ensure_ascii=False),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    res = json.loads(proc.stdout)
+    assert res["valid"] is True
+    assert res["type"] == "ui.state"

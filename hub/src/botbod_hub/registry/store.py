@@ -69,9 +69,14 @@ CREATE TABLE IF NOT EXISTS devices (
     active_bot_id TEXT,
     allowed_bots_json TEXT NOT NULL DEFAULT '[]',
     dnd_active INTEGER NOT NULL DEFAULT 0,
+    screen_locked INTEGER NOT NULL DEFAULT 0,
     has_camera INTEGER NOT NULL DEFAULT 0,
     camera_authorized INTEGER NOT NULL DEFAULT 0,
     battery_pct INTEGER,
+    battery_mv INTEGER,
+    charging INTEGER,
+    usb_present INTEGER,
+    battery_present INTEGER,
     screen_json TEXT NOT NULL DEFAULT '{}',
     audio_json TEXT,
     sensors_json TEXT NOT NULL DEFAULT '[]',
@@ -178,6 +183,20 @@ class DeviceRegistry:
             conn = self._connect(set_wal=True)
             try:
                 conn.executescript(_SCHEMA_SQL)
+                # 兼容既有旧库增量迁移电源遥测与锁屏字段
+                existing_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(devices)").fetchall()
+                }
+                for col_name, col_ddl in (
+                    ("screen_locked", "INTEGER NOT NULL DEFAULT 0"),
+                    ("battery_mv", "INTEGER"),
+                    ("charging", "INTEGER"),
+                    ("usb_present", "INTEGER"),
+                    ("battery_present", "INTEGER"),
+                ):
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE devices ADD COLUMN {col_name} {col_ddl}")
             except sqlite3.Error as exc:
                 raise RegistryError(
                     RegistryErrorCode.REGISTRY_STORAGE_ERROR,
@@ -217,6 +236,13 @@ class DeviceRegistry:
         meta_data = json.loads(row["metadata_json"]) if row["metadata_json"] else {}
         allowed_bots_list = json.loads(row["allowed_bots_json"]) if row["allowed_bots_json"] else []
 
+        row_keys = set(row.keys())
+        raw_screen_locked = row["screen_locked"] if "screen_locked" in row_keys else 0
+        raw_battery_mv = row["battery_mv"] if "battery_mv" in row_keys else None
+        raw_charging = row["charging"] if "charging" in row_keys else None
+        raw_usb_present = row["usb_present"] if "usb_present" in row_keys else None
+        raw_battery_present = row["battery_present"] if "battery_present" in row_keys else None
+
         return DeviceRecord(
             node_id=str(row["node_id"]),
             protocol=DeviceProtocol(str(row["protocol"])),
@@ -232,9 +258,14 @@ class DeviceRegistry:
             active_bot_id=str(row["active_bot_id"]) if row["active_bot_id"] is not None else None,
             allowed_bots=tuple(str(b) for b in allowed_bots_list),
             dnd_active=bool(row["dnd_active"]),
+            screen_locked=bool(raw_screen_locked),
             has_camera=bool(row["has_camera"]),
             camera_authorized=bool(row["camera_authorized"]),
             battery_pct=int(row["battery_pct"]) if row["battery_pct"] is not None else None,
+            battery_mv=int(raw_battery_mv) if raw_battery_mv is not None else None,
+            charging=bool(raw_charging) if raw_charging is not None else None,
+            usb_present=bool(raw_usb_present) if raw_usb_present is not None else None,
+            battery_present=bool(raw_battery_present) if raw_battery_present is not None else None,
             screen=ScreenSpec.model_validate(screen_data),
             audio=AudioCapability.model_validate(audio_data) if audio_data is not None else None,
             sensors=tuple(str(s) for s in sensors_list),
@@ -576,13 +607,27 @@ class DeviceRegistry:
         node_id: str,
         *,
         battery_pct: int | None = None,
+        battery_mv: int | None = None,
+        charging: bool | None = None,
+        usb_present: bool | None = None,
+        battery_present: bool | None = None,
+        screen_locked: bool | None = None,
         sensors: Sequence[str] | None = None,
     ) -> DeviceRecord:
-        """更新设备心跳时间戳、电量百分比或传感器列表。"""
+        """更新设备心跳时间戳、电量/电源遥测、锁屏状态或传感器列表。"""
         clean_node = validate_node_id(node_id)
         validated_battery = (
             validate_battery_pct(battery_pct) if battery_pct is not None else None
         )
+        validated_mv: int | None = None
+        if battery_mv is not None:
+            if isinstance(battery_mv, bool) or not isinstance(battery_mv, int) or battery_mv < 0:
+                raise RegistryValidationError(
+                    RegistryErrorCode.INVALID_BATTERY_PCT,
+                    f"battery_mv 必须为非负整数: {battery_mv!r}",
+                    field="battery_mv",
+                )
+            validated_mv = battery_mv
         validated_sensors = normalize_sensors(sensors) if sensors is not None else None
         now = _now_ms()
 
@@ -600,6 +645,23 @@ class DeviceRegistry:
                 next_battery = (
                     validated_battery if validated_battery is not None else existing.battery_pct
                 )
+                next_mv = validated_mv if validated_mv is not None else existing.battery_mv
+                next_charging = (
+                    charging if isinstance(charging, bool) else existing.charging
+                )
+                next_usb = (
+                    usb_present if isinstance(usb_present, bool) else existing.usb_present
+                )
+                next_bat_present = (
+                    battery_present
+                    if isinstance(battery_present, bool)
+                    else existing.battery_present
+                )
+                next_locked = (
+                    screen_locked
+                    if isinstance(screen_locked, bool)
+                    else existing.screen_locked
+                )
                 next_sensors = (
                     validated_sensors if validated_sensors is not None else existing.sensors
                 )
@@ -607,6 +669,11 @@ class DeviceRegistry:
                     """
                     UPDATE devices
                     SET battery_pct = ?,
+                        battery_mv = ?,
+                        charging = ?,
+                        usb_present = ?,
+                        battery_present = ?,
+                        screen_locked = ?,
                         sensors_json = ?,
                         updated_at_ms = ?,
                         last_seen_at_ms = ?
@@ -614,6 +681,15 @@ class DeviceRegistry:
                     """,
                     (
                         next_battery,
+                        next_mv,
+                        (1 if next_charging else 0) if next_charging is not None else None,
+                        (1 if next_usb else 0) if next_usb is not None else None,
+                        (
+                            (1 if next_bat_present else 0)
+                            if next_bat_present is not None
+                            else None
+                        ),
+                        1 if next_locked else 0,
                         _json_dumps(list(next_sensors)),
                         now,
                         now,
@@ -643,6 +719,16 @@ class DeviceRegistry:
 
         assert updated is not None
         return updated
+
+    def set_screen_locked(self, node_id: str, locked: bool) -> DeviceRecord:
+        """更新设备锁屏/休眠保护态（锁屏时策略引擎将强制拒绝拍照）。"""
+        if not isinstance(locked, bool):
+            raise RegistryValidationError(
+                RegistryErrorCode.INVALID_CAPABILITIES,
+                "locked 必须为布尔值",
+                field="screen_locked",
+            )
+        return self.update_telemetry(node_id, screen_locked=locked)
 
     def get_device(self, node_id: str) -> DeviceRecord | None:
         """按 node_id 查询内部完整设备记录（不存在或格式非法返回 None）。"""

@@ -470,6 +470,8 @@ static const char *ui_state_to_str(bbp_ui_lifecycle_t st) {
         return "expired";
     case BBP_UI_INTERACTED:
         return "interacted";
+    case BBP_UI_IDLE:
+        return "idle";
     default:
         return NULL;
     }
@@ -490,6 +492,10 @@ static bbp_err_t ui_state_from_str(const char *s, size_t len, bbp_ui_lifecycle_t
     }
     if (len == 10U && memcmp(s, "interacted", 10U) == 0) {
         *out = BBP_UI_INTERACTED;
+        return BBP_OK;
+    }
+    if (len == 4U && memcmp(s, "idle", 4U) == 0) {
+        *out = BBP_UI_IDLE;
         return BBP_OK;
     }
     return BBP_ERR_SCHEMA_MISMATCH;

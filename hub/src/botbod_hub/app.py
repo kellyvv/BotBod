@@ -928,7 +928,13 @@ def create_app(
     register_exception_handlers(fastapi_app)
 
     gateway_result: GatewayMountResult = register_all_gateways(fastapi_app, resolved_runtime)
-    fastapi_app.include_router(create_media_router(resolved_core.media))
+    fastapi_app.include_router(
+        create_media_router(
+            resolved_core.media,
+            token_service=resolved_runtime.token_service,
+            ledger=resolved_core.ledger,
+        )
+    )
 
     async def _handle_adapter_callback(bot_id: str, request: Request) -> JSONResponse:
         raw_body = await request.body()

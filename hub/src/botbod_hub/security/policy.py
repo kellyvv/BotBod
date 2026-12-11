@@ -106,6 +106,9 @@ _DEVICE_TARGETED_COMMANDS: frozenset[str] = frozenset(
     {
         "botbod_speak",
         "botbod_show_card",
+        "botbod_show_image",
+        "botbod_clear_display",
+        "botbod_clock_control",
         "botbod_ask_approval",
         "botbod_capture_snapshot",
         "botbod_read_sensors",
@@ -139,6 +142,7 @@ class DevicePolicyState(BaseModel):
     node_id: str = Field(min_length=1, max_length=128)
     online: bool = True
     dnd_active: bool = False
+    screen_locked: bool = False
     has_camera: bool = False
     camera_authorized: bool = False
     sensors: tuple[str, ...] = ()
@@ -937,13 +941,13 @@ class PolicyEngine:
                         "免打扰模式已激活，仅 critical 紧急级别语音允许豁免",
                         applied,
                     )
-            elif command == "botbod_show_card":
+            elif command in {"botbod_show_card", "botbod_show_image"}:
                 urgency = str(params.get("urgency", "normal")).strip().lower()
                 if urgency != "high":
                     return (
                         RuleAction.BLOCK,
                         InternalSecurityErrorCode.DND_ACTIVE,
-                        "免打扰模式已激活，仅 high 紧急度卡片允许豁免",
+                        "免打扰模式已激活，仅 high 紧急度屏幕卡片或图片允许豁免",
                         applied,
                     )
 
@@ -967,7 +971,7 @@ class PolicyEngine:
             applied_vol = min(raw_vol, self.config.max_volume_pct)
             applied["applied_volume_pct"] = applied_vol
 
-        # 6. 相机硬件与本地授权开关校验
+        # 6. 相机硬件、锁屏保护与本地授权开关校验
         if command == "botbod_capture_snapshot":
             assert ctx.device is not None
             if not ctx.device.has_camera:
@@ -975,6 +979,13 @@ class PolicyEngine:
                     RuleAction.BLOCK,
                     InternalSecurityErrorCode.CAMERA_DISABLED,
                     f"设备 {ctx.device.node_id} 未配备或已禁用相机硬件",
+                    applied,
+                )
+            if ctx.device.screen_locked:
+                return (
+                    RuleAction.BLOCK,
+                    InternalSecurityErrorCode.CAMERA_DISABLED,
+                    f"设备 {ctx.device.node_id} 当前处于锁屏状态 (device_locked)，拒绝拍照",
                     applied,
                 )
             is_cam_authorized = (
@@ -1103,10 +1114,10 @@ class PolicyEngine:
             l1_action, l1_code, l1_reason, applied = self._evaluate_layer1(ctx)
             l2_status, l2_code, l2_reason = self._evaluate_layer2(ctx)
 
-            # 仅在静态规则与作用域均非阻塞时，对 botbod_show_card 扣减并检查滑窗频控
+            # 仅在静态规则与作用域均非阻塞时，对 botbod_show_card/botbod_show_image 扣减滑窗频控
             normalized_command = _normalize_command(ctx.command)
             if (
-                normalized_command == "botbod_show_card"
+                normalized_command in {"botbod_show_card", "botbod_show_image"}
                 and l1_action != RuleAction.BLOCK
                 and l2_status != ScopeStatus.BLOCK
                 and ctx.device is not None

@@ -8,7 +8,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/Apache--2.0-1C1614.svg?style=for-the-badge)](LICENSE)
 [![Flash in Chrome](https://img.shields.io/badge/Flash%20in%20Chrome-E8763C.svg?style=for-the-badge&logo=googlechrome&logoColor=white)](https://kellyvv.github.io/BotBod/)
 [![Avatar Gallery](https://img.shields.io/badge/Browse%20Characters-DF4B6D.svg?style=for-the-badge)](https://kellyvv.github.io/BotBod/avatars.html)
-[![Releases](https://img.shields.io/badge/Downloads-v0.1.0-6E6158.svg?style=for-the-badge&logo=github)](https://github.com/kellyvv/BotBod/releases)
+[![Releases](https://img.shields.io/badge/Downloads-v0.2.0-6E6158.svg?style=for-the-badge&logo=github)](https://github.com/kellyvv/BotBod/releases)
 
 <br />
 
@@ -105,6 +105,7 @@ This opens a friendly local setup page at `http://127.0.0.1:8080/` where you pai
 
 - **xAI Grok Bot** ([`adapters/grok-bot`](adapters/grok-bot/README.md))
 - **OpenAI Dots** ([`adapters/openai-dots`](adapters/openai-dots/README.md))
+- **Meta MUSE Companion** ([`adapters/muse-gadget`](adapters/muse-gadget/README.md))
 - **ByteDance Xiaodou & Coze** ([`xiaodou`](adapters/bytedance-xiaodou/README.md) · [`coze`](adapters/coze/README.md))
 - **Custom AI / n8n / Dify / Webhooks** ([`generic-webhook`](adapters/generic-webhook/README.md) · [`im-socket`](adapters/im-socket/README.md))
 - **Local Desktop Agents** ([`local-companion`](adapters/local-companion/README.md))
@@ -134,7 +135,7 @@ BotBod/
 ├── AGENTS.md              # Coding-agent playbook (Board HAL, AI Adapters, Avatars, Compliance & Tests)
 ├── spec/                  # Open contracts (BBP-Lite/1.0, BBP-BLE/1.0, Adapter-ABI/1.0, MCP-Physical/1.0) & test vectors
 ├── hub/                   # Self-hosted FastAPI Hub, autonomous provisioning tokens & remote MCP-Physical server
-├── adapters/              # 7 pluggable northbound AI adapters + shared adapter SDK
+├── adapters/              # 8 pluggable northbound AI adapters + shared adapter SDK
 ├── firmware/
 │   ├── botbod-esp32/      # Native ESP-IDF 6.0.3 firmware (Waveshare 1.75C, 60 FPS BBDV01, 24-slot life director)
 │   ├── botbod-sf32/       # Native SiFli SF32LB52-ULP (Huangshan-Pi) firmware with hardware GPU + 6-axis IMU
@@ -170,7 +171,7 @@ find web/tests -type f -name "*.test.mjs" -print0 | xargs -0 node --test
 ./firmware/botbod-esp32/scripts/build_waveshare_175c.sh --pack-web
 ```
 
-- Architecture Decision Records: [ADR-0001](docs/adr/ADR-0001-upstream-submodule-and-compliance.md) · [ADR-0002](docs/adr/ADR-0002-dual-southbound-protocols.md) · [ADR-0003](docs/adr/ADR-0003-asymmetric-mcp-and-adapters.md) · [ADR-0004](docs/adr/ADR-0004-four-track-versioning.md) · [ADR-0005](docs/adr/ADR-0005-full-autonomy-strip-muse.md)
+- Architecture Decision Records: [ADR-0001](docs/adr/ADR-0001-upstream-submodule-and-compliance.md) · [ADR-0002](docs/adr/ADR-0002-dual-southbound-protocols.md) · [ADR-0003](docs/adr/ADR-0003-asymmetric-mcp-and-adapters.md) · [ADR-0004](docs/adr/ADR-0004-four-track-versioning.md) · [ADR-0005](docs/adr/ADR-0005-full-autonomy-strip-muse.md) · [ADR-0006](docs/adr/ADR-0006-muse-northbound-adapter-and-r5-boundary.md)
 - Docs: [Coding Agent Guide](AGENTS.md) · [System Overview](docs/architecture/overview.md) · [Security Model](docs/architecture/security-model.md) · [Adapter Guide](docs/guides/adapter-development.md) · [Board Flashing](docs/guides/board-flashing.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 
 </details>
