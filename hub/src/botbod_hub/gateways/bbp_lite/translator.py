@@ -9,6 +9,7 @@ import contextlib
 import logging
 import re
 import struct
+import time
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -176,7 +177,7 @@ def build_virtual_downlink_reply(uplink_packet: bytes) -> bytes | None:
 
 @dataclass
 class _LiveVoiceSessionBridge:
-    """全双工 voice.session 实时语音桥接上下文（支持原生流与 MediaPipeline 平滑回退）。"""
+    """全双工 voice.session 实时语音桥接上下文（支持双采样率单点重采样与双向打断）。"""
 
     session_id: str
     node_id: str
@@ -184,23 +185,53 @@ class _LiveVoiceSessionBridge:
     codec: Literal["opus", "lc3", "pcm16le"]
     sample_rate: Literal[8000, 16000, 24000, 48000]
     frame_ms: Literal[10, 20, 40, 60]
+    upstream_sample_rate: Literal[16000, 24000, 48000] = 24000
+    upstream_codec: Literal["opus", "lc3", "pcm16le"] = "pcm16le"
     stream_handle: Any | None = None
     using_fallback: bool = False
     generation_id: int = 0
+    last_upstream_barge_gen: int = -1
+    last_upstream_barge_ts: float = 0.0
     pcm_buffer: bytearray = field(default_factory=bytearray)
     downlink_task: asyncio.Task[None] | None = None
+    events_task: asyncio.Task[None] | None = None
     fallback_task: asyncio.Task[None] | None = None
+    barge_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     closed: bool = False
     rx_audio_chunks: int = 0
 
-    async def send_audio(self, payload: bytes) -> None:
+    @property
+    def device_sample_rate(self) -> Literal[8000, 16000, 24000, 48000]:
+        return self.sample_rate
+
+    async def send_audio(
+        self,
+        payload: bytes,
+        *,
+        source_sample_rate: int | None = None,
+        source_channels: int = 1,
+        source_codec: str | None = None,
+    ) -> None:
         if self.closed or not payload:
             return
         self.rx_audio_chunks += 1
         if self.stream_handle is not None and not self.using_fallback:
+            out_bytes = payload
+            in_codec = (source_codec or self.codec).lower()
+            in_rate = int(source_sample_rate or self.sample_rate)
+            if in_codec == "pcm16le" and self.upstream_codec == "pcm16le":
+                if source_channels != 1 and len(out_bytes) >= 2 * source_channels:
+                    out_bytes = remix_channels_pcm16le(out_bytes, source_channels, 1)
+                if in_rate != self.upstream_sample_rate and len(out_bytes) >= 2:
+                    out_bytes = resample_pcm16le(
+                        out_bytes,
+                        in_rate,
+                        self.upstream_sample_rate,
+                        1,
+                    )
             send_fn = getattr(self.stream_handle, "send_audio", None)
             if callable(send_fn):
-                res = send_fn(payload)
+                res = send_fn(out_bytes)
                 if hasattr(res, "__await__"):
                     await res
                 return
@@ -235,13 +266,21 @@ class _LiveVoiceSessionBridge:
         self.closed = True
         self.generation_id += 1
         self.pcm_buffer.clear()
-        for task_attr in ("downlink_task", "fallback_task"):
+        for task_attr in ("downlink_task", "events_task", "fallback_task"):
             task = getattr(self, task_attr)
             if task is not None and not task.done():
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
             setattr(self, task_attr, None)
+        if self.barge_tasks:
+            pending_barge = [t for t in list(self.barge_tasks) if not t.done()]
+            for t in pending_barge:
+                t.cancel()
+            if pending_barge:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await asyncio.gather(*pending_barge, return_exceptions=True)
+            self.barge_tasks.clear()
         if self.stream_handle is not None:
             close_fn = getattr(self.stream_handle, "close", None)
             if callable(close_fn):
@@ -298,17 +337,36 @@ class BbpLiteTranslator:
         self._done_emitted_turns: set[str] = set()
         self._suppress_idle_turn_ids: set[str] = set()
         self._suppress_idle_timeout_count: int = 0
+        self._last_synced_turn_status: dict[str, tuple[str, str]] = {}
         self._approval_expiries_ms: dict[str, int] = {}
         self._pending_auth_window_events: deque[HubEvent] = deque()
         self._max_pending_auth_window_events: int = 128
         self._flushing_auth_window: bool = False
         self._audio_out_seq: int = 0
         self._audio_out_ts_ms: int = 0
+        self._pending_mp3_buf = bytearray()
+        self._pending_mp3_key: str | None = None
+        self._pending_mp3_mime: str = "audio/mpeg"
         self._active_voice_sessions: dict[str, _LiveVoiceSessionBridge] = {}
         self._active_tunnel_sessions: dict[str, _ActiveTunnelContext] = {}
 
+    def _clear_pending_mp3(self) -> None:
+        self._pending_mp3_buf.clear()
+        self._pending_mp3_key = None
+        self._pending_mp3_mime = "audio/mpeg"
+
+    async def _flush_pending_mp3(self, *, is_final: bool) -> None:
+        if not self._pending_mp3_buf:
+            self._clear_pending_mp3()
+            return
+        full_mp3 = bytes(self._pending_mp3_buf)
+        mime_type = self._pending_mp3_mime
+        self._clear_pending_mp3()
+        await self._emit_downlink_tts_frames(full_mp3, mime_type=mime_type, is_final=is_final)
+
     async def cleanup(self) -> None:
         """WebSocket 断连时释放全部活跃语音流桥接与局域网隧道会话（杜绝孤儿会话泄漏）。"""
+        self._clear_pending_mp3()
         for sid, bridge in list(self._active_voice_sessions.items()):
             self._active_voice_sessions.pop(sid, None)
             await bridge.close()
@@ -443,11 +501,16 @@ class BbpLiteTranslator:
 
         turn_buf = self._active_turn_for_audio()
         if turn_buf is None:
-            # 若存在活跃的全双工 voice.session，直接将二进制音频帧灌入实时语音流桥接
+            # 若存在活跃的全双工 voice.session，单点重采样后将二进制音频帧灌入实时语音流桥接
             if self._active_voice_sessions:
                 bridge = next(reversed(self._active_voice_sessions.values()))
                 if frame.header.payload_len > 0:
-                    await bridge.send_audio(frame.payload)
+                    await bridge.send_audio(
+                        frame.payload,
+                        source_sample_rate=frame.header.sample_rate_hz,
+                        source_channels=frame.header.channels,
+                        source_codec=frame.header.codec,
+                    )
                 if frame.header.flags.end_of_stream and bridge.using_fallback:
                     await self._flush_fallback_voice_session(bridge)
                 return
@@ -868,6 +931,7 @@ class BbpLiteTranslator:
         turn_id = str(payload["turn_id"])
         reason = str(payload["reason"])
         self._cancelled_turns.add(turn_id)
+        self._clear_pending_mp3()
         turn_buf = self._active_turns.pop(turn_id, None)
         if self._current_turn_id == turn_id:
             self._current_turn_id = None
@@ -955,6 +1019,27 @@ class BbpLiteTranslator:
                         await res
                 except Exception:  # noqa: BLE001
                     pass
+        # P1：将终端上报的 ui.state 回投中枢 EventBus，供 HubCore 完成互动卡片到 origin_widget 闭环
+        event_bus = getattr(self._core, "event_bus", None)
+        if event_bus is not None:
+            ui_payload: dict[str, Any] = {
+                "node_id": self.node_id,
+                "card_id": payload.get("card_id"),
+                "widget_id": payload.get("widget_id"),
+                "state": payload.get("state"),
+                "selected_action_id": payload.get("selected_action_id"),
+            }
+            ui_ev = HubEvent(
+                event_type="ui_state",
+                node_id=self.node_id,
+                payload=ui_payload,
+            )
+            apub = getattr(event_bus, "apublish", None)
+            if callable(apub):
+                try:
+                    await apub(ui_ev)
+                except Exception:  # noqa: BLE001
+                    pass
 
     async def _handle_approval_decision(
         self,
@@ -1037,6 +1122,8 @@ class BbpLiteTranslator:
         ok = bool(payload["ok"])
         result_payload = payload.get("payload")
         err_obj = payload.get("error")
+        if ok and isinstance(result_payload, Mapping):
+            self._sync_device_telemetry_from_result(result_payload)
         try:
             await self._core.submit_device_result(
                 node_id=self.node_id,
@@ -1047,6 +1134,54 @@ class BbpLiteTranslator:
             )
         except CoreError as exc:
             await self._send_error(str(exc.code), exc.message, ref_id=ref_id)
+
+    def _sync_device_telemetry_from_result(self, result_payload: Mapping[str, Any]) -> None:
+        """从设备回传的 device.result 中提取真实电源遥测与锁屏状态并回写注册表缓存。"""
+        if self.node_id is None:
+            return
+        registry = getattr(self._core, "registry", None)
+        update_fn = getattr(registry, "update_telemetry", None) if registry is not None else None
+        if not callable(update_fn):
+            return
+
+        # 兼容扁平字段与嵌套在 readings / sensors / metrics 内的遥测结构
+        sources: list[Mapping[str, Any]] = [result_payload]
+        for sub_key in ("readings", "sensors", "metrics"):
+            sub = result_payload.get(sub_key)
+            if isinstance(sub, Mapping):
+                sources.append(sub)
+
+        def _pick(key: str) -> Any:
+            for src in sources:
+                if key in src and src[key] is not None:
+                    return src[key]
+            return None
+
+        kwargs: dict[str, Any] = {}
+        raw_pct = _pick("battery_pct")
+        if isinstance(raw_pct, int) and not isinstance(raw_pct, bool) and 0 <= raw_pct <= 100:
+            kwargs["battery_pct"] = raw_pct
+        raw_mv = _pick("battery_mv")
+        if isinstance(raw_mv, int) and not isinstance(raw_mv, bool) and raw_mv >= 0:
+            kwargs["battery_mv"] = raw_mv
+        raw_chg = _pick("charging")
+        if isinstance(raw_chg, bool):
+            kwargs["charging"] = raw_chg
+        raw_usb = _pick("usb_present")
+        if raw_usb is None:
+            raw_usb = _pick("usb_power")
+        if isinstance(raw_usb, bool):
+            kwargs["usb_present"] = raw_usb
+        raw_bat_present = _pick("battery_present")
+        if isinstance(raw_bat_present, bool):
+            kwargs["battery_present"] = raw_bat_present
+        raw_locked = _pick("screen_locked")
+        if isinstance(raw_locked, bool):
+            kwargs["screen_locked"] = raw_locked
+
+        if kwargs:
+            with contextlib.suppress(Exception):
+                update_fn(self.node_id, **kwargs)
 
     def _resolve_event_turn_id(self, event: HubEvent) -> str:
         if event.turn_id:
@@ -1132,6 +1267,10 @@ class BbpLiteTranslator:
             turn_id = self._resolve_event_turn_id(event)
             if turn_id in self._done_emitted_turns:
                 return
+            if self._pending_mp3_buf and turn_id not in self._cancelled_turns:
+                await self._flush_pending_mp3(is_final=True)
+            else:
+                self._clear_pending_mp3()
             raw_final = str(payload.get("final_state") or "completed").lower()
             finish_reason = "cancelled" if raw_final == "cancelled" else "completed"
             done_payload: dict[str, Any] = {
@@ -1148,6 +1287,7 @@ class BbpLiteTranslator:
             return
 
         if ev_type == "task_error":
+            self._clear_pending_mp3()
             turn_id = self._resolve_event_turn_id(event)
             if turn_id in self._done_emitted_turns:
                 return
@@ -1270,24 +1410,78 @@ class BbpLiteTranslator:
             return
 
         if ev_type == "agent_status":
-            if str(payload.get("state") or "").strip().lower() != TerminalState.IDLE.value:
-                return
-            detail = str(payload.get("detail") or "")
-            if detail == "device_registered":
-                return
-            if event.turn_id and event.turn_id in self._suppress_idle_turn_ids:
-                self._suppress_idle_turn_ids.discard(event.turn_id)
-                return
-            if detail == "approval_timeout" and self._suppress_idle_timeout_count > 0:
-                self._suppress_idle_timeout_count -= 1
-                return
-            await self._send_json(
-                build_bbp_envelope(
-                    "ui.state",
-                    {"widget_id": "terminal_state", "state": TerminalState.IDLE.value},
-                    seq=self._next_seq(),
+            norm_state = str(payload.get("state") or "").strip().lower()
+            detail = str(payload.get("detail") or "").strip()
+            if norm_state == TerminalState.IDLE.value:
+                if detail == "device_registered":
+                    return
+                if event.turn_id and event.turn_id in self._suppress_idle_turn_ids:
+                    self._suppress_idle_turn_ids.discard(event.turn_id)
+                    return
+                if detail == "approval_timeout" and self._suppress_idle_timeout_count > 0:
+                    self._suppress_idle_timeout_count -= 1
+                    return
+                await self._send_json(
+                    build_bbp_envelope(
+                        "ui.state",
+                        {"widget_id": "terminal_state", "state": TerminalState.IDLE.value},
+                        seq=self._next_seq(),
+                    )
                 )
-            )
+                return
+
+            # P1：将活跃回合内非空闲 agent_status 复用冻结原语 turn.ack 同步给端侧
+            if norm_state in {
+                TerminalState.THINKING.value,
+                TerminalState.RESPONDING.value,
+                TerminalState.SPEAKING.value,
+            }:
+                internal_dup_details = {
+                    "begin_turn",
+                    "turn_started",
+                    "dispatch_turn",
+                    "dispatched_to_adapter",
+                    "adapter_text_delta",
+                    "adapter_tts_audio",
+                    "mcp_speak",
+                    "mcp_speak_completed",
+                }
+                if detail in internal_dup_details:
+                    return
+                active_tid: str | None = None
+                if event.turn_id:
+                    active_tid = event.turn_id
+                elif event.task_id and event.task_id in self._task_to_turn:
+                    active_tid = self._task_to_turn[event.task_id]
+                if (
+                    not active_tid
+                    or active_tid in self._done_emitted_turns
+                    or active_tid in self._cancelled_turns
+                ):
+                    return
+                dedup_sig = (norm_state, detail)
+                if self._last_synced_turn_status.get(active_tid) == dedup_sig:
+                    return
+                self._last_synced_turn_status[active_tid] = dedup_sig
+                if len(self._last_synced_turn_status) > 256:
+                    self._last_synced_turn_status.pop(next(iter(self._last_synced_turn_status)))
+
+                safe_bot = str(event.bot_id or "system-bot").strip().lower()
+                if len(safe_bot) < 3:
+                    safe_bot = f"{safe_bot or 'hub'}-bot"
+                task_id_val = str(event.task_id or f"status-{active_tid}")[:128]
+                ack_payload: dict[str, Any] = {
+                    "turn_id": active_tid[:64],
+                    "accepted": True,
+                    "task_id": task_id_val,
+                    "state": norm_state,
+                    "bot_id": safe_bot[:64],
+                }
+                if detail:
+                    ack_payload["activity_label"] = detail[:128]
+                await self._send_json(
+                    build_bbp_envelope("turn.ack", ack_payload, seq=self._next_seq())
+                )
             return
 
         if ev_type == "bot_switched":
@@ -1311,8 +1505,10 @@ class BbpLiteTranslator:
             return
 
         if ev_type == "tts_audio":
-            if payload.get("interrupted") is True and not payload.get("chunk_b64"):
-                return
+            if payload.get("interrupted") is True:
+                self._clear_pending_mp3()
+                if not payload.get("chunk_b64"):
+                    return
             chunk_b64 = payload.get("chunk_b64")
             if not isinstance(chunk_b64, str) or not chunk_b64:
                 return
@@ -1341,6 +1537,31 @@ class BbpLiteTranslator:
 
             mime_type = str(payload.get("mime_type") or "audio/mpeg").lower()
             is_final = bool(payload.get("final", False))
+            if "mpeg" in mime_type or "mp3" in mime_type:
+                stream_key = str(
+                    payload.get("message_id")
+                    or event.turn_id
+                    or event.task_id
+                    or event.session_id
+                    or "_"
+                )
+                if self._pending_mp3_buf and self._pending_mp3_key != stream_key:
+                    await self._flush_pending_mp3(is_final=False)
+                if not is_final:
+                    max_mp3_bytes = 8 * 1024 * 1024
+                    if len(self._pending_mp3_buf) + len(raw_audio) <= max_mp3_bytes:
+                        self._pending_mp3_key = stream_key
+                        self._pending_mp3_mime = mime_type
+                        self._pending_mp3_buf.extend(raw_audio)
+                    else:
+                        self._clear_pending_mp3()
+                    return
+                if self._pending_mp3_buf and self._pending_mp3_key == stream_key:
+                    max_mp3_bytes = 8 * 1024 * 1024
+                    if len(self._pending_mp3_buf) + len(raw_audio) <= max_mp3_bytes:
+                        raw_audio = bytes(self._pending_mp3_buf) + raw_audio
+                    self._clear_pending_mp3()
+
             await self._emit_downlink_tts_frames(raw_audio, mime_type=mime_type, is_final=is_final)
 
     async def _emit_downlink_tts_frames(
@@ -1364,10 +1585,12 @@ class BbpLiteTranslator:
             codec = "pcm16le"
         else:
             # 真实 MP3 流优先使用宿主机 ffmpeg 精确解码为目标采样率单声道 PCM16LE，防假音频
+            # 通过帧头魔数快检解耦本地 TTS 开关，确保北向真实原声 MP3 均走真解码
             decoded_via_ffmpeg = False
-            if ("mpeg" in mime_type or "mp3" in mime_type) and getattr(
-                self._core, "_has_real_tts_engine", lambda: False
-            )():
+            looks_like_mp3 = raw_audio.startswith(b"ID3") or (
+                len(raw_audio) >= 2 and raw_audio[0] == 0xFF and (raw_audio[1] & 0xE0) == 0xE0
+            )
+            if ("mpeg" in mime_type or "mp3" in mime_type) and looks_like_mp3:
                 from botbod_hub.media.providers import (
                     decode_audio_with_ffmpeg,
                     find_ffmpeg_binary,
@@ -1547,11 +1770,24 @@ class BbpLiteTranslator:
         *,
         eos: bool = False,
         codec_override: Literal["opus", "lc3", "pcm16le"] | None = None,
+        gen_guard: int | None = None,
     ) -> None:
         if bridge.closed:
             return
+        if gen_guard is not None and gen_guard != bridge.generation_id:
+            return
         use_codec = codec_override or bridge.codec
-        max_chunk = min(MAX_BBP_AUDIO_PAYLOAD_BYTES, 4096)
+        if use_codec == "pcm16le":
+            # 40ms 固定切片（16 kHz 下为 1280 B，适配单 Wi-Fi MTU 零 IP 分片）并强制 2 字节采样对齐
+            pcm_40ms_bytes = max(320, int(bridge.sample_rate * 2 * 40 // 1000))
+            max_chunk = min(MAX_BBP_AUDIO_PAYLOAD_BYTES, pcm_40ms_bytes)
+            max_chunk = max(2, (max_chunk // 2) * 2)
+            if len(audio_bytes) % 2 != 0:
+                audio_bytes = audio_bytes[:-1]
+            frame_header_ms: Literal[10, 20, 40, 60] = 40
+        else:
+            max_chunk = min(MAX_BBP_AUDIO_PAYLOAD_BYTES, 4096)
+            frame_header_ms = bridge.frame_ms
         offset = 0
         total = len(audio_bytes)
         if total == 0 and eos:
@@ -1560,7 +1796,7 @@ class BbpLiteTranslator:
                 codec=use_codec,
                 sample_rate_hz=bridge.sample_rate,
                 channels=1,
-                frame_ms=bridge.frame_ms,
+                frame_ms=frame_header_ms,
                 seq=self._audio_out_seq,
                 timestamp_ms=self._audio_out_ts_ms,
                 end_of_stream=True,
@@ -1569,25 +1805,143 @@ class BbpLiteTranslator:
             await self._send_bytes(frame)
             return
         while offset < total and not bridge.closed:
+            if gen_guard is not None and gen_guard != bridge.generation_id:
+                return
             piece = audio_bytes[offset : offset + max_chunk]
             offset += len(piece)
             is_last = eos and offset >= total
+            if use_codec == "pcm16le":
+                piece_ms = max(1, int(round(len(piece) * 1000.0 / (bridge.sample_rate * 2))))
+                piece_header_ms: Literal[10, 20, 40, 60] = (
+                    40
+                    if piece_ms >= 30
+                    else (20 if piece_ms >= 15 else 10)
+                )
+            else:
+                piece_ms = int(bridge.frame_ms)
+                piece_header_ms = frame_header_ms
             frame = encode_bbp_audio_frame(
                 piece,
                 codec=use_codec,
                 sample_rate_hz=bridge.sample_rate,
                 channels=1,
-                frame_ms=bridge.frame_ms,
+                frame_ms=piece_header_ms,
                 seq=self._audio_out_seq,
                 timestamp_ms=self._audio_out_ts_ms,
                 end_of_stream=is_last,
             )
             self._audio_out_seq += 1
-            self._audio_out_ts_ms += int(bridge.frame_ms)
+            self._audio_out_ts_ms += piece_ms
             await self._send_bytes(frame)
 
+    async def _handle_upstream_voice_barge_in(
+        self,
+        bridge: _LiveVoiceSessionBridge,
+        *,
+        reason: str = "upstream_vad_interrupt",
+        upstream_gen: int | None = None,
+    ) -> None:
+        """响应云端 VAD 打断信号：双通道去重、递增代际停播旧音频并下发 voice.session(barge_in)。"""
+        if bridge.closed:
+            return
+        now_mono = time.monotonic()
+        if upstream_gen is not None and upstream_gen == bridge.last_upstream_barge_gen:
+            return
+        if upstream_gen is None and (now_mono - bridge.last_upstream_barge_ts) < 0.05:
+            return
+        if (
+            upstream_gen is not None
+            and bridge.last_upstream_barge_gen < 0
+            and (now_mono - bridge.last_upstream_barge_ts) < 0.05
+        ):
+            bridge.last_upstream_barge_gen = upstream_gen
+            return
+        if upstream_gen is not None:
+            bridge.last_upstream_barge_gen = upstream_gen
+        bridge.last_upstream_barge_ts = now_mono
+        bridge.generation_id += 1
+        if getattr(self._core, "media", None) is not None:
+            intr_pb = getattr(self._core.media, "interrupt_playback", None)
+            if callable(intr_pb):
+                with contextlib.suppress(Exception):
+                    res = intr_pb()
+                    if hasattr(res, "__await__"):
+                        await res
+        await self._send_json(
+            build_bbp_envelope(
+                "voice.session",
+                {
+                    "session_id": bridge.session_id,
+                    "action": "barge_in",
+                    "bot_id": bridge.bot_id,
+                    "reason": str(reason or "upstream_vad_interrupt")[:128],
+                    "generation_id": bridge.generation_id,
+                },
+                seq=self._next_seq(),
+            )
+        )
+
+    async def _pump_voice_events(self, bridge: _LiveVoiceSessionBridge) -> None:
+        """监听北向实时语音流 iter_events()，将云端 VAD 打断转发为下行 barge_in。"""
+        handle = bridge.stream_handle
+        if handle is None:
+            return
+        upstream = getattr(handle, "_upstream_handle", None)
+        iter_ev_fn = getattr(handle, "iter_events", None) or getattr(
+            upstream, "iter_events", None
+        )
+        if not callable(iter_ev_fn):
+            return
+        try:
+            stream_obj = iter_ev_fn()
+            if stream_obj is None or not hasattr(stream_obj, "__aiter__"):
+                return
+            async for ev in stream_obj:
+                if bridge.closed:
+                    break
+                if not isinstance(ev, Mapping):
+                    continue
+                ev_type = str(ev.get("type") or "").strip().lower()
+                if ev_type in {"barge_in", "speech_started", "upstream_barge_in"}:
+                    raw_gen = ev.get("generation_id")
+                    up_gen = (
+                        int(raw_gen)
+                        if isinstance(raw_gen, int) and not isinstance(raw_gen, bool)
+                        else None
+                    )
+                    reason = str(ev.get("reason") or ev.get("source") or "upstream_vad_interrupt")
+                    await self._handle_upstream_voice_barge_in(
+                        bridge,
+                        reason=reason,
+                        upstream_gen=up_gen,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("voice.session %s 上游控制事件监听异常: %s", bridge.session_id, exc)
+
+    def _prepare_downlink_audio_chunk(
+        self,
+        bridge: _LiveVoiceSessionBridge,
+        raw_chunk: bytes,
+    ) -> bytes:
+        """单点完成上游采样率到设备采样率的抗混叠降采样（如 24 kHz -> 16 kHz）。"""
+        if (
+            bridge.upstream_codec == "pcm16le"
+            and bridge.codec == "pcm16le"
+            and bridge.upstream_sample_rate != bridge.sample_rate
+            and len(raw_chunk) >= 2
+        ):
+            return resample_pcm16le(
+                raw_chunk,
+                bridge.upstream_sample_rate,
+                bridge.sample_rate,
+                1,
+            )
+        return raw_chunk
+
     async def _pump_voice_downlink(self, bridge: _LiveVoiceSessionBridge) -> None:
-        """后台消费原生 VoiceStreamHandle（同时兼容 iter_audio 异步迭代器与 recv_audio 协程）。"""
+        """后台消费原生 VoiceStreamHandle（兼容 iter_audio/recv_audio，单点重采样）。"""
         handle = bridge.stream_handle
         if handle is None:
             return
@@ -1598,17 +1952,22 @@ class BbpLiteTranslator:
             return
         sent_any = False
         try:
-            if callable(iter_fn):
-                stream_obj = iter_fn()
-                if hasattr(stream_obj, "__aiter__"):
-                    async for item in stream_obj:
-                        if bridge.closed:
-                            break
-                        gen_snapshot = bridge.generation_id
-                        if isinstance(item, (bytes, bytearray)) and item:
-                            if gen_snapshot == bridge.generation_id:
-                                await self._send_voice_binary_audio(bridge, bytes(item), eos=False)
-                                sent_any = True
+            stream_obj = iter_fn() if callable(iter_fn) else None
+            if stream_obj is not None and hasattr(stream_obj, "__aiter__"):
+                async for item in stream_obj:
+                    if bridge.closed:
+                        break
+                    gen_snapshot = bridge.generation_id
+                    if isinstance(item, (bytes, bytearray)) and item:
+                        converted = self._prepare_downlink_audio_chunk(bridge, bytes(item))
+                        if converted and gen_snapshot == bridge.generation_id:
+                            await self._send_voice_binary_audio(
+                                bridge,
+                                converted,
+                                eos=False,
+                                gen_guard=gen_snapshot,
+                            )
+                            sent_any = True
             elif callable(recv_fn):
                 while not bridge.closed:
                     gen_snapshot = bridge.generation_id
@@ -1620,8 +1979,14 @@ class BbpLiteTranslator:
                     if bridge.closed:
                         break
                     if isinstance(item, (bytes, bytearray)) and item:
-                        if gen_snapshot == bridge.generation_id:
-                            await self._send_voice_binary_audio(bridge, bytes(item), eos=False)
+                        converted = self._prepare_downlink_audio_chunk(bridge, bytes(item))
+                        if converted and gen_snapshot == bridge.generation_id:
+                            await self._send_voice_binary_audio(
+                                bridge,
+                                converted,
+                                eos=False,
+                                gen_guard=gen_snapshot,
+                            )
                             sent_any = True
             if sent_any and not bridge.closed:
                 await self._send_voice_binary_audio(bridge, b"", eos=True)
@@ -1679,8 +2044,11 @@ class BbpLiteTranslator:
             codec: Literal["opus", "lc3", "pcm16le"] = (
                 raw_codec if raw_codec in ("opus", "lc3", "pcm16le") else "pcm16le"  # type: ignore[assignment]
             )
-            sample_rate = _nearest_supported_rate(int(payload.get("sample_rate") or 24000))
-            raw_fms = int(payload.get("frame_ms") or 20)
+            has_explicit_rate = payload.get("sample_rate") is not None
+            device_rate = _nearest_supported_rate(
+                int(payload.get("sample_rate") or self._preferred_rate_hz or 16000)
+            )
+            raw_fms = int(payload.get("frame_ms") or self._preferred_frame_ms or 20)
             frame_ms: Literal[10, 20, 40, 60] = (
                 raw_fms if raw_fms in (10, 20, 40, 60) else 20  # type: ignore[assignment]
             )
@@ -1690,22 +2058,37 @@ class BbpLiteTranslator:
             if old_bridge is not None:
                 await old_bridge.close()
 
-            # 优先经由 router.open_voice_stream 建立原生实时双工流，不可用时回退至 MediaPipeline
+            # 优先按适配器声明的 24 kHz（或未指定设备率时默认 24 kHz PCM16LE）协商上游，
+            # 网关单点完成 device_rate <-> upstream_rate 抗混叠重采样，并兼容沿用设备率的旧桩。
             stream_handle: Any | None = None
             using_fallback = False
-            voice_rate: Literal[16000, 24000, 48000] = (
-                sample_rate if sample_rate in (16000, 24000, 48000) else 24000  # type: ignore[assignment]
+            raw_adapter = getattr(getattr(rec, "proxy", None), "adapter", None)
+            adapter_pref_rate = getattr(raw_adapter, "preferred_voice_sample_rate", None)
+            if adapter_pref_rate in (16000, 24000, 48000):
+                requested_upstream_rate: Literal[16000, 24000, 48000] = int(adapter_pref_rate)  # type: ignore[assignment]
+            elif not has_explicit_rate:
+                requested_upstream_rate = 24000
+            else:
+                requested_upstream_rate = (
+                    device_rate if device_rate in (16000, 24000, 48000) else 24000  # type: ignore[assignment]
+                )
+
+            upstream_codec_val: Literal["opus", "lc3", "pcm16le"] = (
+                "pcm16le" if adapter_pref_rate is not None else codec
             )
             voice_codec = (
-                VoiceCodec.OPUS if codec == "opus" else VoiceCodec.PCM16LE
+                VoiceCodec.OPUS if upstream_codec_val == "opus" else VoiceCodec.PCM16LE
             )
-            frame_samples = max(160, min(2880, int(voice_rate * frame_ms // 1000)))
+            frame_samples = max(160, min(2880, int(requested_upstream_rate * frame_ms // 1000)))
+            negotiated_upstream_rate: Literal[16000, 24000, 48000] = requested_upstream_rate
+            negotiated_upstream_codec: Literal["opus", "lc3", "pcm16le"] = upstream_codec_val
+
             if hasattr(self._core.router, "open_voice_stream"):
                 try:
                     vs_req = VoiceSession(
                         session_id=session_id,
                         node_id=self.node_id,
-                        sample_rate=voice_rate,
+                        sample_rate=requested_upstream_rate,
                         channels=1,
                         frame_samples=frame_samples,
                         codec=voice_codec,
@@ -1713,6 +2096,15 @@ class BbpLiteTranslator:
                     stream_handle = await self._core.router.open_voice_stream(bot_id, vs_req)
                     if not callable(getattr(stream_handle, "send_audio", None)):
                         using_fallback = True
+                    else:
+                        actual_rate = getattr(stream_handle, "sample_rate", None)
+                        if actual_rate in (16000, 24000, 48000):
+                            negotiated_upstream_rate = int(actual_rate)  # type: ignore[assignment]
+                        actual_codec = str(
+                            getattr(stream_handle, "codec", upstream_codec_val)
+                        ).lower()
+                        if actual_codec in ("opus", "lc3", "pcm16le"):
+                            negotiated_upstream_codec = actual_codec  # type: ignore[assignment]
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "适配器 %s 原生语音流不可用，平滑回退至 MediaPipeline 桥接: %s",
@@ -1729,15 +2121,46 @@ class BbpLiteTranslator:
                 node_id=self.node_id,
                 bot_id=bot_id,
                 codec=codec,
-                sample_rate=sample_rate,
+                sample_rate=device_rate,
                 frame_ms=frame_ms,
+                upstream_sample_rate=negotiated_upstream_rate,
+                upstream_codec=negotiated_upstream_codec,
                 stream_handle=stream_handle,
                 using_fallback=using_fallback,
             )
             if stream_handle is not None and not using_fallback:
+                # 绑定云端 VAD 打断回调与异步事件流（双通道均经 generation_id 去重）
+                def _on_barge_cb(
+                    reason: str = "upstream_vad_interrupt",
+                    gen: int | None = None,
+                ) -> None:
+                    if bridge.closed:
+                        return
+                    try:
+                        task = asyncio.get_running_loop().create_task(
+                            self._handle_upstream_voice_barge_in(
+                                bridge, reason=reason, upstream_gen=gen
+                            )
+                        )
+                        bridge.barge_tasks.add(task)
+                        task.add_done_callback(bridge.barge_tasks.discard)
+                    except RuntimeError:
+                        pass
+
+                setter = getattr(stream_handle, "set_on_upstream_barge_in", None)
+                if callable(setter):
+                    setter(_on_barge_cb)
+                elif hasattr(stream_handle, "on_upstream_barge_in"):
+                    with contextlib.suppress(Exception):
+                        stream_handle.on_upstream_barge_in = _on_barge_cb
+
                 bridge.downlink_task = asyncio.create_task(
                     self._pump_voice_downlink(bridge),
                     name=f"bbp-voice-dl-{session_id}",
+                )
+                bridge.events_task = asyncio.create_task(
+                    self._pump_voice_events(bridge),
+                    name=f"bbp-voice-ev-{session_id}",
                 )
             self._active_voice_sessions[session_id] = bridge
 
@@ -1749,7 +2172,7 @@ class BbpLiteTranslator:
                         "action": "opened",
                         "bot_id": bot_id,
                         "codec": codec,
-                        "sample_rate": sample_rate,
+                        "sample_rate": device_rate,
                         "frame_ms": frame_ms,
                     },
                     seq=self._next_seq(),

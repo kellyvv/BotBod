@@ -1540,3 +1540,189 @@ async def test_bbp_lite_auth_window_buffers_target_events_without_cross_device_l
             core.register_device = orig_register  # type: ignore[method-assign]
     finally:
         await core.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_downlink_real_mp3_decodes_via_ffmpeg_even_with_stub_tts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0 通用修复：即便中枢处于默认离线桩 TTS，带真实 MP3 帧头仍走 ffmpeg 真解码。"""
+    from botbod_hub.media import providers as media_providers
+
+    core = _make_hub_core(tmp_path)
+    await core.startup()
+    try:
+        # 明确核实当前中枢处于默认离线桩模式（无真实本地 TTS 引擎）
+        assert core._has_real_tts_engine() is False
+
+        sent_bytes: list[bytes] = []
+        seq_counter = 0
+
+        def _next_seq() -> int:
+            nonlocal seq_counter
+            val = seq_counter
+            seq_counter += 1
+            return val
+
+        async def _send_json(_data: dict[str, Any]) -> None:
+            return None
+
+        async def _send_bytes(raw: bytes) -> None:
+            sent_bytes.append(raw)
+
+        async def _on_registered(_node_id: str) -> None:
+            return None
+
+        translator = BbpLiteTranslator(
+            core=core,
+            auth_device_id="node-mp3-01",
+            send_json=_send_json,
+            send_bytes=_send_bytes,
+            next_seq=_next_seq,
+            on_registered=_on_registered,
+        )
+        await translator.handle_inbound_envelope(
+            _build_env("device.manifest", _manifest_payload("node-mp3-01"))
+        )
+
+        ffmpeg_calls: list[tuple[bytes, str, int, int]] = []
+        expected_pcm = b"\x11\x22" * 160
+
+        async def _fake_decode_ffmpeg(
+            raw_audio: bytes,
+            *,
+            input_format: str = "mp3",
+            sample_rate_hz: int = 16000,
+            channels: int = 1,
+        ) -> bytes:
+            ffmpeg_calls.append((raw_audio, input_format, sample_rate_hz, channels))
+            return expected_pcm
+
+        monkeypatch.setattr(media_providers, "find_ffmpeg_binary", lambda: "/usr/bin/ffmpeg")
+        monkeypatch.setattr(media_providers, "decode_audio_with_ffmpeg", _fake_decode_ffmpeg)
+
+        # 1. 带 ID3 头和 0xFF 0xFB 同步字的真实 MP3 必须进入 ffmpeg 解码
+        for sample in (b"ID3\x03\x00\x00\x00\x00\x00\x00fake-mp3", b"\xff\xfb\x90\x00fake-sync"):
+            sent_bytes.clear()
+            ffmpeg_calls.clear()
+            await translator.handle_outbound_event(
+                HubEvent(
+                    event_type="tts_audio",
+                    node_id="node-mp3-01",
+                    bot_id="grok-bot",
+                    payload={
+                        "mime_type": "audio/mpeg",
+                        "chunk_b64": base64.b64encode(sample).decode("ascii"),
+                        "final": True,
+                    },
+                )
+            )
+            assert len(ffmpeg_calls) == 1
+            assert ffmpeg_calls[0][1] == "mp3"
+            assert ffmpeg_calls[0][2] == translator._preferred_rate_hz
+            assert len(sent_bytes) == 1
+            decoded = parse_bbp_audio_frame(sent_bytes[0])
+            assert decoded.header.codec == "pcm16le"
+            assert decoded.payload == expected_pcm
+
+        # 2. 不具备 MP3 帧头特征的离线桩伪载荷必须被帧头快检短路，绝不调用 ffmpeg
+        sent_bytes.clear()
+        ffmpeg_calls.clear()
+        await translator.handle_outbound_event(
+            HubEvent(
+                event_type="tts_audio",
+                node_id="node-mp3-01",
+                bot_id="grok-bot",
+                payload={
+                    "mime_type": "audio/mpeg",
+                    "chunk_b64": base64.b64encode(b"NOT_MP3_STUB_PAYLOAD").decode("ascii"),
+                    "final": True,
+                },
+            )
+        )
+        assert ffmpeg_calls == []
+        assert len(sent_bytes) >= 1
+
+        # 3. 多片 MP3（> 24 KiB，第 2 片开头非帧头魔数）必须完整聚合后再调用 1 次 ffmpeg 真解码
+        sent_bytes.clear()
+        ffmpeg_calls.clear()
+        chunk_a = b"ID3\x04\x00\x00\x00\x00\x00\x00" + (b"\xaa" * 24576)
+        chunk_b = b"\x6b\x0d\xa8\xc2" + (b"\xbb" * 16384)
+        await translator.handle_outbound_event(
+            HubEvent(
+                event_type="tts_audio",
+                node_id="node-mp3-01",
+                bot_id="grok-bot",
+                payload={
+                    "mime_type": "audio/mpeg",
+                    "chunk_b64": base64.b64encode(chunk_a).decode("ascii"),
+                    "final": False,
+                    "message_id": "mp3-multi-1",
+                },
+            )
+        )
+        assert ffmpeg_calls == []
+        assert sent_bytes == []
+        await translator.handle_outbound_event(
+            HubEvent(
+                event_type="tts_audio",
+                node_id="node-mp3-01",
+                bot_id="grok-bot",
+                payload={
+                    "mime_type": "audio/mpeg",
+                    "chunk_b64": base64.b64encode(chunk_b).decode("ascii"),
+                    "final": True,
+                    "message_id": "mp3-multi-1",
+                },
+            )
+        )
+        assert len(ffmpeg_calls) == 1
+        assert ffmpeg_calls[0][0] == chunk_a + chunk_b
+        assert len(sent_bytes) == 1
+        assert parse_bbp_audio_frame(sent_bytes[0]).payload == expected_pcm
+
+        # 4. 多片 MP3 途中收到 interrupted=True 必须清空挂起缓冲，防止残余串音
+        sent_bytes.clear()
+        ffmpeg_calls.clear()
+        await translator.handle_outbound_event(
+            HubEvent(
+                event_type="tts_audio",
+                node_id="node-mp3-01",
+                bot_id="grok-bot",
+                payload={
+                    "mime_type": "audio/mpeg",
+                    "chunk_b64": base64.b64encode(chunk_a).decode("ascii"),
+                    "final": False,
+                    "message_id": "mp3-interrupted",
+                },
+            )
+        )
+        await translator.handle_outbound_event(
+            HubEvent(
+                event_type="tts_audio",
+                node_id="node-mp3-01",
+                bot_id="grok-bot",
+                payload={"interrupted": True},
+            )
+        )
+        await translator.handle_outbound_event(
+            HubEvent(
+                event_type="tts_audio",
+                node_id="node-mp3-01",
+                bot_id="grok-bot",
+                payload={
+                    "mime_type": "audio/mpeg",
+                    "chunk_b64": base64.b64encode(b"ID3\x03\x00\x00\x00\x00\x00\x00clean").decode(
+                        "ascii"
+                    ),
+                    "final": True,
+                    "message_id": "mp3-interrupted",
+                },
+            )
+        )
+        assert len(ffmpeg_calls) == 1
+        assert ffmpeg_calls[0][0] == b"ID3\x03\x00\x00\x00\x00\x00\x00clean"
+    finally:
+        await core.shutdown()
+

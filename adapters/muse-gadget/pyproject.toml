@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "botbod-adapter-muse-gadget"
+version = "0.1.0"
+description = "BotBod Meta MUSE 官方公开协议独立北向适配器"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "botbod-adapter-sdk>=0.1.0",
+    "cryptography>=44.0.0",
+    "httpx>=0.28.0",
+    "pillow>=11.0.0",
+    "pydantic>=2.10.0",
+    "websockets>=14.0",
+]
+
+[project.optional-dependencies]
+ble-linux = [
+    "dbus-fast>=2.24.0",
+]
+ble-macos = [
+    "pyobjc-framework-CoreBluetooth>=10.3",
+]
+
+[project.scripts]
+botbod-muse-pair = "botbod_adapter_muse_gadget.pairing.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["botbod_adapter_muse_gadget*"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import logging
 import os
@@ -769,13 +770,46 @@ class ConsoleOrchestrator:
 
         hot_reloaded = False
         reload_error: str | None = None
+        cleaned_clear_keys = [
+            str(item).strip() for item in (clear_secrets or []) if str(item).strip()
+        ]
+        # 若管理员在同一请求中清除了旧键但又直接填入新值，则不将该键纳入本地缓存清密集合
+        effective_clear_keys = [k for k in cleaned_clear_keys if k not in sec_updates]
+        existing_proxy = self.core.router._loader.get_proxy(bot_id)
+        is_custom = bot_id in self._store.list_custom_bots()
 
         if not enabled:
+            # 先卸载旧实例，确保其在途令牌刷新完成并释锁后再执行清密，防止旧缓存写盘复活或死锁
             await self.core.router.unload_adapter(bot_id)
+            if effective_clear_keys:
+                if existing_proxy is not None:
+                    await self._invoke_clear_persisted_secrets(
+                        existing_proxy.adapter, effective_clear_keys
+                    )
+                else:
+                    merged_cfg = self._store.build_merged_adapter_config(bot_id)
+                    temp_adapter, _resolved_manifest, _err = self._load_single_adapter(
+                        bot_id=bot_id,
+                        manifest=manifest,
+                        plugin_dir=plugin_dir,
+                        merged_cfg=merged_cfg,
+                        is_custom=is_custom,
+                    )
+                    if temp_adapter is not None:
+                        await self._invoke_clear_persisted_secrets(
+                            temp_adapter, effective_clear_keys
+                        )
+                        close_fn = getattr(temp_adapter, "close", None)
+                        if callable(close_fn):
+                            try:
+                                res = close_fn()
+                                if inspect.isawaitable(res):
+                                    await res
+                            except Exception:  # noqa: BLE001
+                                pass
             hot_reloaded = True
         else:
             merged_cfg = self._store.build_merged_adapter_config(bot_id)
-            is_custom = bot_id in self._store.list_custom_bots()
             adapter_obj, resolved_manifest, reload_error = self._load_single_adapter(
                 bot_id=bot_id,
                 manifest=manifest,
@@ -784,7 +818,17 @@ class ConsoleOrchestrator:
                 is_custom=is_custom,
             )
             if adapter_obj is not None:
+                self._bind_adapter_secret_persister(bot_id, adapter_obj)
+                # 先卸载关闭旧实例（等待在途刷新结束并释锁），再执行显式清密与新实例注册订阅
                 await self.core.router.unload_adapter(bot_id)
+                if effective_clear_keys:
+                    if existing_proxy is not None:
+                        await self._invoke_clear_persisted_secrets(
+                            existing_proxy.adapter, effective_clear_keys
+                        )
+                    await self._invoke_clear_persisted_secrets(
+                        adapter_obj, effective_clear_keys
+                    )
                 self.core.router.register_adapter(
                     bot_id,
                     adapter_obj,
@@ -1033,6 +1077,44 @@ class ConsoleOrchestrator:
             self.core.router.set_voice_aliases(saved["voice_aliases"])
         return saved
 
+    def _bind_adapter_secret_persister(self, bot_id: str, adapter_obj: Any) -> None:
+        """为声明 bind_secret_persister 的任意适配器挂载带 CAS 校验的轮转秘密回写钩子。"""
+        bind_persister = getattr(adapter_obj, "bind_secret_persister", None)
+        if not callable(bind_persister):
+            return
+        try:
+            bind_persister(
+                lambda updates, expected=None, _bid=bot_id: (
+                    self._store.update_bot_rotated_secrets(
+                        _bid,
+                        updates,
+                        expected_previous=expected,
+                    )
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "为适配器 %s 绑定轮转秘密回写钩子失败已隔离: %s",
+                bot_id,
+                mask_secrets(str(exc)),
+            )
+
+    async def _invoke_clear_persisted_secrets(
+        self,
+        adapter_obj: Any,
+        cleared_keys: Sequence[str],
+    ) -> None:
+        """在收到控制台显式 clear_secrets 时触发适配器清理本地轮转秘密缓存。"""
+        clear_fn = getattr(adapter_obj, "clear_persisted_secrets", None)
+        if not callable(clear_fn):
+            return
+        try:
+            res = clear_fn(list(cleared_keys))
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("显式清理适配器持久化秘密缓存异常已隔离: %s", mask_secrets(str(exc)))
+
     def apply_security_policy(
         self,
         *,
@@ -1041,6 +1123,7 @@ class ConsoleOrchestrator:
         approval_timeout_s: float | None = None,
         camera_authorized_nodes: list[str] | None = None,
         require_physical_for_high_risk: bool | None = None,
+        require_approval_for_camera: bool | None = None,
     ) -> dict[str, Any]:
         """持久化安全策略并实时热同步至中枢 PolicyEngine、ApprovalGate 与注册表。"""
         saved = self._store.update_security(
@@ -1049,11 +1132,15 @@ class ConsoleOrchestrator:
             approval_timeout_s=approval_timeout_s,
             camera_authorized_nodes=camera_authorized_nodes,
             require_physical_for_high_risk=require_physical_for_high_risk,
+            require_approval_for_camera=require_approval_for_camera,
         )
         updates: dict[str, Any] = {
             "dnd_enabled": bool(saved["dnd_enabled"]),
             "approval_timeout_s": float(saved["approval_timeout_s"]),
             "camera_authorized_nodes": frozenset(saved["camera_authorized_nodes"]),
+            "require_approval_for_camera": bool(
+                saved.get("require_approval_for_camera", self.config.require_approval_for_camera)
+            ),
         }
         new_cfg = self.config.model_copy(update=updates)
         self._runtime.config = new_cfg
@@ -1090,6 +1177,7 @@ class ConsoleOrchestrator:
             "approval_timeout_s": float(self.config.approval_timeout_s),
             "camera_authorized_nodes": sorted(self.config.camera_authorized_nodes),
             "require_physical_for_high_risk": bool(sec.get("require_physical_for_high_risk", True)),
+            "require_approval_for_camera": bool(self.config.require_approval_for_camera),
             "pending_approvals": [{"approval_id": aid} for aid in pending_ids],
         }
 
@@ -1436,6 +1524,9 @@ class ConsoleOrchestrator:
             approval_timeout_s=float(sec.get("approval_timeout_s", self.config.approval_timeout_s)),
             camera_authorized_nodes=list(sec.get("camera_authorized_nodes") or []),
             require_physical_for_high_risk=bool(sec.get("require_physical_for_high_risk", True)),
+            require_approval_for_camera=bool(
+                sec.get("require_approval_for_camera", self.config.require_approval_for_camera)
+            ),
         )
 
         # 2. 逐个重放用户在控制台保存过的 Bot 配置（含内置适配器与自定义 Bot）
@@ -1461,6 +1552,7 @@ class ConsoleOrchestrator:
                         is_custom=(bot_id in custom_bots),
                     )
                     if adapter_obj is not None:
+                        self._bind_adapter_secret_persister(bot_id, adapter_obj)
                         await self.core.router.unload_adapter(bot_id)
                         self.core.router.register_adapter(
                             bot_id,

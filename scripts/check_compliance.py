@@ -70,6 +70,13 @@ _PROPRIETARY_DOMAINS: tuple[str, ...] = (
     "hatch-api." + "meta.ai",
     "hatch." + "metaaivm.com",
 )
+# ADR-0006：仅在独立北向插件 adapters/muse-gadget/ 内放行 2 个可配置官方默认端点
+_MUSE_GADGET_ALLOWED_DEFAULT_DOMAINS: frozenset[str] = frozenset(
+    {
+        "api." + "muse.ai",
+        "hatch." + "metaaivm.com",
+    }
+)
 
 # 上游五项合规红线实盘 SHA-256 指纹集合
 FORBIDDEN_AVATAR_SHA256S: set[str] = {
@@ -480,6 +487,15 @@ def _is_meta_muse_path(rel_path: Path) -> bool:
     return False
 
 
+def _is_muse_gadget_adapter_path(rel_path: Path) -> bool:
+    """精确判定路径是否位于独立北向插件 adapters/muse-gadget/ 物理目录段内。"""
+    return (
+        len(rel_path.parts) >= 2
+        and rel_path.parts[0] == "adapters"
+        and rel_path.parts[1] == "muse-gadget"
+    )
+
+
 def _is_governance_doc(rel_path: Path) -> bool:
     if rel_path.suffix.lower() != ".md":
         return False
@@ -758,7 +774,12 @@ def _decode_text_if_possible(raw: bytes, rel_path: Path | None = None) -> str | 
 
 
 def _scan_text_violations(
-    text: str, rel_path: Path, is_md: bool, in_meta_muse: bool
+    text: str,
+    rel_path: Path,
+    is_md: bool,
+    in_meta_muse: bool,
+    *,
+    in_muse_gadget: bool = False,
 ) -> list[ComplianceViolation]:
     """执行基于文本内容的 R1-R5 合规检查。"""
     violations: list[ComplianceViolation] = []
@@ -909,7 +930,12 @@ def _scan_text_violations(
                     )
                 )
             else:
-                for domain in _PROPRIETARY_DOMAINS:
+                domains_to_block = (
+                    d
+                    for d in _PROPRIETARY_DOMAINS
+                    if not (in_muse_gadget and d in _MUSE_GADGET_ALLOWED_DEFAULT_DOMAINS)
+                )
+                for domain in domains_to_block:
                     if domain in lowered:
                         violations.append(
                             ComplianceViolation(
@@ -930,7 +956,12 @@ def _scan_text_violations(
                     )
                 )
             else:
-                for domain in _PROPRIETARY_DOMAINS:
+                domains_to_block = (
+                    d
+                    for d in _PROPRIETARY_DOMAINS
+                    if not (in_muse_gadget and d in _MUSE_GADGET_ALLOWED_DEFAULT_DOMAINS)
+                )
+                for domain in domains_to_block:
                     if domain in lowered:
                         violations.append(
                             ComplianceViolation(
@@ -950,6 +981,7 @@ def _check_single_file(file_path: Path, rel_path: Path) -> list[ComplianceViolat
     name_lower = rel_path.name.lower()
     is_md = rel_path.suffix.lower() == ".md"
     in_meta_muse = _is_meta_muse_path(rel_path)
+    in_muse_gadget = _is_muse_gadget_adapter_path(rel_path)
 
     raw = file_path.read_bytes()
     file_hash = _sha256_bytes(raw)
@@ -1021,7 +1053,9 @@ def _check_single_file(file_path: Path, rel_path: Path) -> list[ComplianceViolat
     # ---- 文本级综合扫描（含多视图去重，防空字节与 UTF-16 致盲） ----
     seen_rules: set[tuple[str, str]] = {(v.rule_id, v.detail) for v in violations}
     for view in text_views:
-        for item in _scan_text_violations(view, rel_path, is_md, in_meta_muse):
+        for item in _scan_text_violations(
+            view, rel_path, is_md, in_meta_muse, in_muse_gadget=in_muse_gadget
+        ):
             key = (item.rule_id, item.detail)
             if key not in seen_rules:
                 seen_rules.add(key)
@@ -1218,6 +1252,161 @@ def _check_esp32_wrapper_avatar_config(root: Path) -> list[ComplianceViolation]:
     return violations
 
 
+def _check_muse_gadget_plugin_boundaries(root: Path) -> list[ComplianceViolation]:
+    """若仓库存在 adapters/muse-gadget/，按 ADR-0006 故障闭锁校验清单结构边界。"""
+    violations: list[ComplianceViolation] = []
+    plugin_dir = root / "adapters" / "muse-gadget"
+    rel_dir = "adapters/muse-gadget"
+    rel_manifest = "adapters/muse-gadget/manifest.json"
+
+    if not os.path.lexists(plugin_dir):
+        return violations
+
+    if plugin_dir.is_symlink() or not plugin_dir.is_dir():
+        violations.append(
+            ComplianceViolation(
+                rule_id=_RULE_R5,
+                path=rel_dir,
+                detail="adapters/muse-gadget 必须为受管物理目录，禁止为符号链接或非常规目录",
+            )
+        )
+        return violations
+
+    manifest_path = plugin_dir / "manifest.json"
+    if not os.path.lexists(manifest_path):
+        violations.append(
+            ComplianceViolation(
+                rule_id=_RULE_R5,
+                path=rel_manifest,
+                detail="adapters/muse-gadget 必须提供合法 manifest.json 以满足 ADR-0006 边界门禁",
+            )
+        )
+        return violations
+
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        violations.append(
+            ComplianceViolation(
+                rule_id=_RULE_R5,
+                path=rel_manifest,
+                detail="adapters/muse-gadget/manifest.json 禁止为符号链接或非常规文件",
+            )
+        )
+        return violations
+
+    try:
+        raw_text = manifest_path.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    except Exception as exc:  # noqa: BLE001
+        violations.append(
+            ComplianceViolation(
+                rule_id=_RULE_R5,
+                path=rel_manifest,
+                detail=(
+                    f"adapters/muse-gadget/manifest.json 读取或 JSON 解析失败（故障闭锁）: {exc}"
+                ),
+            )
+        )
+        return violations
+
+    if not isinstance(data, dict):
+        violations.append(
+            ComplianceViolation(
+                rule_id=_RULE_R5,
+                path=rel_manifest,
+                detail="adapters/muse-gadget/manifest.json 顶层必须为 JSON 对象",
+            )
+        )
+        return violations
+
+    if data.get("id") != "muse-gadget":
+        violations.append(
+            ComplianceViolation(
+                rule_id=_RULE_R5,
+                path=rel_manifest,
+                detail='adapters/muse-gadget/manifest.json 的 id 必须严格等于 "muse-gadget"',
+            )
+        )
+
+    if data.get("maturity") != "companion-sdk":
+        violations.append(
+            ComplianceViolation(
+                rule_id=_RULE_R5,
+                path=rel_manifest,
+                detail=(
+                    "adapters/muse-gadget/manifest.json 的 maturity 必须严格锁定为 "
+                    '"companion-sdk" 以保持默认不自启隔离策略'
+                ),
+            )
+        )
+
+    config_schema = data.get("config_schema")
+    properties = config_schema.get("properties") if isinstance(config_schema, dict) else None
+    if not isinstance(properties, dict):
+        violations.append(
+            ComplianceViolation(
+                rule_id=_RULE_R5,
+                path=rel_manifest,
+                detail=(
+                    "adapters/muse-gadget/manifest.json 缺少有效的 config_schema.properties 对象"
+                ),
+            )
+        )
+        return violations
+
+    for endpoint_key in ("api_url_v2", "noise_host"):
+        field_spec = properties.get(endpoint_key)
+        raw_enum = field_spec.get("enum") if isinstance(field_spec, dict) else None
+        is_locked_enum = isinstance(raw_enum, list) and len(raw_enum) <= 1
+        if (
+            not isinstance(field_spec, dict)
+            or field_spec.get("type") != "string"
+            or field_spec.get("readOnly") is True
+            or "const" in field_spec
+            or is_locked_enum
+        ):
+            violations.append(
+                ComplianceViolation(
+                    rule_id=_RULE_R5,
+                    path=rel_manifest,
+                    detail=(
+                        f"adapters/muse-gadget/manifest.json 必须声明可覆写字符串端点字段 "
+                        f"{endpoint_key}（禁止 const/readOnly/单值枚举锁死）"
+                    ),
+                )
+            )
+
+    for required_secret in ("access_token", "refresh_token"):
+        field_spec = properties.get(required_secret)
+        if not isinstance(field_spec, dict) or field_spec.get("writeOnly") is not True:
+            violations.append(
+                ComplianceViolation(
+                    rule_id=_RULE_R5,
+                    path=rel_manifest,
+                    detail=(
+                        f"adapters/muse-gadget/manifest.json 的令牌字段 {required_secret} "
+                        "必须声明 writeOnly: true"
+                    ),
+                )
+            )
+
+    for optional_secret in ("credentials_json", "sdk_token"):
+        if optional_secret in properties:
+            field_spec = properties.get(optional_secret)
+            if not isinstance(field_spec, dict) or field_spec.get("writeOnly") is not True:
+                violations.append(
+                    ComplianceViolation(
+                        rule_id=_RULE_R5,
+                        path=rel_manifest,
+                        detail=(
+                            "adapters/muse-gadget/manifest.json 已声明的凭据字段 "
+                            f"{optional_secret} 必须声明 writeOnly: true"
+                        ),
+                    )
+                )
+
+    return violations
+
+
 def run_compliance_scan(root: Path) -> ComplianceReport:
     """对指定根目录执行五项合规剥离扫描。"""
     resolved_root = root.resolve()
@@ -1267,6 +1456,7 @@ def run_compliance_scan(root: Path) -> ComplianceReport:
             violations.extend(_check_single_file(file_path, rel_path))
 
     violations.extend(_check_esp32_wrapper_avatar_config(resolved_root))
+    violations.extend(_check_muse_gadget_plugin_boundaries(resolved_root))
 
     return ComplianceReport(
         root=str(resolved_root),

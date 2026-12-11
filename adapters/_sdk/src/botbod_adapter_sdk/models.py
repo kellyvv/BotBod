@@ -249,7 +249,7 @@ class CancelAck(_AbiBaseModel):
 
 
 class ApprovalDecisionInput(_AbiBaseModel):
-    """物理审批裁决回传模型。"""
+    """物理审批裁决回传模型（向后兼容可选多选项索引与标签，仅非空时序列化）。"""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -258,6 +258,8 @@ class ApprovalDecisionInput(_AbiBaseModel):
     decision: ApprovalDecisionValue
     nonce_token: str = Field(min_length=32, max_length=128)
     source: ApprovalSource
+    selected_option_index: StrictSdkInt | None = Field(default=None, ge=0, le=7)
+    selected_option_label: str | None = Field(default=None, min_length=1, max_length=191)
 
 
 ApprovalDecision = ApprovalDecisionInput

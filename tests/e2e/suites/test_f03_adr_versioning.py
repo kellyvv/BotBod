@@ -97,10 +97,10 @@ def _audit_markdown_tree(root_dir: Path) -> list[str]:
 
 @pytest.mark.tier1
 def test_tc_f3_l1_01_adr_sequence_completeness(repo_root: Path) -> None:
-    """TC-F3-L1-01：核验 docs/adr/ 含连续 ADR-0001..0005 且各具状态声明与三段核心章节。"""
+    """TC-F3-L1-01：核验 docs/adr/ 含连续 ADR-0001..0006+ 且各具状态声明与三段核心章节。"""
     adr_dir = repo_root / "docs" / "adr"
     nums = _check_adr_sequence(adr_dir)
-    assert nums == [1, 2, 3, 4, 5]
+    assert nums == list(range(1, len(nums) + 1)) and len(nums) >= 6
 
     adr_files = sorted(adr_dir.glob("ADR-*.md"))
     for path in adr_files:

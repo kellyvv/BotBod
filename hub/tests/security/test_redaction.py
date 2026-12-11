@@ -448,3 +448,25 @@ def test_unclosed_escaped_and_multiline_colon_credentials(tmp_path: Path) -> Non
         assert dec.internal_code is None
         assert dec.audit_entry_hash is not None
     assert ledger.verify().passed is True
+
+
+def test_redact_value_and_leak_detector_cover_data_base64_and_credentials_json() -> None:
+    """验证 data_base64 与 credentials_json 均自动脱敏且被泄漏检测器拦截。"""
+    raw_bytes = b"\xff\xd8\xff\xe0camera-jpeg-frame\xff\xd9"
+    b64_str = base64.b64encode(raw_bytes).decode("ascii")
+    payload = {
+        "format": "jpeg-base64",
+        "data_base64": b64_str,
+        "credentials_json": '{"access_token":"secret_a","refresh_token":"hatch_refresh:secret_r"}',
+    }
+    assert contains_unredacted_secret(payload)[0] is True
+    assert contains_unredacted_secret({"data_base64": b64_str})[0] is True
+    assert contains_unredacted_secret({"credentials_json": '{"access_token":"abc"}'})[0] is True
+
+    redacted = redact_value(payload)
+    assert "data_base64" not in redacted
+    assert redacted["data_len"] == len(raw_bytes)
+    assert redacted["data_sha256"] == hashlib.sha256(raw_bytes).hexdigest()
+    assert redacted["credentials_json"] == "***"
+    assert contains_unredacted_secret(redacted) == (False, None)
+
