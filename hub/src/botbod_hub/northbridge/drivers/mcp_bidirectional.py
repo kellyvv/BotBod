@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from botbod_hub.core.models import (
@@ -26,6 +26,22 @@ from botbod_hub.northbridge.drivers.base import (
 )
 from botbod_hub.northbridge.mcp_inbox import HardwareVoiceInbox, VoiceInboxMessage
 
+ActiveListenerChecker = Callable[[str], bool]
+
+
+def _friendly_channel_label(bot_id: str, client_kind: str) -> str:
+    """将双向 MCP 通道标识映射为适合硬件屏幕短提示的中文/品牌简称。"""
+    combined = f"{client_kind} {bot_id}".lower()
+    if "dots" in combined:
+        return "Dots"
+    if "grok" in combined:
+        return "Grok"
+    if "chatgpt" in combined:
+        return "ChatGPT"
+    if "claude" in combined:
+        return "Claude"
+    return bot_id
+
 
 class McpBidirectionalDriver(NorthbridgeDriverBase):
     """双向 MCP 信道适配器：将硬件语音投入共享加密收件箱并由 MCP 监听工具或反向通道桥回传答复。"""
@@ -36,13 +52,29 @@ class McpBidirectionalDriver(NorthbridgeDriverBase):
         bot_id: str,
         inbox: HardwareVoiceInbox,
         config: Mapping[str, Any] | None = None,
+        has_active_listener: ActiveListenerChecker | None = None,
     ) -> None:
         super().__init__(bot_id=bot_id)
         self._inbox = inbox
         cfg = dict(config or {})
         self._client_kind: str = str(cfg.get("client_kind") or "mcp_connector").strip()
         self._inbox_mode: str = str(cfg.get("inbox_mode") or "wait_or_channel").strip()
+        self._has_active_listener: ActiveListenerChecker | None = has_active_listener
         self._inbox.register_reply_callback(self.bot_id, self._on_mcp_reply_received)
+
+    def set_active_listener_checker(self, checker: ActiveListenerChecker | None) -> None:
+        """动态绑定或替换只读监听在线状态探测回调。"""
+        self._has_active_listener = checker
+
+    def _is_listener_online(self) -> bool:
+        """检测外部是否已有活跃 MCP Events 订阅或在线拉取监听者（未注入回调时默认视为在线）。"""
+        checker = self._has_active_listener
+        if checker is None:
+            return True
+        try:
+            return bool(checker(self.bot_id))
+        except Exception:  # noqa: BLE001
+            return True
 
     @property
     def inbox(self) -> HardwareVoiceInbox:
@@ -112,16 +144,43 @@ class McpBidirectionalDriver(NorthbridgeDriverBase):
             task_id=task_id,
             text=user_text or f"[{ctx.modality}]",
         )
-        await self._emit(
-            OutboundEvent.agent_status(
-                bot_id=self.bot_id,
-                session_id=ctx.session_id,
-                state=TerminalState.THINKING,
-                detail="硬件语音已写入双向 MCP 信箱，等待智能体监听并回复",
-                task_id=task_id,
-                node_id=ctx.node_id,
+        if self._is_listener_online():
+            await self._emit(
+                OutboundEvent.agent_status(
+                    bot_id=self.bot_id,
+                    session_id=ctx.session_id,
+                    state=TerminalState.THINKING,
+                    detail="硬件语音已写入双向 MCP 信箱，等待智能体监听并回复",
+                    task_id=task_id,
+                    node_id=ctx.node_id,
+                )
             )
-        )
+        else:
+            channel_label = _friendly_channel_label(self.bot_id, self._client_kind)
+            notice_text = f"已记下，但 {channel_label} 通道暂未连线，请在控制台检查隧道并重连"
+            await self._emit(
+                OutboundEvent.assistant_card(
+                    bot_id=self.bot_id,
+                    session_id=ctx.session_id,
+                    card_id=f"mcp-offline-{task_id}",
+                    title=f"{channel_label} 暂未连线",
+                    body=notice_text,
+                    urgency="normal",
+                    ttl_seconds=20,
+                    task_id=task_id,
+                    node_id=ctx.node_id,
+                )
+            )
+            await self._emit(
+                OutboundEvent.agent_status(
+                    bot_id=self.bot_id,
+                    session_id=ctx.session_id,
+                    state=TerminalState.IDLE,
+                    detail="mcp_listener_offline",
+                    task_id=task_id,
+                    node_id=ctx.node_id,
+                )
+            )
         return DispatchAck(
             accepted=True,
             task_id=task_id,

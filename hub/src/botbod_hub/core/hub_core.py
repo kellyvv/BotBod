@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 from botbod_hub.config import ConfigError, HubConfig
+from botbod_hub.core.emotion import resolve_speech_cue
 from botbod_hub.core.errors import CoreError, CoreErrorCode, sanitize_core_text
 from botbod_hub.core.event_bus import EventBus, EventSubscription
 from botbod_hub.core.memory import SessionMemoryStore
@@ -241,6 +242,35 @@ class HubCore:
             self._on_internal_ui_state_event,
             event_types=("ui_state",),
         )
+
+    def has_active_mcp_listener(
+        self,
+        bot_id: str,
+        *,
+        node_id: str | None = None,
+    ) -> bool:
+        """只读检测双向 MCP Bot 当前是否存在活跃的 MCP Events 订阅或在线语音信箱监听者。"""
+        clean_bot = (bot_id or "").strip()
+        if not clean_bot:
+            return False
+        if self.voice_inbox.has_active_waiter(bot_id=clean_bot, node_id=node_id):
+            return True
+        mcp_events = getattr(self, "mcp_events", None)
+        if mcp_events is not None and not getattr(mcp_events, "closed", False):
+            checker = getattr(mcp_events, "has_active_subscription", None)
+            if callable(checker):
+                try:
+                    if bool(
+                        checker(
+                            bot_id=clean_bot,
+                            event_name="hardware.voice_message",
+                            node_id=node_id,
+                        )
+                    ):
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+        return False
 
     def add_approval_resolved_listener(self, listener: Callable[[dict[str, Any]], Any]) -> None:
         """注册物理审批终态脱敏摘要只读监听器。"""
@@ -504,6 +534,8 @@ class HubCore:
 
     def _handle_registry_offline_sync(self, node_id: str, reason: str) -> None:
         """DeviceRegistry.set_offline/unregister 的同步锁外回调：立即闭锁审批并调度异步清理。"""
+        if reason == "console_unpaired":
+            self.router.set_authoritative_node_binding(node_id, None)
         offline_pending: list[tuple[str, str | None]] = list(
             self.state_machine.list_pending_approvals_for_node(node_id)
         )
@@ -718,6 +750,16 @@ class HubCore:
                     voice_id=(
                         str(params["voice_id"])
                         if isinstance(params.get("voice_id"), str) and params["voice_id"]
+                        else None
+                    ),
+                    emotion=(
+                        str(params["emotion"])
+                        if isinstance(params.get("emotion"), str) and params["emotion"].strip()
+                        else None
+                    ),
+                    gesture=(
+                        str(params["gesture"])
+                        if isinstance(params.get("gesture"), str) and params["gesture"].strip()
                         else None
                     ),
                     user_request=effective_user_req,
@@ -1213,6 +1255,13 @@ class HubCore:
                     self._turn_had_tts.move_to_end(reply_key)
                     while len(self._turn_had_tts) > 512:
                         self._turn_had_tts.popitem(last=False)
+                if "avatar_cue" not in hub_ev.payload:
+                    adapter_spoken = str(hub_ev.payload.get("text") or "").strip()
+                    if adapter_spoken:
+                        hub_ev.payload["avatar_cue"] = resolve_speech_cue(
+                            adapter_spoken,
+                            urgency=str(hub_ev.payload.get("urgency") or "normal"),
+                        )
                 msg_id = hub_ev.payload.get("message_id")
                 if msg_id:
                     self._track_tts_stream(
@@ -1353,11 +1402,41 @@ class HubCore:
             self._inflight_registrations.add(reg_done)
         try:
             record = await self.registry.aregister_or_update(registration, protocol=protocol)
-            active_bot = record.active_bot_id
-            if active_bot and active_bot in self.router.loaded_plugins:
-                self.router.bind_node_initial_bot(record.node_id, active_bot)
+            authoritative_bot = self.router.get_authoritative_node_binding(record.node_id)
+            if authoritative_bot:
+                # 控制台权威绑定优先：绝不允许设备旧 NVS 缓存里的 active_bot_id 反向覆写
+                if record.active_bot_id != authoritative_bot:
+                    try:
+                        record = self.registry.set_active_bot(record.node_id, authoritative_bot)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "将设备 %s 控制台权威绑定 %s 写回注册表失败: %s",
+                            record.node_id,
+                            authoritative_bot,
+                            exc,
+                        )
+                        record = record.model_copy(update={"active_bot_id": authoritative_bot})
+                self.router.bind_node_initial_bot(
+                    record.node_id,
+                    authoritative_bot,
+                    authoritative=True,
+                )
+                active_bot: str | None = authoritative_bot
             else:
-                active_bot = self.router.get_active_bot(record.node_id)
+                active_bot = record.active_bot_id
+                if active_bot and active_bot in self.router.loaded_plugins:
+                    self.router.bind_node_initial_bot(record.node_id, active_bot)
+                else:
+                    active_bot = self.router.get_active_bot(record.node_id)
+                    if (
+                        active_bot
+                        and record.active_bot_id
+                        and record.active_bot_id not in self.router.loaded_plugins
+                    ):
+                        try:
+                            record = self.registry.set_active_bot(record.node_id, active_bot)
+                        except Exception:  # noqa: BLE001
+                            pass
 
             self.state_machine.mark_online(record.node_id, active_bot_id=active_bot)
             await self.event_bus.apublish(
@@ -2678,6 +2757,7 @@ class HubCore:
                 node_id=node_id,
             )
             self._track_tts_stream(node_id, msg_id, session_id, turn_id)
+            cue = resolve_speech_cue(clean)
             await self.event_bus.apublish(
                 HubEvent(
                     event_type="tts_audio",
@@ -2693,6 +2773,8 @@ class HubCore:
                         "message_id": msg_id,
                         "text": clean,
                         "source": source,
+                        "engine_id": synthesized.engine_id,
+                        "avatar_cue": cue,
                     },
                 )
             )
@@ -2708,21 +2790,34 @@ class HubCore:
         urgency: str = "normal",
         volume_pct: int = 70,
         voice_id: str | None = None,
+        emotion: str | None = None,
+        gesture: str | None = None,
         user_request: str | None = None,
     ) -> dict[str, Any]:
         """校验策略、DND 豁免与音量限幅后，合成 TTS 音频流并向终端播报。"""
         target_node = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
         policy_state = self.registry.get_policy_state(target_node) if target_node else None
+        cue = resolve_speech_cue(
+            text,
+            emotion=emotion,
+            gesture=gesture,
+            urgency=urgency,
+        )
+        policy_params: dict[str, Any] = {
+            "text": text,
+            "urgency": urgency,
+            "volume_pct": volume_pct,
+        }
+        if emotion is not None:
+            policy_params["emotion"] = emotion
+        if gesture is not None:
+            policy_params["gesture"] = gesture
         decision = self.policy.evaluate_or_raise(
             PolicyContext(
                 command="botbod_speak",
                 node_id=target_node,
                 bot_id=bot_id,
-                params={
-                    "text": text,
-                    "urgency": urgency,
-                    "volume_pct": volume_pct,
-                },
+                params=policy_params,
                 device=policy_state,
                 user_request=user_request,
             )
@@ -2780,6 +2875,8 @@ class HubCore:
                     "applied_volume_pct": applied_vol,
                     "urgency": urgency,
                     "source": "mcp_speak",
+                    "engine_id": synthesized.engine_id,
+                    "avatar_cue": cue,
                 },
             )
         )
@@ -2812,6 +2909,9 @@ class HubCore:
             "applied_volume_pct": applied_vol,
             "duration_ms_est": synthesized.duration_ms,
             "audit_entry_hash": decision.audit_entry_hash or ("0" * 64),
+            "emotion": cue["emotion"],
+            "gesture": cue["gesture"],
+            "avatar_cue": cue,
         }
 
     def _register_interactive_card(

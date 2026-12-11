@@ -434,6 +434,18 @@ class RedactingLogFilter(logging.Filter):
     """标准库 logging 过滤器：在日志落盘或输出前自动执行凭据脱敏。"""
 
     def filter(self, record: logging.LogRecord) -> bool:
+        # uvicorn.access 的 AccessFormatter 需解包 5 元组 record.args，保留模板与元素结构逐项脱敏
+        if (
+            record.name == "uvicorn.access"
+            and isinstance(record.args, tuple)
+            and len(record.args) == 5
+        ):
+            if isinstance(record.msg, str):
+                record.msg = mask_secrets(record.msg)
+            record.args = tuple(
+                mask_secrets(arg) if isinstance(arg, str) else arg for arg in record.args
+            )
+            return True
         try:
             rendered = record.getMessage()
             record.msg = mask_secrets(rendered)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from botbod_hub import __version__
@@ -65,6 +65,7 @@ def instantiate_northbridge_adapter(
     recipe: BotRecipe | None = None,
     inbox: HardwareVoiceInbox | None = None,
     registry: RecipeRegistry | None = None,
+    has_active_listener: Callable[[str], bool] | None = None,
 ) -> Any:
     """依据驱动标识与声明式配方实例化对应的北桥协议引擎。"""
     clean_driver = (driver or (recipe.driver if recipe else "")).strip().lower()
@@ -96,7 +97,12 @@ def instantiate_northbridge_adapter(
     if clean_driver == "mcp-bidirectional":
         if inbox is None:
             inbox = HardwareVoiceInbox()
-        return McpBidirectionalDriver(bot_id=bot_id, inbox=inbox, config=cfg)
+        return McpBidirectionalDriver(
+            bot_id=bot_id,
+            inbox=inbox,
+            config=cfg,
+            has_active_listener=has_active_listener,
+        )
     if clean_driver == "im-gateway":
         return ImGatewayDriver(bot_id=bot_id, config=cfg)
 

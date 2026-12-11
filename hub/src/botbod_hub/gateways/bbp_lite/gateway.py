@@ -183,6 +183,11 @@ class BbpLiteSession:
                 message = await self.websocket.receive()
                 msg_type = message.get("type")
                 if msg_type == "websocket.disconnect":
+                    logger.warning(
+                        "BBP-Lite 客户端断开连接 (node=%s, code=%s)",
+                        self._registered_node_id,
+                        message.get("code"),
+                    )
                     break
                 if msg_type != "websocket.receive":
                     continue
@@ -200,13 +205,41 @@ class BbpLiteSession:
                             )
                         )
                         continue
+                    mtype = parsed.get("type") if isinstance(parsed, dict) else None
+                    if mtype in ("turn.start", "turn.end", "turn.cancel", "bot.switch"):
+                        pl = parsed.get("payload")
+                        tid = pl.get("turn_id") if isinstance(pl, dict) else None
+                        logger.info(
+                            "BBP-Lite 收到控制帧 (node=%s, type=%s, turn_id=%s)",
+                            self._registered_node_id,
+                            mtype,
+                            tid,
+                        )
                     await self.translator.handle_inbound_envelope(parsed)
                 elif "bytes" in message and message["bytes"] is not None:
-                    await self.translator.handle_inbound_binary(bytes(message["bytes"]))
-        except WebSocketDisconnect:
-            pass
+                    raw_b = bytes(message["bytes"])
+                    cnt = getattr(self, "_dbg_bin_cnt", 0) + 1
+                    self._dbg_bin_cnt = cnt
+                    if cnt <= 3 or cnt % 50 == 0:
+                        logger.debug(
+                            "BBP-Lite 收到音频帧 #%d (node=%s, len=%d)",
+                            cnt,
+                            self._registered_node_id,
+                            len(raw_b),
+                        )
+                    await self.translator.handle_inbound_binary(raw_b)
+        except WebSocketDisconnect as exc:
+            logger.warning(
+                "BBP-Lite WebSocketDisconnect (node=%s, code=%s)",
+                self._registered_node_id,
+                getattr(exc, "code", None),
+            )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("BBP-Lite 会话主循环异常退出: %s", exc)
+            logger.warning(
+                "BBP-Lite 会话主循环异常退出 (node=%s): %s",
+                self._registered_node_id,
+                exc,
+            )
         finally:
             await self.cleanup()
 

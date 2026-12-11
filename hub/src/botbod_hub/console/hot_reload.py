@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 from botbod_hub import __version__
 from botbod_hub.config import HubConfig
-from botbod_hub.console.bootstrap import ConsoleStateStore
+from botbod_hub.console.bootstrap import _DEFAULT_VOICE_ALIASES, ConsoleStateStore
 from botbod_hub.console.onboarding import build_bot_onboarding_bundle
 from botbod_hub.console.tunnel_manager import PublicTunnelManager
 from botbod_hub.core.models import AdapterManifest, TurnContext, TurnModality
@@ -45,6 +45,25 @@ logger = logging.getLogger(__name__)
 _LOCAL_COMPANION_FORBIDDEN_FIELDS = frozenset({"token", "sdk_token", "access_token"})
 _CUSTOM_BOT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$")
 _PREFERRED_TEMPLATE_IDS = ("generic-webhook", "im-socket", "grok-bot", "coze", "openai-dots")
+_BUILTIN_BOT_ENV_PREFIXES: dict[str, tuple[str, ...]] = {
+    "grok-bot": ("BOTBOD_GROK_",),
+    "coze": ("BOTBOD_COZE_",),
+    "generic-webhook": ("BOTBOD_GENERIC_WEBHOOK_",),
+    "im-socket": ("BOTBOD_IM_SOCKET_", "BOTBOD_TELEGRAM_", "BOTBOD_SLACK_"),
+    "local-companion": ("BOTBOD_LOCAL_COMPANION_",),
+    "muse-gadget": ("BOTBOD_MUSE_",),
+    "openai-dots": ("BOTBOD_OPENAI_DOTS_",),
+    "bytedance-xiaodou": ("BOTBOD_XIAODOU_", "BOTBOD_BYTEDANCE_XIAODOU_"),
+}
+
+
+def _is_ephemeral_trycloudflare_url(url: str) -> bool:
+    """判断公网根地址是否属于重启后必然失效的 Cloudflare 临时隧道域名。"""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return False
+    host = (urlparse(cleaned).hostname or "").strip().lower().rstrip(".")
+    return host.endswith(".trycloudflare.com")
 
 
 def _extract_write_only_paths(schema: Mapping[str, Any], prefix: str = "") -> set[str]:
@@ -134,6 +153,7 @@ class ConsoleOrchestrator:
         self._plugin_dirs = list(plugin_dirs)
         self._store = store
         self._mdns = mdns_broadcaster
+        self._stale_ephemeral_tunnel_cleared = False
         self._tunnel = tunnel_manager or PublicTunnelManager(
             local_target_url=self._local_base_url(),
             on_public_url=self._on_tunnel_public_url,
@@ -185,6 +205,10 @@ class ConsoleOrchestrator:
         state = self._store.get_state_copy()
         public_url = str(state.get("network", {}).get("public_base_url") or "").strip().rstrip("/")
         if public_url:
+            if not self._tunnel.get_status().get("running") and _is_ephemeral_trycloudflare_url(
+                public_url
+            ):
+                return self._local_base_url()
             return public_url
         return self._local_base_url()
 
@@ -240,22 +264,40 @@ class ConsoleOrchestrator:
         state_net = self._store.get_state_copy()["network"]
         mgr_st = self._tunnel.get_status()
         endpoints = self.build_network_endpoints()
+        running = bool(mgr_st.get("running"))
         effective_public = str(
             mgr_st.get("public_base_url") or state_net.get("public_base_url") or ""
         ).strip()
         effective_mode = (
             mgr_st["mode"] if mgr_st.get("managed_process") else str(state_net.get("mode") or "lan")
         )
+        stale_ephemeral = not running and _is_ephemeral_trycloudflare_url(effective_public)
+        if stale_ephemeral:
+            effective_public = ""
         fallback_state = "configured" if effective_public else "lan_only"
-        effective_state = (
-            mgr_st["state"]
-            if mgr_st.get("managed_process") or mgr_st.get("state") == "error"
-            else str(state_net.get("tunnel_status") or fallback_state)
-        )
+        if mgr_st.get("managed_process") or mgr_st.get("state") == "error":
+            effective_state = str(mgr_st["state"])
+        elif stale_ephemeral or (
+            effective_mode == "quick_tunnel" and not running and not effective_public
+        ):
+            effective_state = "stopped"
+        else:
+            effective_state = str(state_net.get("tunnel_status") or fallback_state)
+        last_error = str(mgr_st.get("last_error") or "")
+        if (
+            not last_error
+            and not running
+            and (stale_ephemeral or self._stale_ephemeral_tunnel_cleared)
+        ):
+            if effective_mode == "quick_tunnel" or stale_ephemeral:
+                last_error = (
+                    "上次临时隧道已随中枢重启失效，当前未运行，"
+                    "请重新开启临时隧道或配置固定域名隧道"
+                )
         return {
             "mode": effective_mode,
             "state": effective_state,
-            "running": bool(mgr_st.get("running")),
+            "running": running,
             "managed_process": bool(mgr_st.get("managed_process")),
             "pid": mgr_st.get("pid"),
             "public_base_url": effective_public,
@@ -268,7 +310,7 @@ class ConsoleOrchestrator:
             "cloudflared_available": bool(mgr_st.get("cloudflared_available")),
             "cloudflared_path": str(mgr_st.get("cloudflared_path") or ""),
             "install_hint": str(mgr_st.get("install_hint") or ""),
-            "last_error": str(mgr_st.get("last_error") or ""),
+            "last_error": last_error,
             "mdns": self.get_mdns_status(),
             "endpoints": endpoints,
         }
@@ -305,6 +347,7 @@ class ConsoleOrchestrator:
             wait_timeout_s=wait_timeout_s,
         )
         if mgr_st.get("state") != "error":
+            self._stale_ephemeral_tunnel_cleared = False
             detected = str(mgr_st.get("public_base_url") or clean_public).strip()
             self._store.update_network(
                 mode=clean_mode,
@@ -315,6 +358,7 @@ class ConsoleOrchestrator:
 
     async def stop_public_tunnel(self, *, reset_to_lan: bool = False) -> dict[str, Any]:
         """优雅停止一键托管的公网隧道进程并按需切回纯局域网模式。"""
+        self._stale_ephemeral_tunnel_cleared = False
         await self._tunnel.stop(reset_to_lan=reset_to_lan)
         if reset_to_lan:
             self._store.update_network(mode="lan", public_base_url="")
@@ -612,6 +656,9 @@ class ConsoleOrchestrator:
                         config=merged_cfg,
                         recipe=recipe,
                         inbox=getattr(self.core, "voice_inbox", None),
+                        has_active_listener=getattr(
+                            self.core, "has_active_mcp_listener", None
+                        ),
                     )
                     return instance, manifest, None
                 except Exception as exc:  # noqa: BLE001
@@ -1489,6 +1536,42 @@ class ConsoleOrchestrator:
             resp_payload["audio_base64"] = base64.b64encode(audio_bytes).decode("ascii")
         return resp_payload
 
+    def _is_builtin_bot_explicitly_configured(self, bot_id: str) -> bool:
+        """判断内置旧适配器是否通过环境变量或中枢配置文件被显式启用/配置。"""
+        extra = (
+            self.config.extra_sections
+            if isinstance(self.config.extra_sections, Mapping)
+            else {}
+        )
+        bots_sec = extra.get("bots") if isinstance(extra.get("bots"), Mapping) else {}
+        raw_enabled = bots_sec.get("enabled_bots")
+        if (
+            isinstance(raw_enabled, Sequence)
+            and not isinstance(raw_enabled, (str, bytes))
+            and any(str(item).strip() == bot_id for item in raw_enabled)
+        ):
+            return True
+
+        adapters_sec = extra.get("adapters") if isinstance(extra.get("adapters"), Mapping) else {}
+        bot_cfg = adapters_sec.get(bot_id)
+        if isinstance(bot_cfg, Mapping) and any(
+            v is not None and (not isinstance(v, str) or bool(v.strip()))
+            for v in bot_cfg.values()
+        ):
+            return True
+        endpoints_map = adapters_sec.get("endpoints")
+        if isinstance(endpoints_map, Mapping):
+            ep_val = endpoints_map.get(bot_id)
+            if isinstance(ep_val, str) and ep_val.strip():
+                return True
+
+        prefixes = _BUILTIN_BOT_ENV_PREFIXES.get(bot_id, ())
+        if prefixes:
+            for env_key, env_val in os.environ.items():
+                if any(env_key.startswith(prefix) for prefix in prefixes) and str(env_val).strip():
+                    return True
+        return False
+
     async def restore_persisted_state(self) -> None:
         """冷重启后自动从持久化控制台状态无损恢复静态 MCP 令牌、语音引擎、安全策略与 Bot 配置。"""
         # 0. 若控制台保存过静态 MCP Bearer 令牌，无论 state.json 是否存在均同步注册至验签器
@@ -1533,13 +1616,19 @@ class ConsoleOrchestrator:
         manifests = self.scan_all_manifests()
         custom_bots = self._store.list_custom_bots()
         saved_bots = state.get("bots") or {}
+        enabled_saved_ids: set[str] = set()
+        disabled_saved_ids: set[str] = set()
         if isinstance(saved_bots, Mapping):
             for bot_id, entry in saved_bots.items():
-                if bot_id not in manifests or not isinstance(entry, Mapping):
+                if not isinstance(entry, Mapping):
                     continue
                 enabled = bool(entry.get("enabled", False))
                 if not enabled:
-                    await self.core.router.unload_adapter(bot_id)
+                    disabled_saved_ids.add(str(bot_id))
+                    await self.core.router.unload_adapter(str(bot_id))
+                    continue
+                enabled_saved_ids.add(str(bot_id))
+                if bot_id not in manifests:
                     continue
                 try:
                     manifest, plugin_dir = manifests[bot_id]
@@ -1565,8 +1654,45 @@ class ConsoleOrchestrator:
                     logger.warning("冷重启恢复适配器 %s 失败（已隔离跳过）: %s", bot_id, exc)
             await self.core.router.subscribe_all_events(self.core._on_adapter_outbound_event)
 
-        # 3. 恢复默认主力 Bot、口语点名别名及设备默认 Bot 绑定
+        # 2.5 若控制台已完成初始化且至少有 1 个在控制台启用的智能体已成功加载，
+        # 自动卸载未在控制台启用且未通过环境变量/配置显式声明的空壳内置旧适配器，
+        # 避免旧插件抢占默认路由或被硬件旧 NVS 缓存错误命中。
         routing = state.get("routing") or {}
+        has_active_console_bot = any(
+            bid in self.core.router.loaded_plugins for bid in enabled_saved_ids
+        )
+        if bool(state.get("initialized")) and has_active_console_bot:
+            keep_ids: set[str] = set(enabled_saved_ids)
+            raw_aliases = routing.get("voice_aliases")
+            if isinstance(raw_aliases, Mapping) and raw_aliases:
+                alias_keys = {str(k).strip() for k in raw_aliases if str(k).strip()}
+                default_alias_keys = set(_DEFAULT_VOICE_ALIASES.keys())
+                # 仅当用户显式将语音别名表精简为特定 Bot 子集时保留这些显式引用目标；
+                # 出厂默认全量别名表绝不保活未启用的空壳旧适配器。
+                if alias_keys and not default_alias_keys.issubset(alias_keys):
+                    keep_ids.update(alias_keys - disabled_saved_ids)
+
+            saved_default_ref = routing.get("default_bot_id")
+            if isinstance(saved_default_ref, str) and saved_default_ref.strip():
+                clean_def = saved_default_ref.strip()
+                if clean_def not in disabled_saved_ids:
+                    keep_ids.add(clean_def)
+
+            raw_bindings = routing.get("node_bot_bindings")
+            if isinstance(raw_bindings, Mapping):
+                for _nid, bound_bid in raw_bindings.items():
+                    clean_b = str(bound_bid).strip()
+                    if clean_b and clean_b not in disabled_saved_ids:
+                        keep_ids.add(clean_b)
+
+            for loaded_id in list(self.core.router.loaded_plugins.keys()):
+                if loaded_id in keep_ids:
+                    continue
+                if self._is_builtin_bot_explicitly_configured(loaded_id):
+                    continue
+                await self.core.router.unload_adapter(loaded_id)
+
+        # 3. 恢复默认主力 Bot、口语点名别名及设备权威 Bot 绑定
         saved_default = routing.get("default_bot_id")
         if (
             isinstance(saved_default, str)
@@ -1579,8 +1705,32 @@ class ConsoleOrchestrator:
         node_bindings = routing.get("node_bot_bindings")
         if isinstance(node_bindings, Mapping):
             for nid, bid in node_bindings.items():
-                if str(nid).strip() and str(bid).strip() in self.core.router.loaded_plugins:
-                    self.core.router.bind_node_initial_bot(str(nid).strip(), str(bid).strip())
+                clean_nid = str(nid).strip()
+                clean_bid = str(bid).strip()
+                if clean_nid and clean_bid in self.core.router.loaded_plugins:
+                    self.core.router.set_authoritative_node_binding(clean_nid, clean_bid)
+
+        # 4. 恢复公网隧道态：固定令牌隧道自动尝试拉起；遗留失效临时域名立即清理防误导在线
+        saved_net = state.get("network") or {}
+        if isinstance(saved_net, Mapping):
+            net_mode = str(saved_net.get("mode") or "lan").strip().lower()
+            saved_public = str(saved_net.get("public_base_url") or "").strip().rstrip("/")
+            tunnel_running = bool(self._tunnel.get_status().get("running"))
+            if net_mode == "named_tunnel" and self._store.has_tunnel_token() and not tunnel_running:
+                try:
+                    await self.start_public_tunnel(
+                        mode="named_tunnel",
+                        public_base_url=saved_public,
+                        wait_timeout_s=3.0,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "冷启动自动拉起固定公网隧道失败（已隔离）: %s",
+                        mask_secrets(str(exc)),
+                    )
+            elif not tunnel_running and _is_ephemeral_trycloudflare_url(saved_public):
+                self._stale_ephemeral_tunnel_cleared = True
+                self._store.update_network(mode=net_mode, public_base_url="")
 
     def provision_device(
         self,
@@ -1611,7 +1761,7 @@ class ConsoleOrchestrator:
         if default_bot_id and default_bot_id.strip():
             clean_bot = default_bot_id.strip()
             if clean_bot in self.core.router.loaded_plugins:
-                self.core.router.bind_node_initial_bot(resolved_device_id, clean_bot)
+                self.core.router.set_authoritative_node_binding(resolved_device_id, clean_bot)
             self._store.set_node_default_bot(resolved_device_id, clean_bot)
 
         result: dict[str, Any] = {
@@ -1736,8 +1886,9 @@ class ConsoleOrchestrator:
         )
 
         # 2. 网络与公网回调隧道检查
-        net_mode = state["network"].get("mode", "lan")
-        pub_url = str(state["network"].get("public_base_url") or "").strip()
+        tunnel_view = self.get_tunnel_status()
+        net_mode = str(tunnel_view.get("mode") or state["network"].get("mode", "lan"))
+        pub_url = str(tunnel_view.get("public_base_url") or "").strip()
         if net_mode == "lan":
             checks.append(
                 {
@@ -1747,6 +1898,19 @@ class ConsoleOrchestrator:
                     "summary": (
                         f"当前为仅局域网模式（{endpoints['local_base_url']}），"
                         "需要回调的云端 Bot 需开启公网隧道"
+                    ),
+                    "action_tab": "wizard",
+                }
+            )
+        elif net_mode == "quick_tunnel" and not tunnel_view.get("running"):
+            checks.append(
+                {
+                    "id": "network",
+                    "title": "网络与公网回调通道",
+                    "status": "fail",
+                    "summary": (
+                        tunnel_view.get("last_error")
+                        or "临时公网隧道当前未运行，请重新开启或切换为固定域名隧道"
                     ),
                     "action_tab": "wizard",
                 }

@@ -474,3 +474,97 @@ async def test_read_sensors_scalar_normalization_unsupported_and_ledger_failure(
                         core._dispatch_device_invoke = orig_invoke  # type: ignore[method-assign]
     finally:
         await core.shutdown()
+
+
+async def test_botbod_speak_emotion_gesture_schema_passthrough_and_inference(
+    tmp_path: Path,
+) -> None:
+    """验证 botbod_speak 的 emotion/gesture 契约声明、显式透传、别名归一、自动推断及类型拦截。"""
+    contracts = load_mcp_contracts()
+    speak_spec = contracts.tools["botbod_speak"]
+    assert "emotion" in speak_spec.input_schema["properties"]
+    assert "gesture" in speak_spec.input_schema["properties"]
+    assert "emotion" in speak_spec.description and "gesture" in speak_spec.description
+
+    factory = TokenMintFactory(algorithm="HS256")
+    node_id = "node-speak-cue-01"
+    cfg = build_isolated_config(tmp_path, oauth_public_key=factory.verification_key)
+    core = HubCore(cfg)
+    await core.startup()
+    try:
+        await register_virtual_device(core, node_id)
+        mcp_app = create_mcp_app(core)
+        sub_tts = core.subscribe_events(node_id=node_id, event_types=("tts_audio",))
+
+        async with mcp_app.router.lifespan_context(mcp_app):
+            async with open_mcp_asgi_session(mcp_app, factory.mint_token()) as sess:
+                # 1. 显式传入标准 emotion + gesture
+                r1 = await sess.call_tool(
+                    "botbod_speak",
+                    {
+                        "node_id": node_id,
+                        "text": "今晚一起去庆祝吧",
+                        "emotion": "excited",
+                        "gesture": "bounce",
+                    },
+                )
+                assert r1.is_error is False
+                speak_spec.output_validator.validate(r1.structured_content)
+                ev1 = await sub_tts.get()
+                assert ev1.payload["avatar_cue"]["emotion"] == "excited"
+                assert ev1.payload["avatar_cue"]["gesture"] == "bounce"
+                assert ev1.payload["avatar_cue"]["source"] == "explicit"
+
+                # 2. 传入别名 emotion="cheerful" 且省略 gesture -> 归一为 happy + 默认 wave
+                r2 = await sess.call_tool(
+                    "botbod_speak",
+                    {
+                        "node_id": node_id,
+                        "text": "这是一条常规播报",
+                        "emotion": "cheerful",
+                    },
+                )
+                assert r2.is_error is False
+                speak_spec.output_validator.validate(r2.structured_content)
+                ev2 = await sub_tts.get()
+                assert ev2.payload["avatar_cue"]["emotion"] == "happy"
+                assert ev2.payload["avatar_cue"]["gesture"] == "wave"
+                assert ev2.payload["avatar_cue"]["source"] == "explicit"
+
+                # 3. 省略 emotion/gesture -> 中枢自动按语境推断
+                r3 = await sess.call_tool(
+                    "botbod_speak",
+                    {
+                        "node_id": node_id,
+                        "text": "恭喜你，发版全部搞定啦！",
+                    },
+                )
+                assert r3.is_error is False
+                speak_spec.output_validator.validate(r3.structured_content)
+                ev3 = await sub_tts.get()
+                assert ev3.payload["avatar_cue"]["emotion"] == "excited"
+                assert ev3.payload["avatar_cue"]["gesture"] == "celebrate"
+                assert ev3.payload["avatar_cue"]["pace"] == "lively"
+                assert ev3.payload["avatar_cue"]["source"] == "inferred"
+
+                # 4. 非法类型 emotion=123 被 StrictSchemaTool 拒绝
+                r_bad = await sess.call_tool(
+                    "botbod_speak",
+                    {
+                        "node_id": node_id,
+                        "text": "非法类型测试",
+                        "emotion": 123,
+                    },
+                )
+                assert r_bad.is_error is True
+                assert r_bad.structured_content is not None
+                assert r_bad.structured_content["code"] == "POLICY_BLOCKED"
+                contracts.error_validator.validate(r_bad.structured_content)
+
+        sub_tts.close()
+        ledger_raw = cfg.audit_ledger_path.read_text(encoding="utf-8")
+        assert '"emotion": "excited"' in ledger_raw
+        assert '"gesture": "bounce"' in ledger_raw
+        assert core.ledger.verify().passed is True
+    finally:
+        await core.shutdown()

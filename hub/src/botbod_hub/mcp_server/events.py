@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import socket
+import tempfile
 import threading
 import time
 import uuid
@@ -31,6 +32,7 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
@@ -876,7 +878,7 @@ class EventsUnsubscribeParams(RequestParams):
 
 @dataclass
 class McpEventSubscription:
-    """单条活跃的 MCP 2.0 Webhook 事件订阅记录（密钥仅保存在内存，绝不外泄）。"""
+    """单条活跃的 MCP 2.0 Webhook 事件订阅记录（密钥受 0600 受控落盘保护，绝不外泄）。"""
 
     subscription_id: str
     event_name: str
@@ -1211,6 +1213,39 @@ def _serialize_bounded_event_body(
     return json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+def _chmod_secure(path: Path, mode: int) -> None:
+    """尽最大努力将包含 Webhook 签名密钥的目录或文件收紧为仅属主访问权限。"""
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _atomic_write_subscriptions_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """使用同目录临时文件 + 0600 权限 + fsync + 原子替换落盘订阅数据。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _chmod_secure(path.parent, 0o700)
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(serialized)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _chmod_secure(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+        _chmod_secure(path, 0o600)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 class McpEventManager:
     """BotBod MCP 2.0 事件目录、订阅台账与 Standard Webhooks 异步签名投递中枢。"""
 
@@ -1221,10 +1256,14 @@ class McpEventManager:
         config: McpEventsConfig | None = None,
         http_transport: httpx.AsyncBaseTransport | None = None,
         catalog: Sequence[McpEventDefinition] | None = None,
+        persistence_path: Path | str | None = None,
     ) -> None:
         self.core = core
         self.config = config or McpEventsConfig.from_hub_config(core.config)
         self._custom_transport = http_transport
+        self._persistence_path: Path | None = (
+            Path(persistence_path).expanduser() if persistence_path is not None else None
+        )
         self._catalog: tuple[McpEventDefinition, ...] = (
             tuple(catalog) if catalog is not None else DEFAULT_MCP_EVENT_CATALOG
         )
@@ -1245,10 +1284,172 @@ class McpEventManager:
         self._semaphore_loop: asyncio.AbstractEventLoop | None = None
         self._inflight_tasks: set[asyncio.Task[Any]] = set()
 
+        # 若配置了受控持久化路径，冷启动时自动加载尚未过期的有效订阅
+        self._load_persisted_subscriptions()
+
         # 附着到 HubCore 实时事件流（仅只读观察，零干扰南向网关与主对话链路）
         self._event_bus_cb_id: str | None = None
         self._attached: bool = False
         self._attach_core_sources()
+
+    @property
+    def persistence_path(self) -> Path | None:
+        return self._persistence_path
+
+    def _serialize_subscriptions_locked(self) -> dict[str, Any]:
+        entries: list[dict[str, Any]] = []
+        for sub in self._subscriptions.values():
+            entries.append(
+                {
+                    "subscription_id": sub.subscription_id,
+                    "event_name": sub.event_name,
+                    "arguments": dict(sub.arguments),
+                    "url": sub.url,
+                    "secret": sub.secret,
+                    "principal_key": sub.principal_key,
+                    "bot_id": sub.bot_id,
+                    "created_at_ms": int(sub.created_at_ms),
+                    "expires_at_ms": int(sub.expires_at_ms),
+                    "refresh_before_ms": int(sub.refresh_before_ms),
+                }
+            )
+        return {
+            "schema_version": 1,
+            "updated_at_ms": int(time.time() * 1000),
+            "subscriptions": entries,
+        }
+
+    def _persist_subscriptions_locked(self) -> None:
+        """在锁内将当前订阅台账原子落盘至 0600 文件（绝不在日志中输出 secret 明文）。"""
+        path = self._persistence_path
+        if path is None:
+            return
+        payload = self._serialize_subscriptions_locked()
+        try:
+            _atomic_write_subscriptions_json(path, payload)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "持久化 MCP 事件订阅失败（已隔离不影响内存态）: %s",
+                mask_secrets(str(exc)),
+            )
+
+    def _load_persisted_subscriptions(self) -> None:
+        """冷启动时从持久化文件安全恢复未过期订阅，自动跳过过期或损坏条目。"""
+        path = self._persistence_path
+        if path is None or not path.is_file():
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "读取持久化 MCP 事件订阅文件失败，已跳过恢复: %s",
+                mask_secrets(str(exc)),
+            )
+            return
+        if not isinstance(raw, Mapping):
+            return
+        items = raw.get("subscriptions")
+        if not isinstance(items, list):
+            return
+
+        now_ms = int(time.time() * 1000)
+        restored: dict[str, McpEventSubscription] = {}
+        principal_counts: dict[str, int] = {}
+        skipped_any = False
+
+        for entry in items:
+            if not isinstance(entry, Mapping):
+                skipped_any = True
+                continue
+            try:
+                sid = str(entry.get("subscription_id") or "").strip()
+                event_name = str(entry.get("event_name") or "").strip()
+                raw_args = entry.get("arguments")
+                raw_url = str(entry.get("url") or "").strip()
+                raw_secret = str(entry.get("secret") or "").strip()
+                principal_key = str(entry.get("principal_key") or "").strip()
+                raw_bot = entry.get("bot_id")
+                bot_id = (
+                    str(raw_bot).strip()
+                    if isinstance(raw_bot, str) and raw_bot.strip()
+                    else None
+                )
+                created_at = entry.get("created_at_ms")
+                expires_at = entry.get("expires_at_ms")
+                refresh_before = entry.get("refresh_before_ms")
+
+                if (
+                    not sid
+                    or not event_name
+                    or not principal_key
+                    or not isinstance(raw_args, Mapping)
+                    or isinstance(created_at, bool)
+                    or not isinstance(created_at, int)
+                    or isinstance(expires_at, bool)
+                    or not isinstance(expires_at, int)
+                    or isinstance(refresh_before, bool)
+                    or not isinstance(refresh_before, int)
+                ):
+                    skipped_any = True
+                    continue
+
+                if expires_at <= now_ms:
+                    skipped_any = True
+                    continue
+
+                event_def = self._catalog_map.get(event_name)
+                if event_def is None:
+                    skipped_any = True
+                    continue
+
+                args_dict = dict(raw_args)
+                if find_forbidden_mic_key(args_dict) is not None:
+                    skipped_any = True
+                    continue
+                if not event_def.input_validator.is_valid(args_dict):
+                    skipped_any = True
+                    continue
+
+                clean_url = validate_webhook_url(
+                    raw_url,
+                    allow_insecure_http=self.config.allow_insecure_http,
+                    allow_private_urls=self.config.allow_private_webhook_urls,
+                    allowed_hosts=self.config.allowed_webhook_hosts,
+                )
+                parse_webhook_secret(raw_secret)
+
+                if len(restored) >= self.config.max_total_subscriptions:
+                    skipped_any = True
+                    break
+                cur_p_cnt = principal_counts.get(principal_key, 0)
+                if cur_p_cnt >= self.config.max_subscriptions_per_principal:
+                    skipped_any = True
+                    continue
+
+                restored[sid] = McpEventSubscription(
+                    subscription_id=sid,
+                    event_name=event_name,
+                    arguments=args_dict,
+                    url=clean_url,
+                    secret=raw_secret,
+                    principal_key=principal_key,
+                    bot_id=bot_id,
+                    created_at_ms=created_at,
+                    expires_at_ms=expires_at,
+                    refresh_before_ms=refresh_before,
+                )
+                principal_counts[principal_key] = cur_p_cnt + 1
+            except Exception:  # noqa: BLE001
+                skipped_any = True
+                continue
+
+        with self._lock:
+            self._subscriptions.update(restored)
+            if skipped_any:
+                self._persist_subscriptions_locked()
+
+        if restored:
+            logger.info("已从持久化存储恢复 %d 条有效 MCP 事件订阅", len(restored))
 
     def _attach_core_sources(self) -> None:
         with self._lock:
@@ -1357,8 +1558,11 @@ class McpEventManager:
         expired_ids = [
             sid for sid, sub in self._subscriptions.items() if sub.is_expired(cur)
         ]
+        if not expired_ids:
+            return
         for sid in expired_ids:
             self._subscriptions.pop(sid, None)
+        self._persist_subscriptions_locked()
 
     def _record_audit(
         self,
@@ -1650,6 +1854,7 @@ class McpEventManager:
                 )
                 self._subscriptions[sub_id] = active_sub
 
+            self._persist_subscriptions_locked()
             current_cursor = _format_cursor(self._seq, epoch=self._epoch)
             if requested_cursor_seq is not None:
                 if requested_cursor_epoch is not None and requested_cursor_epoch != self._epoch:
@@ -1770,6 +1975,7 @@ class McpEventManager:
                     INVALID_PARAMS,
                     "events/unsubscribe 必须提供 subscriptionId 或 name 参数",
                 )
+            self._persist_subscriptions_locked()
 
         self._record_audit(
             command="events/unsubscribe",
@@ -1785,6 +1991,36 @@ class McpEventManager:
             "subscriptionId": sid,
             "unsubscribed": True,
         }
+
+    def has_active_subscription(
+        self,
+        *,
+        bot_id: str | None = None,
+        event_name: str | None = "hardware.voice_message",
+        node_id: str | None = None,
+    ) -> bool:
+        """只读查询是否存在匹配的未过期 MCP 2.0 活跃事件订阅。"""
+        clean_bot = bot_id.strip() if isinstance(bot_id, str) and bot_id.strip() else None
+        clean_node = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
+        with self._lock:
+            if self._closed:
+                return False
+            self._purge_expired_locked()
+            for sub in self._subscriptions.values():
+                if event_name and sub.event_name != event_name:
+                    continue
+                if clean_bot is not None and sub.bot_id != clean_bot:
+                    continue
+                arg_node = sub.arguments.get("node_id")
+                if (
+                    clean_node is not None
+                    and isinstance(arg_node, str)
+                    and arg_node.strip()
+                    and arg_node.strip() != clean_node
+                ):
+                    continue
+                return True
+            return False
 
     def list_subscriptions_summary(self, *, bot_id: str | None = None) -> list[dict[str, Any]]:
         """返回脱敏的活跃订阅摘要列表（供观测、诊断与控制台展示，绝不含 secret）。"""
@@ -2221,9 +2457,11 @@ class McpEventManager:
                         return
 
                     if status == 410:
-                        # 接收端明确回报 410 Gone：自动清理失效订阅，杜绝无意义重发
+                        # 接收端明确回报 410 Gone：自动清理失效订阅并同步持久化，杜绝无意义重发
                         with self._lock:
-                            self._subscriptions.pop(sub.subscription_id, None)
+                            removed_sub = self._subscriptions.pop(sub.subscription_id, None)
+                            if removed_sub is not None:
+                                self._persist_subscriptions_locked()
                         logger.info(
                             "MCP Webhook 回调返回 410 Gone，已自动注销订阅 %s",
                             sub.subscription_id,
@@ -2391,14 +2629,20 @@ def get_or_create_mcp_event_manager(
     *,
     config: McpEventsConfig | None = None,
     http_transport: httpx.AsyncBaseTransport | None = None,
+    persistence_path: Path | str | None = None,
 ) -> McpEventManager:
     """获取或惰性创建挂载在 HubCore 上的唯一 McpEventManager 实例（复用且幂等）。"""
     existing = getattr(core, "mcp_events", None)
     if isinstance(existing, McpEventManager) and not existing.closed:
-        if config is None and http_transport is None:
+        if config is None and http_transport is None and persistence_path is None:
             return existing
         existing._detach_core_sources()
-    manager = McpEventManager(core, config=config, http_transport=http_transport)
+    manager = McpEventManager(
+        core,
+        config=config,
+        http_transport=http_transport,
+        persistence_path=persistence_path,
+    )
     core.mcp_events = manager
     return manager
 

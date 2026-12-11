@@ -458,7 +458,15 @@ def register_physical_tools(mcp_server: MCPServer, core: HubCore) -> None:
         urgency: str = "normal",
         volume_pct: int = 70,
         voice_id: str | None = None,
+        emotion: str | None = None,
+        gesture: str | None = None,
     ) -> CallToolResult:
+        """向物理终端下发语音播报与语境微表情动作。
+
+        鼓励依据回复语境主动传入 emotion（neutral/happy/excited/curious/thinking/shy/surprised/
+        alert/comfort）与 gesture（none/wave/celebrate/curious/stretch/bounce/pet/startle/
+        ponder/blink）；留空时中枢会根据播报文本与紧急度自动推断贴合的表情动作。
+        """
         del context
         bot_id = _current_bot_id()
         resolved_node = _resolve_optional_node_id(core, node_id, bot_id)
@@ -476,6 +484,8 @@ def register_physical_tools(mcp_server: MCPServer, core: HubCore) -> None:
                 urgency=urgency,
                 volume_pct=volume_pct,
                 voice_id=voice_id,
+                emotion=emotion,
+                gesture=gesture,
                 user_request=matched_msg.text if matched_msg else None,
             )
             spoken_node = str(res["node_id"])

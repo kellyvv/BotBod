@@ -1726,3 +1726,379 @@ async def test_downlink_real_mp3_decodes_via_ffmpeg_even_with_stub_tts(
     finally:
         await core.shutdown()
 
+
+@pytest.mark.asyncio
+async def test_downlink_avatar_cue_ordering_dedup_and_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 avatar.cue 先于音频帧下发、多片 MP3 仅发一次、中断不空发及信封强校验。"""
+    from botbod_hub.gateways.bbp_lite.models import build_bbp_envelope
+    from botbod_hub.media import providers as media_providers
+
+    # 1. 合法与非法 avatar.cue 信封校验
+    valid_cue_env = build_bbp_envelope(
+        "avatar.cue",
+        {
+            "emotion": "happy",
+            "gesture": "wave",
+            "intensity": 0.72,
+            "pace": "normal",
+            "source": "explicit",
+        },
+        seq=1,
+    )
+    assert validate_bbp_envelope(valid_cue_env)["type"] == "avatar.cue"
+
+    with pytest.raises(BbpProtocolError):
+        build_bbp_envelope(
+            "avatar.cue",
+            {"emotion": "invalid_mood", "gesture": "wave"},
+            seq=2,
+        )
+
+    core = _make_hub_core(tmp_path)
+    await core.startup()
+    try:
+        timeline: list[tuple[str, Any]] = []
+        seq_counter = 0
+
+        def _next_seq() -> int:
+            nonlocal seq_counter
+            val = seq_counter
+            seq_counter += 1
+            return val
+
+        async def _send_json(data: dict[str, Any]) -> None:
+            timeline.append(("json", data))
+
+        async def _send_bytes(raw: bytes) -> None:
+            timeline.append(("bytes", raw))
+
+        async def _on_registered(_node_id: str) -> None:
+            return None
+
+        translator = BbpLiteTranslator(
+            core=core,
+            auth_device_id="node-cue-01",
+            send_json=_send_json,
+            send_bytes=_send_bytes,
+            next_seq=_next_seq,
+            on_registered=_on_registered,
+        )
+        await translator.handle_inbound_envelope(
+            _build_env("device.manifest", _manifest_payload("node-cue-01"))
+        )
+
+        # 2. 单包 mcp_speak 带 avatar_cue：avatar.cue 必须先于音频二进制帧发出
+        timeline.clear()
+        pcm_short = _synth_pcm16le(duration_ms=60, sample_rate=16000)
+        await translator.handle_outbound_event(
+            HubEvent(
+                event_type="tts_audio",
+                node_id="node-cue-01",
+                bot_id="grok-bot",
+                payload={
+                    "mime_type": "audio/pcm",
+                    "chunk_b64": base64.b64encode(pcm_short).decode("ascii"),
+                    "final": True,
+                    "message_id": "spk-cue-1",
+                    "text": "你好，欢迎回来！",
+                    "source": "mcp_speak",
+                    "avatar_cue": {
+                        "emotion": "happy",
+                        "gesture": "wave",
+                        "intensity": 0.72,
+                        "pace": "normal",
+                        "source": "explicit",
+                    },
+                },
+            )
+        )
+        cue_indices = [
+            idx
+            for idx, (kind, item) in enumerate(timeline)
+            if kind == "json" and item["type"] == "avatar.cue"
+        ]
+        byte_indices = [idx for idx, (kind, _item) in enumerate(timeline) if kind == "bytes"]
+        assert len(cue_indices) == 1
+        assert byte_indices and cue_indices[0] < byte_indices[0]
+        cue_frame = timeline[cue_indices[0]][1]
+        validate_bbp_envelope(cue_frame)
+        assert cue_frame["payload"]["emotion"] == "happy"
+        assert cue_frame["payload"]["gesture"] == "wave"
+
+        # 3. 多片 MP3 播报流：缓存期间绝不重复发，合并出帧前仅发 1 条 avatar.cue
+        async def _fake_decode_ffmpeg(
+            raw_audio: bytes,
+            *,
+            input_format: str = "mp3",
+            sample_rate_hz: int = 16000,
+            channels: int = 1,
+        ) -> bytes:
+            del raw_audio, input_format, sample_rate_hz, channels
+            return pcm_short
+
+        monkeypatch.setattr(media_providers, "find_ffmpeg_binary", lambda: "/usr/bin/ffmpeg")
+        monkeypatch.setattr(media_providers, "decode_audio_with_ffmpeg", _fake_decode_ffmpeg)
+
+        timeline.clear()
+        mp3_p1 = b"ID3\x04\x00\x00\x00\x00\x00\x00" + (b"\xaa" * 512)
+        mp3_p2 = b"\xbb" * 512
+        mp3_p3 = b"\xcc" * 512
+        for idx, (piece, is_fin) in enumerate(((mp3_p1, False), (mp3_p2, False), (mp3_p3, True))):
+            await translator.handle_outbound_event(
+                HubEvent(
+                    event_type="tts_audio",
+                    node_id="node-cue-01",
+                    bot_id="grok-bot",
+                    payload={
+                        "mime_type": "audio/mpeg",
+                        "chunk_b64": base64.b64encode(piece).decode("ascii"),
+                        "final": is_fin,
+                        "message_id": "mp3-cue-stream-1",
+                        "text": "恭喜发版成功了！",
+                        "avatar_cue": {
+                            "emotion": "excited",
+                            "gesture": "celebrate",
+                            "intensity": 0.92,
+                            "pace": "lively",
+                            "source": "inferred",
+                        },
+                    },
+                )
+            )
+            if idx < 2:
+                assert timeline == [], "MP3 非尾包缓存期间不得提前或重复下发 avatar.cue"
+
+        mp3_cues = [
+            (idx, item)
+            for idx, (kind, item) in enumerate(timeline)
+            if kind == "json" and item["type"] == "avatar.cue"
+        ]
+        mp3_bytes = [idx for idx, (kind, _item) in enumerate(timeline) if kind == "bytes"]
+        assert len(mp3_cues) == 1
+        assert mp3_bytes and mp3_cues[0][0] < mp3_bytes[0]
+        assert mp3_cues[0][1]["payload"]["emotion"] == "excited"
+        assert mp3_cues[0][1]["payload"]["gesture"] == "celebrate"
+
+        # 4. 多片 MP3 缓存期间收到 interrupted=True 不得发出作废 avatar.cue
+        timeline.clear()
+        await translator.handle_outbound_event(
+            HubEvent(
+                event_type="tts_audio",
+                node_id="node-cue-01",
+                bot_id="grok-bot",
+                payload={
+                    "mime_type": "audio/mpeg",
+                    "chunk_b64": base64.b64encode(mp3_p1).decode("ascii"),
+                    "final": False,
+                    "message_id": "mp3-cue-interrupted",
+                    "text": "这段将被打断",
+                },
+            )
+        )
+        await translator.handle_outbound_event(
+            HubEvent(
+                event_type="tts_audio",
+                node_id="node-cue-01",
+                bot_id="grok-bot",
+                payload={"interrupted": True, "message_id": "mp3-cue-interrupted"},
+            )
+        )
+        assert timeline == []
+    finally:
+        await core.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_downlink_pcm_60ms_slicing_and_streaming_pacing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 60 ms PCM 切片字节数、帧头参数、前 6 片预缓冲零等待及环境变量节拍控制。"""
+    import botbod_hub.gateways.bbp_lite.translator as translator_mod
+
+    core = _make_hub_core(tmp_path)
+    await core.startup()
+    try:
+        sent_bytes: list[bytes] = []
+        seq_counter = 0
+
+        def _next_seq() -> int:
+            nonlocal seq_counter
+            val = seq_counter
+            seq_counter += 1
+            return val
+
+        async def _send_json(_data: dict[str, Any]) -> None:
+            return None
+
+        async def _send_bytes(raw: bytes) -> None:
+            sent_bytes.append(raw)
+
+        async def _on_registered(_node_id: str) -> None:
+            return None
+
+        translator = BbpLiteTranslator(
+            core=core,
+            auth_device_id="node-pcm60-16k",
+            send_json=_send_json,
+            send_bytes=_send_bytes,
+            next_seq=_next_seq,
+            on_registered=_on_registered,
+        )
+        await translator.handle_inbound_envelope(
+            _build_env(
+                "device.manifest",
+                _manifest_payload("node-pcm60-16k", sample_rates=(16000,)),
+            )
+        )
+
+        # 监听 asyncio.sleep 记录节拍调用（不实际阻塞）
+        sleep_calls: list[float] = []
+
+        async def _fake_sleep(delay: float) -> None:
+            sleep_calls.append(delay)
+
+        monkeypatch.setattr(translator_mod.asyncio, "sleep", _fake_sleep)
+        monkeypatch.delenv("BOTBOD_BBP_DOWNLINK_PACING_MS", raising=False)
+
+        # 1. 16 kHz 单声道 600 ms（19200 字节）-> 10 片 × 1920 字节，frame_ms=60
+        #    前 6 片零等待预缓冲，第 7..10 片（4 次）按默认 36 ms 节拍休眠
+        pcm_600ms_16k = _synth_pcm16le(duration_ms=600, sample_rate=16000)
+        assert len(pcm_600ms_16k) == 19200
+        await translator.handle_outbound_event(
+            HubEvent(
+                event_type="tts_audio",
+                node_id="node-pcm60-16k",
+                bot_id="grok-bot",
+                payload={
+                    "mime_type": "audio/pcm",
+                    "chunk_b64": base64.b64encode(pcm_600ms_16k).decode("ascii"),
+                    "final": True,
+                    "message_id": "pcm16k-600ms",
+                    "engine_id": "edge-tts",
+                },
+            )
+        )
+        assert len(sent_bytes) == 10
+        parsed_frames = [parse_bbp_audio_frame(raw) for raw in sent_bytes]
+        for idx, frame in enumerate(parsed_frames):
+            assert frame.header.codec == "pcm16le"
+            assert frame.header.sample_rate_hz == 16000
+            assert frame.header.channels == 1
+            assert frame.header.frame_ms == 60
+            assert len(frame.payload) == 1920
+            assert frame.header.flags.end_of_stream is (idx == 9)
+        assert [f.header.timestamp_ms for f in parsed_frames] == [idx * 60 for idx in range(10)]
+        assert b"".join(f.payload for f in parsed_frames) == pcm_600ms_16k
+        assert len(sleep_calls) == 4
+        assert all(math.isclose(val, 0.036, rel_tol=1e-6) for val in sleep_calls)
+
+        # 2. 环境变量 BOTBOD_BBP_DOWNLINK_PACING_MS=0 -> 零等待
+        sent_bytes.clear()
+        sleep_calls.clear()
+        monkeypatch.setenv("BOTBOD_BBP_DOWNLINK_PACING_MS", "0")
+        await translator.handle_outbound_event(
+            HubEvent(
+                event_type="tts_audio",
+                node_id="node-pcm60-16k",
+                bot_id="grok-bot",
+                payload={
+                    "mime_type": "audio/pcm",
+                    "chunk_b64": base64.b64encode(pcm_600ms_16k).decode("ascii"),
+                    "final": True,
+                    "message_id": "pcm16k-zero-pace",
+                    "engine_id": "edge-tts",
+                },
+            )
+        )
+        assert len(sent_bytes) == 10
+        assert sleep_calls == []
+
+        # 3. stub 合成或短于 8 片自动零延迟（即使未设置环境变量）
+        monkeypatch.delenv("BOTBOD_BBP_DOWNLINK_PACING_MS", raising=False)
+        sleep_calls.clear()
+        await translator.handle_outbound_event(
+            HubEvent(
+                event_type="tts_audio",
+                node_id="node-pcm60-16k",
+                bot_id="grok-bot",
+                payload={
+                    "mime_type": "audio/pcm",
+                    "chunk_b64": base64.b64encode(pcm_600ms_16k).decode("ascii"),
+                    "final": True,
+                    "message_id": "pcm16k-stub",
+                    "engine_id": "deterministic-local",
+                },
+            )
+        )
+        assert sleep_calls == []
+
+        # 短于 8 片（4 片 240 ms）自动零延迟
+        pcm_240ms_16k = _synth_pcm16le(duration_ms=240, sample_rate=16000)
+        sent_bytes.clear()
+        sleep_calls.clear()
+        await translator.handle_outbound_event(
+            HubEvent(
+                event_type="tts_audio",
+                node_id="node-pcm60-16k",
+                bot_id="grok-bot",
+                payload={
+                    "mime_type": "audio/pcm",
+                    "chunk_b64": base64.b64encode(pcm_240ms_16k).decode("ascii"),
+                    "final": True,
+                    "message_id": "pcm16k-short",
+                    "engine_id": "edge-tts",
+                },
+            )
+        )
+        assert len(sent_bytes) == 4
+        assert sleep_calls == []
+
+        # 4. 24 kHz 单声道 240 ms（11520 字节）-> 4 片 × 2880 字节，frame_ms=60
+        sent_bytes_24k: list[bytes] = []
+
+        async def _send_bytes_24k(raw: bytes) -> None:
+            sent_bytes_24k.append(raw)
+
+        translator_24k = BbpLiteTranslator(
+            core=core,
+            auth_device_id="node-pcm60-24k",
+            send_json=_send_json,
+            send_bytes=_send_bytes_24k,
+            next_seq=_next_seq,
+            on_registered=_on_registered,
+        )
+        await translator_24k.handle_inbound_envelope(
+            _build_env(
+                "device.manifest",
+                _manifest_payload("node-pcm60-24k", sample_rates=(24000,)),
+            )
+        )
+        pcm_240ms_24k = _synth_pcm16le(duration_ms=240, sample_rate=24000)
+        assert len(pcm_240ms_24k) == 11520
+        await translator_24k.handle_outbound_event(
+            HubEvent(
+                event_type="tts_audio",
+                node_id="node-pcm60-24k",
+                bot_id="grok-bot",
+                payload={
+                    "mime_type": "audio/pcm",
+                    "chunk_b64": base64.b64encode(pcm_240ms_24k).decode("ascii"),
+                    "final": True,
+                    "message_id": "pcm24k-240ms",
+                    "engine_id": "edge-tts",
+                },
+            )
+        )
+        assert len(sent_bytes_24k) == 4
+        for raw in sent_bytes_24k:
+            frame = parse_bbp_audio_frame(raw)
+            assert frame.header.sample_rate_hz == 24000
+            assert frame.header.frame_ms == 60
+            assert len(frame.payload) == 2880
+    finally:
+        await core.shutdown()
+

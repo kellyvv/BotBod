@@ -291,12 +291,12 @@ static void ui_and_input_task(void *arg) {
                                              ? (btn_opt == 0 ? "Approved via Button" : "Denied via Button")
                                              : (btn_opt == 0 ? "按键允许执行" : "按键拒绝执行"));
                 }
-                /* 点按上方 PWR 键（250 ms 防抖）：
+                /* 点按上方 PWR 键（200 ms 防抖）：
                  * - 非主页子界面（含录音笔记卡、设置、智能体、快捷面板、历史对话、滑动确认条与 80 MHz 弹窗）：
                  *   无论是否正在录音，一律先安全终止录音（若在录）再逐层返回上一页/主页，绝不后台偷开录音；
                  * - 主页：点按一下持续开启监听，再按一下关闭并提交给中枢。 */
                 if ((filtered & BOTBOD_BTN_TALK_PRESS) &&
-                    (last_talk_toggle_ms == 0ULL || (t_ms - last_talk_toggle_ms) >= 250ULL)) {
+                    (last_talk_toggle_ms == 0ULL || (t_ms - last_talk_toggle_ms) >= 200ULL)) {
                     last_talk_toggle_ms = t_ms;
                     if (!botbod_ui_menu_is_main_page()) {
                         if (talking) {
@@ -371,6 +371,17 @@ static void ui_and_input_task(void *arg) {
 
         /* 3. 持续监听实时采音上传；I2S 读取本身阻塞 20 ms，严禁再附加 15 ms 延时造成 45% 语音丢帧 */
         if (talking) {
+            if ((t_ms - talk_start_ms) >= 60000ULL) {
+                talking = false;
+                atomic_store(&s_talking, false);
+                botbod_net_end_voice_turn();
+                if (!botbod_ui_has_approval()) {
+                    botbod_app_set_mood(botbod_net_is_ws_connected() ? 2u : 0u);
+                }
+                ESP_LOGW(TAG, "单轮持续监听已达 60s 安全上限，自动关闭并提交 (frames=%u, peak=%d)",
+                         (unsigned)talk_frames, (int)talk_peak_abs);
+                continue;
+            }
             botbod_app_poke_activity();
             int n = botbod_board_audio_read(pcm_chunk, 320u);
             if (n > 0) {
@@ -380,9 +391,12 @@ static void ui_and_input_task(void *arg) {
                 }
                 talk_frames++;
                 botbod_net_push_voice_pcm(pcm_chunk, (size_t)n, false);
+                taskYIELD();
+            } else {
+                /* 麦克风异常或暂未就绪时短暂让出 CPU，避免空转饿死其他任务且始终保持按键可立即关闭 */
+                vTaskDelay(pdMS_TO_TICKS(10));
             }
             sound_warmup_cnt = 0u;
-            taskYIELD();
             continue;
         } else if (!botbod_board_is_display_asleep() &&
                    !botbod_app_get_dnd() &&
@@ -482,7 +496,7 @@ void app_main(void) {
         botbod_ui_menu_init(s_canvas_buf, bi->screen_w, bi->screen_h);
     }
 
-    BaseType_t ui_ok = xTaskCreate(ui_and_input_task, "bb_input", 4096, NULL, 4, &s_input_task);
+    BaseType_t ui_ok = xTaskCreate(ui_and_input_task, "bb_input", 5120, NULL, 4, &s_input_task);
     if (ui_ok != pdPASS) {
         ESP_LOGE(TAG, "创建 bb_input 硬件交互任务失败！");
     }

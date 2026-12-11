@@ -865,6 +865,13 @@ int main(void) {
 
     /* 2. 16 槽位活体精灵全行为统计与防重复检验 */
     uint32_t mask16 = (1u << 16) - 1u;
+    /* 冷启首次眨眼与首次破待机同样须严格位于克制区间内（[3.2, 7.2]s 与 [22, 45]s） */
+    for (uint32_t s = 1u; s <= 64u; ++s) {
+        botbod_life_director_t d0;
+        botbod_life_director_init(&d0, mask16, false, s * 2654435761u, 10000LL);
+        assert(d0.next_blink_ms >= 13200LL && d0.next_blink_ms <= 17200LL);
+        assert(d0.next_idle_act_ms >= 32000LL && d0.next_idle_act_ms <= 55000LL);
+    }
     botbod_life_director_t d;
     botbod_life_director_init(&d, mask16, false, 0x13579BDFu, 0LL);
     assert(botbod_life_director_is_enhanced(&d));
@@ -872,42 +879,131 @@ int main(void) {
     int64_t t = 0LL;
     uint16_t prev_idle_act = BOTBOD_DIRECTOR_NONE;
     int64_t prev_blink_t = -1LL;
-    int64_t min_blink_gap = 999999LL;
-    int64_t max_blink_gap = 0LL;
+    int64_t prev_act_end_t = -100000LL;
+    int64_t min_norm_blink_gap = 999999LL;
+    int64_t max_norm_blink_gap = 0LL;
     int64_t double_blink_gaps = 0;
+    uint32_t norm_blink_cnt = 0u;
+    int64_t norm_blink_sum = 0LL;
+    int64_t min_act_gap = 999999LL;
+    int64_t max_act_gap = 0LL;
+    uint32_t measured_act_gaps = 0u;
 
-    for (int step = 0; step < 3000; ++step) {
+    /* 仿真 8000 步（约 27 分钟连续静置），充分验证克制长留白节律与多样性 */
+    for (int step = 0; step < 8000; ++step) {
         t += 200LL;
         uint16_t next = botbod_life_director_on_idle_boundary(&d, t, true);
         if (next == BOTBOD_BBDV_CLIP_IDLE_BLINK) {
+            bool after_act_blink = (prev_act_end_t >= 0LL) && (t - prev_act_end_t <= 1400LL);
             if (prev_blink_t >= 0LL) {
                 int64_t gap = t - prev_blink_t;
                 if (gap <= 600LL) {
                     double_blink_gaps++;
-                } else {
-                    if (gap < min_blink_gap) min_blink_gap = gap;
-                    if (gap > max_blink_gap) max_blink_gap = gap;
+                } else if (!after_act_blink) {
+                    if (gap < min_norm_blink_gap) min_norm_blink_gap = gap;
+                    if (gap > max_norm_blink_gap) max_norm_blink_gap = gap;
+                    norm_blink_sum += gap;
+                    norm_blink_cnt++;
                 }
             }
             t += 400LL; /* 模拟 24 帧眨眼时长 */
             botbod_life_director_on_clip_finished(&d, next, t);
             prev_blink_t = t;
         } else if (next != BOTBOD_BBDV_CLIP_IDLE) {
+            /* 纯静置绝不自动触发欢呼（milestone_level_up）或摸头撒娇 */
+            assert(next != BOTBOD_BBDV_CLIP_CELEBRATE);
+            assert(next != BOTBOD_BBDV_CLIP_TOUCH_PET);
             /* 相邻两次破待机动作绝不连续重复 */
             assert(next != prev_idle_act);
+            if (prev_act_end_t >= 0LL) {
+                int64_t agap = t - prev_act_end_t;
+                if (agap < min_act_gap) min_act_gap = agap;
+                if (agap > max_act_gap) max_act_gap = agap;
+                measured_act_gaps++;
+            }
             prev_idle_act = next;
             t += 1800LL;
             botbod_life_director_on_clip_finished(&d, next, t);
+            prev_act_end_t = t;
         }
     }
-    assert(d.total_blinks >= 40u);
-    assert(d.double_blinks >= 3u && double_blink_gaps >= 3);
-    assert(max_blink_gap - min_blink_gap >= 1500LL); /* 证明间隔非固定，存在真实泊松分布跨度 */
-    assert(d.idle_act_count >= 25u);
+    assert(d.total_blinks >= 120u);
+    assert(d.double_blinks >= 5u && double_blink_gaps >= 5);
+    /* 双连眨占比须符合克制 ~12%（允许统计波动 5%..21%，严防回退至 24% 高频连眨） */
+    uint32_t single_blinks = d.total_blinks - d.double_blinks;
+    assert(d.double_blinks * 100u >= single_blinks * 5u);
+    assert(d.double_blinks * 100u <= single_blinks * 21u);
+    /* 疏朗自然眨眼间隔须位于 3.2~7.2s 区间（含 200ms 步长与动作抢拍余量） */
+    assert(norm_blink_cnt >= 100u);
+    assert(min_norm_blink_gap >= 3200LL);
+    assert(max_norm_blink_gap - min_norm_blink_gap >= 2500LL);
+    int64_t avg_blink_ms = norm_blink_sum / (int64_t)norm_blink_cnt;
+    assert(avg_blink_ms >= 4400LL && avg_blink_ms <= 6200LL);
+    /* 长留白常规破待机动作间隔须位于 22~45s 区间 */
+    assert(d.idle_act_count >= 35u && measured_act_gaps >= 30u);
+    assert(min_act_gap >= 22000LL);
+    assert(max_act_gap >= 36000LL && max_act_gap <= 47000LL);
+    assert(d.clip_play_counts[BOTBOD_BBDV_CLIP_CELEBRATE] == 0u);
     /* 4 种破待机小动作（7..10）必须全部出现 */
     for (uint16_t cid = BOTBOD_BBDV_CLIP_IDLE_WAVE; cid <= BOTBOD_BBDV_CLIP_IDLE_BOUNCE; ++cid) {
-        assert(d.clip_play_counts[cid] >= 2u);
+        assert(d.clip_play_counts[cid] >= 3u);
     }
+
+    /* 2B. 刚互动后的活跃余韵期破待机间隔验证（12~22s） */
+    int64_t min_fresh_gap = 999999LL, max_fresh_gap = 0LL;
+    for (int trial = 0; trial < 120; ++trial) {
+        botbod_life_director_t df;
+        botbod_life_director_init(&df, mask16, false, (uint32_t)(trial * 97 + 19), 10000LL);
+        assert(botbod_life_director_on_pet(&df, false, 11000LL, &out));
+        botbod_life_director_on_clip_finished(&df, out, 12800LL);
+        int64_t gap = df.next_idle_act_ms - 12800LL;
+        assert(gap >= 12000LL && gap <= 22000LL);
+        if (gap < min_fresh_gap) min_fresh_gap = gap;
+        if (gap > max_fresh_gap) max_fresh_gap = gap;
+    }
+    assert(min_fresh_gap <= 14500LL && max_fresh_gap >= 19500LL);
+
+    /* 2C. 8 剪辑变装包（如 french_mime：0..6 + 11，缺 7..10）静置绝不无故欢呼或幽灵摸头，
+     * 专注慢呼吸 + 自然眨眼；主动摸头与 4 连摸彩蛋照常触发 */
+    uint32_t mask8_outfit = 0x7Fu | (1u << BOTBOD_BBDV_CLIP_TOUCH_PET);
+    botbod_life_director_t d8;
+    botbod_life_director_init(&d8, mask8_outfit, false, 0xCAFEBABEu, 0LL);
+    assert(botbod_life_director_is_enhanced(&d8));
+    int64_t t8 = 0LL;
+    for (int step = 0; step < 2000; ++step) {
+        t8 += 200LL;
+        uint16_t n8 = botbod_life_director_on_idle_boundary(&d8, t8, true);
+        assert(n8 == BOTBOD_BBDV_CLIP_IDLE || n8 == BOTBOD_BBDV_CLIP_IDLE_BLINK);
+        if (n8 == BOTBOD_BBDV_CLIP_IDLE_BLINK) {
+            t8 += 350LL;
+            botbod_life_director_on_clip_finished(&d8, n8, t8);
+        }
+    }
+    assert(d8.total_blinks >= 40u);
+    assert(d8.idle_act_count == 0u);
+    assert(d8.clip_play_counts[BOTBOD_BBDV_CLIP_CELEBRATE] == 0u);
+    /* 8 剪辑变装包摸头 1~3 次触发撒娇，4 连摸照常触发欢呼彩蛋，互动完退回静置仍不无故欢呼 */
+    assert(botbod_life_director_on_pet(&d8, false, t8 + 100LL, &out) &&
+           out == BOTBOD_BBDV_CLIP_TOUCH_PET);
+    assert(botbod_life_director_on_pet(&d8, true, t8 + 700LL, &out) &&
+           out == BOTBOD_BBDV_CLIP_TOUCH_PET);
+    assert(botbod_life_director_on_pet(&d8, false, t8 + 1300LL, &out) &&
+           out == BOTBOD_BBDV_CLIP_TOUCH_PET);
+    assert(botbod_life_director_on_pet(&d8, false, t8 + 1900LL, &out) &&
+           out == BOTBOD_BBDV_CLIP_CELEBRATE);
+    botbod_life_director_on_clip_finished(&d8, out, t8 + 3700LL);
+    int64_t t8_after = t8 + 3700LL;
+    for (int step = 0; step < 400; ++step) {
+        t8_after += 200LL;
+        uint16_t n8 = botbod_life_director_on_idle_boundary(&d8, t8_after, true);
+        assert(n8 == BOTBOD_BBDV_CLIP_IDLE || n8 == BOTBOD_BBDV_CLIP_IDLE_BLINK);
+        if (n8 == BOTBOD_BBDV_CLIP_IDLE_BLINK) {
+            t8_after += 350LL;
+            botbod_life_director_on_clip_finished(&d8, n8, t8_after);
+        }
+    }
+    assert(d8.idle_act_count == 0u);
+    assert(d8.clip_play_counts[BOTBOD_BBDV_CLIP_CELEBRATE] == 1u); /* 仅 4 连摸彩蛋那 1 次 */
 
     /* 3. 空闲时长动态权重验证：长空闲（>60s）伸懒腰(9)出现率显著高于刚活跃期（<15s） */
     uint32_t stretch_short = 0u, stretch_long = 0u;
@@ -1041,9 +1137,181 @@ int main(void) {
     assert(botbod_life_director_force_clip(&p, BOTBOD_BBDV_CLIP_WORK_COFFEE, wt));
     assert(botbod_life_director_override_is_work_sub(&p));
 
-    printf("PASS: life director C11 tests (blinks=%u dbl=%u acts=%u "
-           "coffee=%u ponder=%u st_s=%u st_l=%u)\n",
-           (unsigned)d.total_blinks, (unsigned)d.double_blinks, (unsigned)d.idle_act_count,
+    /* 7. 默认待机「清晰实体呼吸 + 枢纽静息留白」步进调度器（botbod_idle_pacer）全规格与边界回归：
+     * 覆盖 65/97 帧无缝、60 帧普通循环、210 帧长素材、30fps 包与空指针防御 */
+    const uint32_t cases_fc[3] = {65u, 97u, 60u};
+    const bool cases_sl[3] = {true, true, false};
+    const uint32_t cases_steps[3] = {64u, 96u, 60u};
+    for (int ci = 0; ci < 3; ++ci) {
+        botbod_idle_pacer_t pc;
+        botbod_idle_pacer_init(&pc, cases_fc[ci], cases_sl[ci], 60u);
+        assert(pc.active);
+        assert(pc.cycle_steps == cases_steps[ci]);
+        assert(pc.target_cycle_ticks == 216u);
+        assert(pc.hold_ticks == 216u - cases_steps[ci]);
+        assert(pc.cycle_ms >= 3400u && pc.cycle_ms <= 3800u);
+        assert(pc.hold_ms >= 1900u && pc.hold_ms <= 2700u);
+        assert(botbod_idle_pacer_in_hub_hold(&pc));
+        assert(!botbod_idle_pacer_in_mid_blend(&pc));
+        assert(botbod_idle_pacer_current_w32(&pc) == 32u);
+
+        /* 复位进入完整一圈并连续跑 3 完整圈：每圈精准留白 + 实体呼吸 = 216 拍，
+         * 全程纯净单槽 w=32 零重影 */
+        botbod_idle_pacer_reset_cycle(&pc);
+        for (int cyc = 0; cyc < 3; ++cyc) {
+            uint32_t hold_cnt = 0u;
+            uint32_t breath_cnt = 0u;
+            for (uint32_t tk = 0u; tk < 216u; ++tk) {
+                uint8_t w = 0u;
+                bool adv = botbod_idle_pacer_next_tick(&pc, &w);
+                assert(w == 32u);
+                assert(botbod_idle_pacer_current_w32(&pc) == 32u);
+                assert(!botbod_idle_pacer_in_mid_blend(&pc));
+                if (!adv) {
+                    assert(botbod_idle_pacer_in_hub_hold(&pc));
+                    hold_cnt++;
+                } else {
+                    assert(!botbod_idle_pacer_in_hub_hold(&pc));
+                    breath_cnt++;
+                }
+            }
+            assert(hold_cnt == pc.hold_ticks);
+            assert(breath_cnt == cases_steps[ci]);
+            botbod_idle_pacer_enter_hub_hold(&pc);
+            assert(botbod_idle_pacer_in_hub_hold(&pc));
+        }
+    }
+
+    /* 原生已 >= 3.4s 的长待机素材（210 帧无缝循环 @ 60fps = 3.48s）自动原速直出不做额外留白 */
+    botbod_idle_pacer_t pc_long;
+    botbod_idle_pacer_init(&pc_long, 210u, true, 60u);
+    assert(!pc_long.active && pc_long.hold_ticks == 0u);
+    uint8_t w_long = 0u;
+    assert(botbod_idle_pacer_next_tick(&pc_long, &w_long) && w_long == 32u);
+    assert(!botbod_idle_pacer_in_hub_hold(&pc_long));
+    assert(!botbod_idle_pacer_in_mid_blend(&pc_long));
+
+    /* 30 FPS 老包（45 帧普通循环 = 1.5s）在 3.60s 周期内分配 63 拍留白 + 45 拍原速起伏 = 108 拍 */
+    botbod_idle_pacer_t pc30;
+    botbod_idle_pacer_init(&pc30, 45u, false, 30u);
+    botbod_idle_pacer_reset_cycle(&pc30);
+    assert(pc30.active && pc30.target_cycle_ticks == 108u &&
+           pc30.hold_ticks == 63u && pc30.cycle_ms == 3600u);
+    uint32_t adv30 = 0u;
+    for (uint32_t tk = 0u; tk < 108u; ++tk) {
+        uint8_t w30 = 0u;
+        if (botbod_idle_pacer_next_tick(&pc30, &w30)) {
+            adv30++;
+        }
+        assert(w30 == 32u);
+    }
+    assert(adv30 == 45u && !botbod_idle_pacer_in_mid_blend(&pc30));
+
+    /* 同步回退路径原速步进与空指针/零帧边界防御 */
+    assert(botbod_idle_pacer_step_interval_ms(65u, true, 60u) == 16u);
+    assert(botbod_idle_pacer_step_interval_ms(97u, true, 60u) == 16u);
+    assert(botbod_idle_pacer_step_interval_ms(45u, false, 30u) == 33u);
+    botbod_idle_pacer_init(NULL, 65u, true, 60u);
+    botbod_idle_pacer_reset_cycle(NULL);
+    botbod_idle_pacer_enter_hub_hold(NULL);
+    uint8_t w_null = 0u;
+    assert(botbod_idle_pacer_next_tick(NULL, &w_null) && w_null == 32u);
+    assert(!botbod_idle_pacer_in_hub_hold(NULL));
+    assert(!botbod_idle_pacer_in_mid_blend(NULL));
+    assert(botbod_idle_pacer_current_w32(NULL) == 32u);
+    botbod_idle_pacer_t pc_zero;
+    botbod_idle_pacer_init(&pc_zero, 0u, true, 0u);
+    assert(!pc_zero.active && botbod_idle_pacer_next_tick(&pc_zero, &w_null) && w_null == 32u);
+
+    /* 8. 语境反应导演（botbod_life_director_on_speech_cue）：
+     * 16 剪辑全命中 + 8 剪辑法式默剧装优雅降级 */
+    assert(botbod_life_director_parse_emotion("Happy") == BOTBOD_EMO_HAPPY);
+    assert(botbod_life_director_parse_emotion("urgent") == BOTBOD_EMO_ALERT);
+    assert(botbod_life_director_parse_gesture("Celebrate") == BOTBOD_GEST_CELEBRATE);
+    assert(botbod_life_director_parse_pace("lively") == BOTBOD_PACE_LIVELY);
+
+    botbod_life_director_t dc16;
+    botbod_life_director_init(&dc16, mask16, false, 1234u, 1000LL);
+    assert(!botbod_life_director_on_speech_cue(&dc16, BOTBOD_EMO_NEUTRAL, BOTBOD_GEST_NONE,
+                                               BOTBOD_PACE_CALM, 2000LL, &out));
+    assert(botbod_life_director_on_speech_cue(&dc16, BOTBOD_EMO_HAPPY, BOTBOD_GEST_NONE,
+                                              BOTBOD_PACE_LIVELY, 2600LL, &out) &&
+           out == BOTBOD_BBDV_CLIP_IDLE_WAVE);
+    assert(botbod_life_director_override_is_speech_cue(&dc16));
+    /* 进入 SPEAKING 态必须保留刚排入的语境起手覆盖，不能被立刻抹掉 */
+    botbod_life_director_on_base_state(&dc16, BOTBOD_BBDV_CLIP_SPEAKING, 2650LL);
+    assert(botbod_life_director_peek_override(&dc16) == BOTBOD_BBDV_CLIP_IDLE_WAVE);
+    /* 400ms 防抖期内不重复覆盖 */
+    assert(!botbod_life_director_on_speech_cue(&dc16, BOTBOD_EMO_EXCITED, BOTBOD_GEST_CELEBRATE,
+                                               BOTBOD_PACE_LIVELY, 2800LL, &out));
+    /* 播完 1 圈收尾复位 */
+    botbod_life_director_on_clip_finished(&dc16, BOTBOD_BBDV_CLIP_IDLE_WAVE, 3600LL);
+    assert(!botbod_life_director_override_is_speech_cue(&dc16));
+    assert(botbod_life_director_peek_override(&dc16) == BOTBOD_DIRECTOR_NONE);
+    /* 用户主动抢话 WAKING 必须立即清掉语境覆盖 */
+    assert(botbod_life_director_on_speech_cue(&dc16, BOTBOD_EMO_CURIOUS, BOTBOD_GEST_NONE,
+                                              BOTBOD_PACE_NORMAL, 4500LL, &out) &&
+           out == BOTBOD_BBDV_CLIP_IDLE_CURIOUS);
+    botbod_life_director_on_base_state(&dc16, BOTBOD_BBDV_CLIP_WAKING, 4550LL);
+    assert(botbod_life_director_peek_override(&dc16) == BOTBOD_DIRECTOR_NONE);
+
+    /* 8 剪辑法式默剧装降级：
+     * happy->touch_pet(11), excited->celebrate(5), alert->waking(1), thinking->working(2) */
+    botbod_life_director_t dc8;
+    botbod_life_director_init(&dc8, mask8_outfit, false, 5678u, 1000LL);
+    assert(botbod_life_director_on_speech_cue(&dc8, BOTBOD_EMO_HAPPY, BOTBOD_GEST_NONE,
+                                              BOTBOD_PACE_LIVELY, 2000LL, &out) &&
+           out == BOTBOD_BBDV_CLIP_TOUCH_PET);
+    botbod_life_director_on_clip_finished(&dc8, out, 3000LL);
+    assert(botbod_life_director_on_speech_cue(&dc8, BOTBOD_EMO_EXCITED, BOTBOD_GEST_NONE,
+                                              BOTBOD_PACE_LIVELY, 3500LL, &out) &&
+           out == BOTBOD_BBDV_CLIP_CELEBRATE);
+    botbod_life_director_on_clip_finished(&dc8, out, 4500LL);
+    assert(botbod_life_director_on_speech_cue(&dc8, BOTBOD_EMO_ALERT, BOTBOD_GEST_NONE,
+                                              BOTBOD_PACE_NORMAL, 5000LL, &out) &&
+           out == BOTBOD_BBDV_CLIP_WAKING);
+    botbod_life_director_on_clip_finished(&dc8, out, 6000LL);
+    assert(botbod_life_director_on_speech_cue(&dc8, BOTBOD_EMO_THINKING, BOTBOD_GEST_NONE,
+                                              BOTBOD_PACE_CALM, 6500LL, &out) &&
+           out == BOTBOD_BBDV_CLIP_WORKING);
+
+    /* 9. 说话态声画包络同步节拍器（botbod_speak_pacer）：从容降速、静音停稳枢纽帧、轻韵律限幅 */
+    botbod_speak_pacer_t sp;
+    botbod_speak_pacer_init(&sp, BOTBOD_PACE_CALM);
+    /* 未开播静音在枢纽帧稳停不推进 */
+    for (int i = 0; i < 30; ++i) {
+        assert(!botbod_speak_pacer_next_tick(&sp, 17u, 0.0f, false, true));
+        assert(botbod_speak_pacer_get_voice_offset_q8(&sp) == 0);
+    }
+    /* 有声播报 2 秒（120 拍 @ 17ms）：CALM 档位应推进约 48~68 帧（告别 120 帧 60 FPS 狂抽） */
+    uint32_t calm_steps = 0u;
+    int max_off_abs = 0;
+    for (int i = 0; i < 120; ++i) {
+        if (botbod_speak_pacer_next_tick(&sp, 17u, 0.45f, true, false)) {
+            calm_steps++;
+        }
+        int oy = botbod_speak_pacer_get_voice_offset_q8(&sp);
+        int ao = (oy < 0) ? -oy : oy;
+        if (ao > max_off_abs) max_off_abs = ao;
+    }
+    assert(calm_steps >= 42u && calm_steps <= 72u);
+    assert(max_off_abs > 20 && max_off_abs <= 384);
+    /* 句间换气静音超过 180ms：回到枢纽帧后必须停稳 */
+    for (int i = 0; i < 20; ++i) {
+        (void)botbod_speak_pacer_next_tick(&sp, 17u, 0.01f, true, true);
+    }
+    assert(!botbod_speak_pacer_next_tick(&sp, 17u, 0.01f, true, true));
+    assert(sp.holding_at_hub);
+    /* 一圈结束插入短呼吸停顿 */
+    botbod_speak_pacer_set_pace(&sp, BOTBOD_PACE_LIVELY);
+    botbod_speak_pacer_on_loop_end(&sp);
+    assert(sp.loop_pause_ms > 0u);
+    assert(!botbod_speak_pacer_next_tick(&sp, 17u, 0.25f, true, true));
+
+    printf("PASS: life director C11 tests (blinks=%u dbl=%u avg_blink=%lldms acts=%u "
+           "act_gap=[%lld,%lld]ms coffee=%u ponder=%u st_s=%u st_l=%u)\n",
+           (unsigned)d.total_blinks, (unsigned)d.double_blinks, (long long)avg_blink_ms,
+           (unsigned)d.idle_act_count, (long long)min_act_gap, (long long)max_act_gap,
            (unsigned)coffee_n, (unsigned)ponder_n, (unsigned)stretch_short, (unsigned)stretch_long);
     return 0;
 }
@@ -1149,15 +1417,32 @@ def test_botbod_zh_font_gb2312_and_list_alignment_regression() -> None:
 
 
 def test_smooth_transitions_and_xfade_architecture() -> None:
-    """动作切态 15 帧 S 曲线叠化、主页平滑位移插值、全操作进出动画与零暴力硬切回归检查。"""
+    """星形枢纽零虚影实体快收、清晰留白呼吸、极短兜底叠化与跨核并发防线回归检查。"""
     import re
 
     avatar_src = (ESP32_DIR / "main" / "botbod_bbhd_jpeg.c").read_text(encoding="utf-8")
     m_frames = re.search(r"#define\s+BOTBOD_XFADE_FRAMES\s+(\d+)u?", avatar_src)
     assert m_frames is not None, "缺少双槽硬件叠化帧数定义"
     xfade_frames = int(m_frames.group(1))
-    assert 14 <= xfade_frames <= 16, (
-        f"双槽硬件叠化帧数应为 14~16 帧平滑 S 曲线，实测 {xfade_frames}"
+    assert 4 <= xfade_frames <= 8, (
+        f"兜底双槽硬件叠化帧数须收紧至 4~8 帧防长重影虚影，实测 {xfade_frames}"
+    )
+    assert "bbdv_is_star_hub_pack(" in avatar_src, "必须自动识别星形枢纽包走零虚影实体衔接"
+    assert "bbdv_clip_is_idle_hub_aligned(" in avatar_src, "主干枢纽剪辑须全量免叠化零虚影直切"
+    assert "s_bbdv_hub_return_active" in avatar_src, (
+        "中段常规切态须经实体枢纽收势回 F_0 而非半透明鬼影叠化"
+    )
+    assert "s_bbdv_prefetch_skip_fidx" in avatar_src, (
+        "MMU 零拷贝区实体快收须支持 2x 步进并在末 8 帧缓停落地"
+    )
+    assert "merge_avatar_rect(out_rect, &r_skip)" in avatar_src, (
+        "2x 实体快收须合并两帧脏区包围盒防局部残影"
+    )
+    assert "bbdv_decode_idle_interp_slot(" not in avatar_src, (
+        "禁止对高对比度待机剪辑做双槽帧间半透明像素混合，杜绝黑白条纹重影"
+    )
+    assert "botbod_idle_pacer_enter_hub_hold(" in avatar_src, (
+        "默认待机须采用清晰实体呼吸 + F_0 枢纽静息留白模式"
     )
     assert "resume_xfade_kf" in avatar_src, "必须保留叠化中途关键帧重同步上下文防 1 帧硬跳"
     assert "bbdv_bake_xfade_into_old_slot" in avatar_src, (
@@ -1166,14 +1451,19 @@ def test_smooth_transitions_and_xfade_architecture() -> None:
     assert "((pf_xfade_old_slot >= 0 && pf_xfade_w32 < 32u) || (pf_off_y_q8 == 0))" in avatar_src, (
         "Core 0 use_fence 必须与 Core 1 beam_chase 对齐，消除双槽叠化单缓冲跨核写穿竞态"
     )
-    assert "rel >= prev_clip->loop_start_rel" in avatar_src, (
-        "working 起势前半段切回待机须直接 15 帧叠化回归，避免空演 1 秒多 Intro+Outro"
-    )
     assert "uint8_t dec_slot =" in avatar_src, "阶段 2B 解码须避开冻结旧槽防止双槽混色污染"
+    assert "botbod_idle_pacer_next_tick(" in avatar_src, "默认待机必须启用枢纽留白步进调度器"
+    assert "if (spins >= 220000u)" in avatar_src, (
+        "display_flash_yield_hook 须统一延展护航至尾条落袋，"
+        "杜绝非叠化禁窗帧 2.4ms 强闯冻结 Flash Cache"
+    )
+    assert "atomic_store_explicit(&s_disp_reading_buf[acquired_blend_idx], true" in avatar_src, (
+        "acquire_latest_frame_blend_q8 交出双槽帧后须在唤醒 Core 0 前立即登记读占用，封死写穿竞态"
+    )
     assert (
         "if (s_pending_outfit_xfade && s_worker_bufs[0] != NULL && s_worker_bufs[1] != NULL)"
         in avatar_src
-    ), "换装热重载首帧须直接触发 15 帧双槽叠化，严禁受 can_xfade 阻断导致 1 帧硬闪穿帮"
+    ), "换装热重载首帧须直接触发双槽叠化，严禁受 can_xfade 阻断导致 1 帧硬闪穿帮"
     # 验证 !is_kf && !seq_ok 路径绝不暴力清零 s_xfade_active
     m_seq_guard = re.search(r"if\s*\(!is_kf\s*&&\s*!seq_ok\)\s*\{(.*?)\}", avatar_src, re.S)
     assert m_seq_guard is not None
@@ -1195,6 +1485,9 @@ def test_smooth_transitions_and_xfade_architecture() -> None:
     )
     assert "if (!has_xfade && s_fctx.dma_inflight && y1 < req_y1)" in disp_src, (
         "双槽叠化帧期间必须禁开条带间隙 Flash 窗以压平 expr 撕裂"
+    )
+    assert "if (!wardrobe_active && !tap_fx_active)" in disp_src, (
+        "点击星芒叠层期间须禁开条带间隙 Flash 窗，防止非 MMU 分块读盘与星芒撞车引发撕裂"
     )
     assert "void botbod_disp_set_home_sub_opa(uint8_t opa)" in disp_src
     assert "void botbod_disp_set_home_reply_chrome_opa(uint8_t opa)" in disp_src
@@ -1399,3 +1692,67 @@ int main(void) {
     assert comp.returncode == 0, f"编译 botbod_wardrobe.c 失败:\n{comp.stdout}\n{comp.stderr}"
     run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
     assert run.returncode == 0, f"运行 botbod_wardrobe 主机测试失败:\n{run.stdout}\n{run.stderr}"
+
+
+def test_voice_toggle_deadlock_and_button_isr_guardrails() -> None:
+    """严防 WebSocket 发送双向锁序死锁，并确认微雪实体按键启用硬件中断锁存与录音保护。"""
+    net_src = (ESP32_DIR / "main" / "botbod_net_bbp.c").read_text(encoding="utf-8")
+    board_src = (ESP32_DIR / "main" / "board_waveshare_s3_175c.c").read_text(encoding="utf-8")
+    app_src = (ESP32_DIR / "main" / "app_main.c").read_text(encoding="utf-8")
+
+    # 1. 所有 WebSocket 阻塞发送必须通过锁外封装提交，
+    # 并通过 PSRAM 异步发包队列解耦按键与 TCP 超时（避免 40ms 误杀连接）
+    assert net_src.count("esp_websocket_client_send_text(") == 1, (
+        "文本发送须统一收口至锁外 ws_tx_commit_text"
+    )
+    assert net_src.count("esp_websocket_client_send_bin(") == 1, (
+        "音频发送须统一收口至锁外 ws_voice_frame_send_detached"
+    )
+    assert "BOTBOD_WS_SEND_AUDIO_TIMEOUT_MS 4000u" in net_src
+    assert "BOTBOD_VOICE_TX_BATCH_FRAMES    3u" in net_src
+    assert "voice_tx_task" in net_src and "voice_tx_enqueue(" in net_src
+    assert "try_handle_error_frame(" in net_src and "show_hub_error_to_user(" in net_src
+    assert "is_full_summary" in net_src
+    assert "static atomic_bool s_voice_turn_reset_pending" in net_src
+    assert "static void stop_ws_safe(void)" in net_src
+
+    # 2. ws_event_handler 的错误与断连分支严禁调用 net_tx_lock()，杜绝与 client->lock 反向死锁
+    ev_start = net_src.index("case WEBSOCKET_EVENT_ERROR:")
+    ev_end = net_src.index("case WEBSOCKET_EVENT_DATA:", ev_start)
+    ev_err_disc_block = net_src[ev_start:ev_end]
+    assert "net_tx_lock()" not in ev_err_disc_block, "WS 错误/断连回调禁止争抢 s_net_tx_mutex"
+    assert "s_voice_turn_reset_pending" in ev_err_disc_block
+
+    # 3. 微雪 1.75C 双实体按键启用硬件边沿中断锁存，防录音期间短按漏边沿
+    assert "GPIO_INTR_POSEDGE" in board_src and "GPIO_INTR_NEGEDGE" in board_src
+    assert "pwr_btn_isr_handler" in board_src and "boot_btn_isr_handler" in board_src
+    assert "atomic_exchange_explicit(&s_isr_talk_press" in board_src
+
+    # 4. 录音循环具备 60 秒自动兜底与异常让出保护，确保按物理键随时可关
+    assert "60000ULL" in app_src
+    assert "vTaskDelay(pdMS_TO_TICKS(10))" in app_src
+
+
+def test_downlink_audio_ring_and_speech_sync_guardrails() -> None:
+    """守卫下行 128KB PSRAM 异步防抖播报环形缓冲、语境指令解析与声画包络同步节拍器。"""
+    net_src = (ESP32_DIR / "main" / "botbod_net_bbp.c").read_text(encoding="utf-8")
+    avatar_src = (ESP32_DIR / "main" / "botbod_bbhd_jpeg.c").read_text(encoding="utf-8")
+
+    # 1. 下行音频不得在 WebSocket 回调里直写 I2S 阻塞收网，
+    # 必须经 128KB 环形缓冲 + 160ms 预缓冲 + bb_audio_play 任务
+    assert "BOTBOD_AUDIO_RX_RING_SAMPLES    65536u" in net_src
+    assert "BOTBOD_AUDIO_RX_PREBUF_SAMPLES  2560u" in net_src
+    assert "audio_play_task" in net_src and '"bb_audio_play"' in net_src
+    assert "audio_rx_enqueue_pcm(" in net_src
+    assert "botbod_net_stop_audio_playback(" in net_src
+    assert "try_handle_avatar_cue_frame(" in net_src
+    assert "!botbod_net_is_audio_rx_playing()" in net_src
+
+    # 2. 3D 渲染与活体导演必须真正消费音量包络、语境起手指令与播报期总线礼让
+    assert "botbod_avatar_on_speech_cue(" in avatar_src
+    assert "botbod_speak_pacer_next_tick(" in avatar_src
+    assert "botbod_board_get_audio_level()" in avatar_src
+    assert "botbod_net_is_audio_rx_playing()" in avatar_src
+    assert "botbod_life_director_override_is_speech_cue(" in avatar_src
+
+

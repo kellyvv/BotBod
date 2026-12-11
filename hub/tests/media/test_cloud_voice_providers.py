@@ -32,7 +32,7 @@ def _sample_pcm_24k() -> bytes:
 
 @pytest.mark.asyncio
 async def test_gemini_single_key_stt_and_tts_latest_models() -> None:
-    """验证 Google Gemini 单 Key 驱动 gemini-3.5-transcribe 与 gemini-3.8-flash-lite-tts。"""
+    """验证 Google Gemini 单 Key 驱动 gemini-transcribe-1 与 gemini-3.8-flash-tts。"""
     seen: list[dict[str, Any]] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
@@ -47,7 +47,7 @@ async def test_gemini_single_key_stt_and_tts_latest_models() -> None:
         assert request.headers.get("x-goog-api-key") == "test-gemini-single-key"
         assert "key=" not in str(request.url)
 
-        if "gemini-3.5-transcribe:generateContent" in str(request.url):
+        if "gemini-transcribe-1:generateContent" in str(request.url):
             parts = body["contents"][0]["parts"]
             inline = parts[1]["inlineData"]
             assert inline["mimeType"] == "audio/wav"
@@ -61,7 +61,7 @@ async def test_gemini_single_key_stt_and_tts_latest_models() -> None:
                 },
             )
 
-        if "gemini-3.8-flash-lite-tts:generateContent" in str(request.url):
+        if "gemini-3.8-flash-tts:generateContent" in str(request.url):
             gen_cfg = body["generationConfig"]
             assert gen_cfg["responseModalities"] == ["AUDIO"]
             voice_cfg = gen_cfg["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]

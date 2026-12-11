@@ -669,3 +669,214 @@ async def test_bidirectional_mcp_single_speak_cross_bot_isolation_and_required_f
             assert own_inbox.json()["count"] == 1
             assert own_inbox.json()["messages"][0]["text"] == "Claude 私密语音内容"
 
+
+async def test_bidirectional_mcp_offline_listener_emits_clear_notice_and_preserves_queue(
+    tmp_path: Path,
+) -> None:
+    """验证双向 MCP 无订阅且无在线等待者时，仍正常入箱并向硬件发人话提示且解除思考态。"""
+    import asyncio
+    import base64
+
+    from botbod_hub.core.models import (
+        DispatchTaskStatus,
+        TerminalState,
+        TurnRequest,
+    )
+    from botbod_hub.gateways.bbp_lite.translator import BbpLiteTranslator
+    from botbod_hub.mcp_server.events import EventsSubscribeParams, WebhookDeliveryInput
+
+    app, _cfg = _create_test_app(tmp_path)
+    async with app.router.lifespan_context(app):
+        core = app.state.core
+        orch = app.state.console_handle.orchestrator
+
+        await orch.create_custom_bot(
+            bot_id="openai-dots-mcp",
+            recipe_id="openai-dots-mcp",
+            display_name="OpenAI Dots (MCP)",
+            enabled=True,
+            make_default=True,
+            raw_config={"client_kind": "openai_dots"},
+        )
+        await core.register_device(
+            DeviceRegistrationInput(
+                node_id="esp32-dots-offline-01",
+                display_name="微雪桌面圆屏",
+                protocol=DeviceProtocol.BBP_LITE,
+                platform="esp32s3",
+                device_family="desktop_companion",
+                model_id="waveshare-s3-175c",
+                firmware_version="0.2.0",
+                active_bot_id="openai-dots-mcp",
+            )
+        )
+
+        # 1. 无 MCP Events 订阅且无 wait_for_voice / SSE 等待者
+        assert core.has_active_mcp_listener("openai-dots-mcp") is False
+
+        sent_frames: list[dict[str, Any]] = []
+        seq_box = [0]
+
+        def _next_seq() -> int:
+            seq_box[0] += 1
+            return seq_box[0]
+
+        async def _send_json(frame: dict[str, Any]) -> None:
+            sent_frames.append(frame)
+
+        async def _send_bytes(_b: bytes) -> None:
+            return None
+
+        async def _on_reg(_nid: str) -> None:
+            return None
+
+        translator = BbpLiteTranslator(
+            core=core,
+            auth_device_id="esp32-dots-offline-01",
+            send_json=_send_json,
+            send_bytes=_send_bytes,
+            next_seq=_next_seq,
+            on_registered=_on_reg,
+        )
+        translator.node_id = "esp32-dots-offline-01"
+
+        sub_ev = core.event_bus.subscribe(node_id="esp32-dots-offline-01")
+        try:
+            # 直接验证驱动 dispatch_turn 返回 QUEUED 且正常入箱
+            drv_ack = await core.router.dispatch_turn(
+                TurnContext(
+                    turn_id="t-offline-direct",
+                    node_id="esp32-dots-offline-01",
+                    bot_id="openai-dots-mcp",
+                    session_id="sess-dots-off",
+                    modality=TurnModality.TEXT,
+                    text="帮我查下今天提醒",
+                )
+            )
+            assert drv_ack.accepted is True
+            assert drv_ack.status == DispatchTaskStatus.QUEUED
+
+            # 语音必须已正常写入收件箱，外部重连后仍可读取
+            queued_msgs = core.voice_inbox.list_messages(bot_id="openai-dots-mcp", unread_only=True)
+            assert len(queued_msgs) == 1
+            assert queued_msgs[0]["text"] == "帮我查下今天提醒"
+
+            # 收集总线事件并通过 BbpLiteTranslator 投影为微雪帧
+            bus_evs = []
+            while sub_ev.qsize > 0:
+                ev = sub_ev.get_nowait()
+                bus_evs.append(ev)
+                await translator._project_outbound_event(ev)
+
+            cards = [e for e in bus_evs if e.event_type == "assistant_card"]
+            assert len(cards) == 1
+            assert "暂未连线" in cards[0].payload["body"]
+            assert "Dots" in cards[0].payload["body"]
+
+            # 硬件会收到 ui.card（解除思考态并显示清晰人话提示）与 ui.state(idle)
+            ui_cards = [f for f in sent_frames if f.get("type") == "ui.card"]
+            ui_states = [f for f in sent_frames if f.get("type") == "ui.state"]
+            assert len(ui_cards) == 1
+            assert "暂未连线" in ui_cards[0]["payload"]["body"]
+            assert any(f["payload"].get("state") == "idle" for f in ui_states)
+
+            # 端到端通过 HubCore.submit_turn 验证状态机不会卡死在 THINKING，而是恢复到 IDLE
+            turn_ack = await core.submit_turn(
+                TurnRequest(
+                    turn_id="t-offline-submit",
+                    node_id="esp32-dots-offline-01",
+                    bot_id="openai-dots-mcp",
+                    modality=TurnModality.TEXT,
+                    text="第二句离线语音",
+                )
+            )
+            assert turn_ack.accepted is True
+            assert (
+                core.state_machine.get_state("esp32-dots-offline-01", "openai-dots-mcp")
+                == TerminalState.IDLE
+            )
+            # 清空队列准备下一阶段断言
+            while sub_ev.qsize > 0:
+                sub_ev.get_nowait()
+
+            # 2. 当存在在线 wait_for_message 监听者时，不发离线提示，保持正常思考态
+            # 先把前面两条未读消息标记为已确认，使 wait_for_message 进入阻塞等待
+            core.voice_inbox.list_messages(
+                bot_id="openai-dots-mcp", unread_only=True, mark_acked=True
+            )
+            waiter_task = asyncio.create_task(
+                core.voice_inbox.wait_for_message(
+                    bot_id="openai-dots-mcp",
+                    timeout_s=3.0,
+                    mark_acked=True,
+                )
+            )
+            await asyncio.sleep(0.05)
+            assert core.has_active_mcp_listener("openai-dots-mcp") is True
+
+            ack_online = await core.router.dispatch_turn(
+                TurnContext(
+                    turn_id="t-online-waiter",
+                    node_id="esp32-dots-offline-01",
+                    bot_id="openai-dots-mcp",
+                    session_id="sess-dots-on",
+                    modality=TurnModality.TEXT,
+                    text="在线等待时说话",
+                )
+            )
+            assert ack_online.status == DispatchTaskStatus.QUEUED
+            waited_msg = await asyncio.wait_for(waiter_task, timeout=2.0)
+            assert waited_msg is not None
+            assert waited_msg["text"] == "在线等待时说话"
+
+            online_evs = []
+            while sub_ev.qsize > 0:
+                online_evs.append(sub_ev.get_nowait())
+            assert not any(e.event_type == "assistant_card" for e in online_evs)
+            assert any(
+                e.event_type == "agent_status" and e.payload.get("state") == "thinking"
+                for e in online_evs
+            )
+
+            # 3. 当存在活跃 MCP 2.0 Events 订阅时，同样视为在线且不发离线提示
+            from mcp.server.auth.provider import AccessToken
+
+            fake_tok = AccessToken(
+                token="t",
+                client_id="dots-client",
+                scopes=["physical:read"],
+                subject="openai-dots-mcp",
+            )
+            whsec = "whsec_" + base64.b64encode(b"dots-active-sub-secret-key-0001").decode("ascii")
+            sub_res = await core.mcp_events.subscribe(
+                EventsSubscribeParams(
+                    name="hardware.voice_message",
+                    arguments={},
+                    delivery=WebhookDeliveryInput(
+                        mode="webhook",
+                        url="https://dots.online.example/events",
+                        secret=whsec,
+                    ),
+                ),
+                access_token=fake_tok,
+            )
+            assert sub_res["status"] == "active"
+            assert core.has_active_mcp_listener("openai-dots-mcp") is True
+            await core.router.dispatch_turn(
+                TurnContext(
+                    turn_id="t-online-sub",
+                    node_id="esp32-dots-offline-01",
+                    bot_id="openai-dots-mcp",
+                    session_id="sess-dots-sub",
+                    modality=TurnModality.TEXT,
+                    text="有活跃订阅时说话",
+                )
+            )
+            sub_evs = []
+            while sub_ev.qsize > 0:
+                sub_evs.append(sub_ev.get_nowait())
+            assert not any(e.event_type == "assistant_card" for e in sub_evs)
+        finally:
+            sub_ev.close()
+
+

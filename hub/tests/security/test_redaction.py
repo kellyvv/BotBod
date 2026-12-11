@@ -470,3 +470,66 @@ def test_redact_value_and_leak_detector_cover_data_base64_and_credentials_json()
     assert redacted["credentials_json"] == "***"
     assert contains_unredacted_secret(redacted) == (False, None)
 
+
+def test_redacting_log_filter_preserves_uvicorn_access_5_tuple_and_formats_cleanly() -> None:
+    """验证 uvicorn.access 5 元组日志保留模板与非字符串类型、逐项脱敏且 AccessFormatter 零报错。"""
+    from uvicorn.logging import AccessFormatter
+
+    filt = RedactingLogFilter()
+    record = logging.LogRecord(
+        name="uvicorn.access",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg='%s - "%s %s HTTP/%s" %d',
+        args=(
+            "127.0.0.1:54321",
+            "GET",
+            "/v1/items?token=bbdt_secret_9988&api_key=sk-testSecretKey9999",
+            "1.1",
+            200,
+        ),
+        exc_info=None,
+    )
+
+    # 连续经过两次过滤（模拟同时挂载于 logger 与 handler）仍须保持幂等且保留 5 元组结构
+    assert filt.filter(record) is True
+    assert filt.filter(record) is True
+    assert record.msg == '%s - "%s %s HTTP/%s" %d'
+    assert isinstance(record.args, tuple)
+    assert len(record.args) == 5
+    assert isinstance(record.args[4], int)
+    assert record.args[4] == 200
+    assert "bbdt_secret_9988" not in record.args[2]
+    assert "sk-testSecretKey9999" not in record.args[2]
+    assert "***" in record.args[2]
+
+    # 真实交由 uvicorn AccessFormatter 解包 5 元组渲染，绝不得抛出 ValueError
+    formatter = AccessFormatter(
+        fmt='%(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s',
+        use_colors=False,
+    )
+    rendered = formatter.format(record)
+    assert "127.0.0.1:54321" in rendered
+    assert "GET /v1/items?" in rendered
+    assert "200" in rendered
+    assert "bbdt_secret_9988" not in rendered
+    assert "sk-testSecretKey9999" not in rendered
+    assert contains_unredacted_secret(rendered) == (False, None)
+
+    # 普通非 uvicorn.access 日志保持既有拼接脱敏并清空 args 的行为不变
+    normal = logging.LogRecord(
+        name="botbod_hub.test",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=2,
+        msg="普通请求 %s %s %s %s %d",
+        args=("a", "b", "Bearer bbdt_normal_secret_1", "d", 200),
+        exc_info=None,
+    )
+    assert filt.filter(normal) is True
+    assert normal.args == ()
+    assert "bbdt_normal_secret_1" not in normal.getMessage()
+    assert "***" in normal.getMessage()
+
+
