@@ -1149,7 +1149,8 @@ static BBHD_HOT_O3 void blit_layer_blend_from_base_fast(
 
         uint16_t col = 0u;
         while (col < bw) {
-            uint16_t chunk = (uint16_t)((bw - col > BBHD_LINE_CHUNK) ? BBHD_LINE_CHUNK : (bw - col));
+            uint32_t rem_col = (uint32_t)(bw - col);
+            uint16_t chunk = (uint16_t)((rem_col > (uint32_t)BBHD_LINE_CHUNK) ? (uint32_t)BBHD_LINE_CHUNK : rem_col);
             memcpy(b_sram, brow + col, (size_t)chunk * sizeof(uint16_t));
             memcpy(s_sram, srow + col, (size_t)chunk * sizeof(uint16_t));
 
@@ -1401,7 +1402,8 @@ static BBHD_HOT_O3 void blit_layer_blend_clipped(uint16_t *__restrict dst, uint1
         const uint16_t *__restrict srow = layer->rgb565 + (size_t)ry * layer->w + sx_off;
         uint16_t col = 0u;
         while (col < bw) {
-            uint16_t chunk = (uint16_t)((bw - col > BBHD_LINE_CHUNK) ? BBHD_LINE_CHUNK : (bw - col));
+            uint32_t rem_col = (uint32_t)(bw - col);
+            uint16_t chunk = (uint16_t)((rem_col > (uint32_t)BBHD_LINE_CHUNK) ? (uint32_t)BBHD_LINE_CHUNK : rem_col);
             memcpy(d_sram, drow + col, (size_t)chunk * sizeof(uint16_t));
             memcpy(s_sram, srow + col, (size_t)chunk * sizeof(uint16_t));
             bool row_changed = false;
@@ -2506,7 +2508,8 @@ bool botbod_bbhd_engine_render_frame_q8(botbod_bbhd_engine_t *eng,
             size_t row_bytes = (size_t)w * sizeof(uint16_t);
             for (uint16_t y = 0; y < h; y += 16u) {
                 bbhd_maybe_yield();
-                uint16_t lines = (uint16_t)((h - y > 16u) ? 16u : (h - y));
+                uint32_t rem_y = (uint32_t)(h - y);
+                uint16_t lines = (uint16_t)((rem_y > 16u) ? 16u : rem_y);
                 memcpy(dst_rgb565 + (size_t)y * w, base_px + (size_t)y * w,
                        (size_t)lines * row_bytes);
             }

@@ -919,14 +919,8 @@ async def test_wardrobe_real_bbp_lite_ws_wireless_transform_loop(tmp_path: Path)
         await serve_task
 
 
-def test_wardrobe_lan_base_protection_and_real_pack_bbdv_pipeline(tmp_path: Path) -> None:
-    """回归校验：控制台回环地址不覆写设备局域网基址，且后端可真实驱动 pack_bbdv.py 打包。"""
-    import numpy as np
-    from PIL import Image
-
-    from botbod_hub.core.wardrobe_studio import _CUSTOM_8_CLIPS, GeminiOutfitGeneratorBackend
-
-    # 1. 设备局域网基址保护：防止宿主机 127.0.0.1 控制台请求污染发给硬件的下载地址
+def test_wardrobe_lan_base_protection(tmp_path: Path) -> None:
+    """回归校验：控制台回环地址不覆写设备局域网基址（零可选媒体依赖，精简 CI 必跑）。"""
     app, _cfg = _create_test_app(tmp_path)
     core = app.state.core
     core.set_node_http_base("esp32-lan-01", "http://192.168.50.20:8080")
@@ -939,7 +933,15 @@ def test_wardrobe_lan_base_protection_and_real_pack_bbdv_pipeline(tmp_path: Path
         == "http://192.168.50.20:8080"
     )
 
-    # 2. 真实驱动 _pack_bbdv_sync() 调用官方 pack_bbdv.py + C11 同源校验
+
+def test_wardrobe_real_pack_bbdv_pipeline(tmp_path: Path) -> None:
+    """回归校验：后端可真实驱动 pack_bbdv.py 打包并通过 C11 同源校验。"""
+    np = pytest.importorskip("numpy")
+    pil_image = pytest.importorskip("PIL.Image")
+
+    from botbod_hub.core.wardrobe_studio import _CUSTOM_8_CLIPS, GeminiOutfitGeneratorBackend
+
+    # 真实驱动 _pack_bbdv_sync() 调用官方 pack_bbdv.py + C11 同源校验
     frames_root = tmp_path / "bbdv_frames"
     clips_meta: dict[str, Any] = {}
     for tpl in _CUSTOM_8_CLIPS:
@@ -951,7 +953,7 @@ def test_wardrobe_lan_base_protection_and_real_pack_bbdv_pipeline(tmp_path: Path
             arr[180:280, 180:280, 0] = 200 + fi * 10
             arr[180:280, 180:280, 1] = 160
             arr[180:280, 180:280, 2] = 120
-            Image.fromarray(arr, mode="RGB").save(cdir / f"frame_{fi:04d}.png")
+            pil_image.fromarray(arr, mode="RGB").save(cdir / f"frame_{fi:04d}.png")
         clips_meta[clip_name] = {
             "state_id": int(tpl["state_id"]),
             "is_loop": bool(tpl["is_loop"]),
