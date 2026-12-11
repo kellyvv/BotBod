@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import contextlib
+import datetime
 import json
 import logging
 import math
@@ -31,6 +33,7 @@ from botbod_hub.core.models import (
     MediaItem,
     MediaKind,
     OfflineQueueState,
+    OriginWidget,
     OutboundEvent,
     TerminalState,
     TurnAck,
@@ -47,6 +50,7 @@ from botbod_hub.core.state_machine import (
     normalize_terminal_state,
 )
 from botbod_hub.media.errors import MediaPipelineError
+from botbod_hub.media.image_prep import MAX_RAW_IMAGE_BYTES, prepare_display_image
 from botbod_hub.media.pipeline import (
     MAX_STAGED_IMAGE_BYTES,
     MAX_STAGED_TEXT_BYTES,
@@ -66,6 +70,11 @@ from botbod_hub.security.errors import (
     SecurityPolicyError,
 )
 from botbod_hub.security.ledger import AuditLedger
+from botbod_hub.security.net_guard import (
+    NetGuardError,
+    safe_fetch_remote_image,
+    summarize_url_for_audit,
+)
 from botbod_hub.security.policy import PolicyContext, PolicyEngine, ReplayGuard
 from botbod_hub.security.redaction import RedactingLogFilter
 
@@ -95,10 +104,18 @@ _ADAPTER_BRIDGED_MCP_TOOLS: frozenset[str] = frozenset(
         "botbod_list_devices",
         "botbod_speak",
         "botbod_show_card",
+        "botbod_show_image",
+        "botbod_clear_display",
+        "botbod_clock_control",
         "botbod_capture_snapshot",
         "botbod_read_sensors",
     }
 )
+_UUID4_STRICT_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+)
+_CTRL_TEXT_RE = re.compile(r"[\x00-\x1f\x7f]")
+_MAX_HOSTED_CLOCKS_PER_NODE = 8
 
 
 class HubCore:
@@ -191,6 +208,14 @@ class HubCore:
         # 审批裁决内部只读监听器（仅广播脱敏摘要，严禁泄露 nonce_token，零干扰南向事件总线）
         self._approval_resolved_listeners: list[Callable[[dict[str, Any]], Any]] = []
         self._notified_resolved_approvals: OrderedDict[str, float] = OrderedDict()
+        # 通用互动卡片索引：card_id -> 归属节点/Bot/控件元信息与按钮表（有界 TTL）
+        self._interactive_cards: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        # 品牌中立中枢托管定时闹钟兜底表：node_id -> {alarm_id -> entry}
+        self._hosted_clocks: dict[str, dict[str, dict[str, Any]]] = {}
+        self._ui_state_cb_id: str | None = self.event_bus.add_callback(
+            self._on_internal_ui_state_event,
+            event_types=("ui_state",),
+        )
 
     def add_approval_resolved_listener(
         self, listener: Callable[[dict[str, Any]], Any]
@@ -541,11 +566,19 @@ class HubCore:
             self._pending_invokes.clear()
             bg_tasks = list(self._background_tasks)
             self._background_tasks.clear()
+            clock_tasks: list[asyncio.Task[Any]] = []
+            for node_clocks in self._hosted_clocks.values():
+                for entry in node_clocks.values():
+                    t = entry.get("task")
+                    if isinstance(t, asyncio.Task):
+                        clock_tasks.append(t)
+            self._hosted_clocks.clear()
+            self._interactive_cards.clear()
 
-        for task in bg_tasks:
+        for task in [*bg_tasks, *clock_tasks]:
             if not task.done():
                 task.cancel()
-        for task in bg_tasks:
+        for task in [*bg_tasks, *clock_tasks]:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
 
@@ -669,6 +702,14 @@ class HubCore:
                     and not isinstance(raw_actions, (str, bytes))
                     else None
                 )
+                raw_structured = params.get("structured_data")
+                structured_data = raw_structured if isinstance(raw_structured, Mapping) else None
+                raw_duration = params.get("duration_ms")
+                duration_ms = (
+                    int(raw_duration)
+                    if isinstance(raw_duration, int) and not isinstance(raw_duration, bool)
+                    else None
+                )
                 result_payload = await self.mcp_show_card(
                     node_id=target_node,
                     bot_id=bot_id,
@@ -677,6 +718,87 @@ class HubCore:
                     urgency=str(params.get("urgency") or "normal"),
                     ttl_seconds=int(params.get("ttl_seconds", 120)),
                     actions=actions,
+                    template=(
+                        str(params["template"])
+                        if isinstance(params.get("template"), str) and params["template"].strip()
+                        else None
+                    ),
+                    structured_data=structured_data,
+                    label=(
+                        str(params["label"])
+                        if isinstance(params.get("label"), str) and params["label"].strip()
+                        else None
+                    ),
+                    duration_ms=duration_ms,
+                    user_request=effective_user_req,
+                )
+            elif command == "botbod_show_image":
+                raw_node = params.get("node_id")
+                target_node = (
+                    str(raw_node).strip()
+                    if isinstance(raw_node, str) and raw_node.strip()
+                    else node_id
+                )
+                raw_dur = params.get("duration_ms", 8000)
+                dur_ms = (
+                    int(raw_dur)
+                    if isinstance(raw_dur, int) and not isinstance(raw_dur, bool)
+                    else 8000
+                )
+                result_payload = await self.mcp_show_image(
+                    node_id=target_node,
+                    bot_id=bot_id,
+                    data_b64=(
+                        str(params["data_b64"])
+                        if isinstance(params.get("data_b64"), str) and params["data_b64"]
+                        else None
+                    ),
+                    url=(
+                        str(params["url"])
+                        if isinstance(params.get("url"), str) and params["url"]
+                        else None
+                    ),
+                    mime_type=(
+                        str(params["mime_type"])
+                        if isinstance(params.get("mime_type"), str) and params["mime_type"]
+                        else None
+                    ),
+                    duration_ms=dur_ms,
+                    urgency=str(params.get("urgency") or "normal"),
+                    user_request=effective_user_req,
+                )
+            elif command == "botbod_clear_display":
+                raw_node = params.get("node_id")
+                target_node = (
+                    str(raw_node).strip()
+                    if isinstance(raw_node, str) and raw_node.strip()
+                    else node_id
+                )
+                result_payload = await self.mcp_clear_display(
+                    node_id=target_node,
+                    bot_id=bot_id,
+                    mode=(
+                        str(params["mode"])
+                        if isinstance(params.get("mode"), str) and params["mode"].strip()
+                        else None
+                    ),
+                    user_request=effective_user_req,
+                )
+            elif command == "botbod_clock_control":
+                raw_node = params.get("node_id")
+                target_node = (
+                    str(raw_node).strip()
+                    if isinstance(raw_node, str) and raw_node.strip()
+                    else node_id
+                )
+                result_payload = await self.mcp_clock_control(
+                    node_id=target_node,
+                    bot_id=bot_id,
+                    action=str(params.get("action") or ""),
+                    seconds=params.get("seconds"),
+                    hour=params.get("hour"),
+                    minute=params.get("minute"),
+                    label=str(params.get("label") or ""),
                     user_request=effective_user_req,
                 )
             elif command == "botbod_capture_snapshot":
@@ -748,6 +870,10 @@ class HubCore:
                             "node_id": rec.node_id,
                             "online": rec.online,
                             "battery_pct": rec.battery_pct,
+                            "battery_mv": rec.battery_mv,
+                            "charging": rec.charging,
+                            "usb_present": rec.usb_present,
+                            "battery_present": rec.battery_present,
                             "sensors": list(rec.sensors),
                             "sensors_supported": bool(rec.capabilities.sensors),
                             "last_seen_at_ms": rec.last_seen_at_ms,
@@ -940,7 +1066,10 @@ class HubCore:
                             self._turn_reply_text_buf.move_to_end(reply_key)
                             while len(self._turn_reply_text_buf) > 512:
                                 self._turn_reply_text_buf.popitem(last=False)
-                            if not had_adapter_tts:
+                            if (
+                                not had_adapter_tts
+                                and hub_ev.payload.get("suppress_auto_tts") is not True
+                            ):
                                 prev_pending = self._turn_stream_tts_buf.get(reply_key, "")
                                 pending_str = prev_pending + delta_text
                                 ready_sentences, pending_str = self._pop_ready_tts_sentences(
@@ -990,6 +1119,26 @@ class HubCore:
                             content=text_val,
                             modality="text",
                         )
+            elif event.event_type == "assistant_card":
+                raw_actions = hub_ev.payload.get("actions")
+                if (
+                    isinstance(raw_actions, Sequence)
+                    and not isinstance(raw_actions, (str, bytes))
+                    and raw_actions
+                ):
+                    self._register_interactive_card(
+                        card_id=str(hub_ev.payload.get("card_id") or ""),
+                        node_id=node_id,
+                        bot_id=bot_id,
+                        session_id=event.session_id,
+                        actions=raw_actions,
+                        ttl_seconds=int(hub_ev.payload.get("ttl_seconds") or 120),
+                        widget_id=str(hub_ev.payload.get("widget_id") or "").strip() or None,
+                        message_id=str(hub_ev.payload.get("message_id") or "").strip() or None,
+                        interaction_id=(
+                            str(hub_ev.payload.get("interaction_id") or "").strip() or None
+                        ),
+                    )
             elif event.event_type == "approval_prompt":
                 aid = str(hub_ev.payload.get("approval_id") or "").strip()
                 if aid:
@@ -2466,6 +2615,135 @@ class HubCore:
             "audit_entry_hash": decision.audit_entry_hash or ("0" * 64),
         }
 
+    def _register_interactive_card(
+        self,
+        *,
+        card_id: str,
+        node_id: str,
+        bot_id: str,
+        session_id: str | None,
+        actions: Sequence[Any],
+        ttl_seconds: int = 120,
+        widget_id: str | None = None,
+        message_id: str | None = None,
+        interaction_id: str | None = None,
+    ) -> None:
+        """登记带交互按钮的卡片上下文（有界 TTL），供 ui.state 回传映射为 origin_widget。"""
+        clean_card = str(card_id or "").strip()
+        if not clean_card or not node_id or not bot_id:
+            return
+        parsed_actions: list[tuple[str, str]] = []
+        for idx, item in enumerate(list(actions)[:8]):
+            if isinstance(item, Mapping):
+                aid = str(item.get("action_id") or f"opt_{idx}").strip()
+                lbl = str(item.get("label") or "").strip()
+                if aid and lbl:
+                    parsed_actions.append((aid, lbl))
+        if not parsed_actions:
+            return
+        valid_iid = (
+            interaction_id
+            if interaction_id and _UUID4_STRICT_RE.fullmatch(interaction_id)
+            else str(uuid.uuid4())
+        )
+        now = time.monotonic()
+        bounded_ttl = max(5, min(int(ttl_seconds or 120), 3600))
+        with self._lock:
+            expired = [k for k, v in self._interactive_cards.items() if v["expires_at"] < now]
+            for k in expired:
+                self._interactive_cards.pop(k, None)
+            self._interactive_cards[clean_card] = {
+                "card_id": clean_card,
+                "node_id": node_id,
+                "bot_id": bot_id,
+                "session_id": session_id,
+                "widget_id": (widget_id or clean_card)[:79],
+                "message_id": message_id[:79] if message_id else None,
+                "interaction_id": valid_iid,
+                "actions": parsed_actions,
+                "expires_at": now + bounded_ttl,
+            }
+            self._interactive_cards.move_to_end(clean_card)
+            while len(self._interactive_cards) > 512:
+                self._interactive_cards.popitem(last=False)
+
+    async def _on_internal_ui_state_event(self, event: HubEvent) -> None:
+        """消费南向网关回投的 ui_state 内部事件，将按钮交互转为带 origin_widget 的回合。"""
+        payload = event.payload or {}
+        card_id = str(payload.get("card_id") or "").strip()
+        ui_state = str(payload.get("state") or "").strip().lower()
+        node_id = str(event.node_id or payload.get("node_id") or "").strip()
+        if not card_id or not node_id:
+            return
+        if ui_state in {"dismissed", "expired"}:
+            with self._lock:
+                entry = self._interactive_cards.get(card_id)
+                if entry is not None and entry.get("node_id") == node_id:
+                    self._interactive_cards.pop(card_id, None)
+            return
+        if ui_state != "interacted":
+            return
+
+        selected_action_id = str(payload.get("selected_action_id") or "").strip()
+        if not selected_action_id:
+            return
+
+        now = time.monotonic()
+        with self._lock:
+            entry = self._interactive_cards.get(card_id)
+            if entry is None:
+                return
+            if entry.get("node_id") != node_id:
+                return
+            if entry["expires_at"] < now:
+                self._interactive_cards.pop(card_id, None)
+                return
+            entry_bot = str(entry.get("bot_id") or "").strip()
+            active_bot = self.router.get_active_bot(node_id)
+            if (
+                not entry_bot
+                or entry_bot not in self.router.loaded_plugins
+                or (active_bot is not None and active_bot != entry_bot)
+            ):
+                # 活跃 Bot 已切换或原 Bot 已卸载，丢弃滞后旧卡片交互，严防跨 Bot 串台
+                self._interactive_cards.pop(card_id, None)
+                return
+            actions: list[tuple[str, str]] = list(entry.get("actions") or [])
+            matched_idx: int | None = None
+            matched_label: str | None = None
+            for idx, (aid, lbl) in enumerate(actions):
+                if aid == selected_action_id:
+                    matched_idx = idx
+                    matched_label = lbl
+                    break
+            if matched_idx is None or matched_label is None:
+                return
+            self._interactive_cards.pop(card_id, None)
+
+        origin = OriginWidget(
+            widget_id=str(entry["widget_id"]),
+            interaction_id=str(entry["interaction_id"]),
+            option_index=matched_idx,
+            message_id=entry.get("message_id"),
+        )
+        turn_req = TurnRequest(
+            turn_id=f"ui-{uuid.uuid4().hex[:12]}",
+            node_id=node_id,
+            bot_id=str(entry["bot_id"]),
+            session_id=entry.get("session_id"),
+            modality=TurnModality.TEXT,
+            text=matched_label,
+            origin_widget=origin,
+        )
+        try:
+            await self.submit_turn(turn_req)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "ui.state 按钮交互 (card_id=%s) 派发回合失败: %s",
+                card_id,
+                exc,
+            )
+
     async def mcp_show_card(
         self,
         *,
@@ -2476,32 +2754,62 @@ class HubCore:
         urgency: str = "normal",
         ttl_seconds: int = 120,
         actions: Sequence[Mapping[str, str]] | None = None,
+        template: str | None = None,
+        structured_data: Mapping[str, Any] | None = None,
+        label: str | None = None,
+        duration_ms: int | None = None,
         user_request: str | None = None,
     ) -> dict[str, Any]:
-        """校验 DND、滑窗频控与按钮 <=191 UTF-8 字节后下发屏幕卡片事件。"""
+        """校验策略与频控后下发卡片；设备支持模板点分命令时走 device.invoke，否则回退 ui.card。"""
         if actions is not None:
             for item in actions:
-                label = str(item.get("label", ""))
-                if not label or len(label.encode("utf-8")) > 191:
+                act_label = str(item.get("label", ""))
+                if not act_label or len(act_label.encode("utf-8")) > 191:
                     raise SecurityPolicyError(
                         InternalSecurityErrorCode.POLICY_BLOCKED,
                         "卡片按钮 label 必须非空且不超过 191 UTF-8 字节",
                         node_id=node_id,
                     )
+        norm_template: str | None = None
+        if isinstance(template, str) and template.strip():
+            raw_tpl = template.strip().lower()
+            if raw_tpl == "card":
+                raw_tpl = "briefing"
+            if raw_tpl not in {"briefing", "weather", "score"}:
+                raise SecurityPolicyError(
+                    InternalSecurityErrorCode.POLICY_BLOCKED,
+                    f"不支持的卡片模板类型: {template!r}（仅支持 briefing/weather/score）",
+                    node_id=node_id,
+                )
+            norm_template = raw_tpl
+
+        clean_structured: dict[str, Any] | None = None
+        if structured_data is not None:
+            clean_structured = dict(structured_data)
+            if len(json.dumps(clean_structured, ensure_ascii=False).encode("utf-8")) > 1800:
+                raise SecurityPolicyError(
+                    InternalSecurityErrorCode.POLICY_BLOCKED,
+                    "结构化卡片载荷超出单帧安全字节上限",
+                    node_id=node_id,
+                )
+
         target_node = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
         policy_state = self.registry.get_policy_state(target_node) if target_node else None
+        policy_params: dict[str, Any] = {
+            "title": title,
+            "body": body,
+            "urgency": urgency,
+            "ttl_seconds": ttl_seconds,
+            "actions": [dict(a) for a in actions] if actions else [],
+        }
+        if norm_template is not None:
+            policy_params["template"] = norm_template
         decision = self.policy.evaluate_or_raise(
             PolicyContext(
                 command="botbod_show_card",
                 node_id=target_node,
                 bot_id=bot_id,
-                params={
-                    "title": title,
-                    "body": body,
-                    "urgency": urgency,
-                    "ttl_seconds": ttl_seconds,
-                    "actions": [dict(a) for a in actions] if actions else [],
-                },
+                params=policy_params,
                 device=policy_state,
                 user_request=user_request,
             )
@@ -2509,19 +2817,95 @@ class HubCore:
         assert target_node is not None
         card_id = f"card-{uuid.uuid4().hex[:12]}"
         effective_bot = bot_id or self.router.get_active_bot(target_node) or "system"
+        bounded_ttl = (
+            max(5, min(int(ttl_seconds), 3600))
+            if isinstance(ttl_seconds, int) and not isinstance(ttl_seconds, bool)
+            else 120
+        )
+        bounded_duration = (
+            max(1000, min(int(duration_ms), 120_000))
+            if isinstance(duration_ms, int) and not isinstance(duration_ms, bool)
+            else max(1000, min(bounded_ttl * 1000, 120_000))
+        )
+
+        # P1：依据目标设备 capabilities.supported_commands 分流点分全屏卡或回退 ui.card
+        rec = self.registry.get_device(target_node)
+        supported_cmds = rec.supported_commands if rec is not None else frozenset()
+        template_to_cmd = {
+            "briefing": "display.show_card",
+            "weather": "display.show_weather",
+            "score": "display.show_score",
+        }
+        dot_cmd = template_to_cmd.get(norm_template or "")
+        if dot_cmd and dot_cmd in supported_cmds and not actions:
+            invoke_params: dict[str, Any] = {}
+            if clean_structured is not None:
+                for sk, sv in clean_structured.items():
+                    invoke_params[sk] = (
+                        _CTRL_TEXT_RE.sub(" ", sv).strip() if isinstance(sv, str) else sv
+                    )
+            if dot_cmd == "display.show_card":
+                invoke_params.setdefault(
+                    "title", self._truncate_utf8_text(title, max_bytes=64)
+                )
+                invoke_params.setdefault(
+                    "body", self._truncate_utf8_text(body, max_bytes=512, preserve_newlines=True)
+                )
+                if label and "label" not in invoke_params:
+                    invoke_params["label"] = self._truncate_utf8_text(label, max_bytes=24)
+            invoke_params.setdefault("duration_ms", bounded_duration)
+            # 严格校验合并后最终参数 JSON 不超过 C99 BBP_RAW_JSON_BUF_SIZE (2048 B) 安全上限
+            encoded_invoke_params = json.dumps(invoke_params, ensure_ascii=False).encode("utf-8")
+            if len(encoded_invoke_params) > 1900:
+                raise SecurityPolicyError(
+                    InternalSecurityErrorCode.POLICY_BLOCKED,
+                    f"结构化卡片载荷 ({len(encoded_invoke_params)}B) 超过终端 2048B 帧上限",
+                    node_id=target_node,
+                )
+            res = await self._dispatch_device_invoke(
+                node_id=target_node,
+                bot_id=effective_bot,
+                command=dot_cmd,
+                params=invoke_params,
+                timeout_s=15.0,
+            )
+            return {
+                "delivered": True,
+                "shown": True,
+                "card_id": card_id,
+                "node_id": target_node,
+                "command": dot_cmd,
+                "device_result": res,
+                "audit_entry_hash": decision.audit_entry_hash or ("0" * 64),
+            }
+
+        card_payload: dict[str, Any] = {
+            "card_id": card_id,
+            "title": title,
+            "body": body,
+            "urgency": urgency,
+            "ttl_seconds": ttl_seconds,
+            "actions": [dict(a) for a in actions] if actions else [],
+        }
+        if norm_template is not None:
+            card_payload["template"] = norm_template
+        if clean_structured is not None:
+            card_payload["structured_data"] = clean_structured
+        if actions:
+            self._register_interactive_card(
+                card_id=card_id,
+                node_id=target_node,
+                bot_id=effective_bot,
+                session_id=None,
+                actions=actions,
+                ttl_seconds=ttl_seconds,
+            )
         await self.event_bus.apublish(
             HubEvent(
                 event_type="assistant_card",
                 node_id=target_node,
                 bot_id=effective_bot,
-                payload={
-                    "card_id": card_id,
-                    "title": title,
-                    "body": body,
-                    "urgency": urgency,
-                    "ttl_seconds": ttl_seconds,
-                    "actions": [dict(a) for a in actions] if actions else [],
-                },
+                payload=card_payload,
             )
         )
         return {
@@ -2530,6 +2914,510 @@ class HubCore:
             "node_id": target_node,
             "audit_entry_hash": decision.audit_entry_hash or ("0" * 64),
         }
+
+    async def mcp_show_image(
+        self,
+        *,
+        node_id: str | None,
+        bot_id: str | None,
+        data_b64: str | None = None,
+        url: str | None = None,
+        mime_type: str | None = None,
+        duration_ms: int = 8000,
+        urgency: str = "normal",
+        user_request: str | None = None,
+        net_guard_kwargs: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """校验防 SSRF/体积/像素炸弹并按屏转码为 <=64 KiB Baseline JPEG，经受控短链推屏。"""
+        has_b64 = isinstance(data_b64, str) and bool(data_b64.strip())
+        has_url = isinstance(url, str) and bool(url.strip())
+        if has_b64 == has_url:
+            raise SecurityPolicyError(
+                InternalSecurityErrorCode.POLICY_BLOCKED,
+                "botbod_show_image 必须且仅能提供 data_b64 或 url 二者之一",
+                node_id=node_id,
+            )
+
+        target_node = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
+        policy_state = self.registry.get_policy_state(target_node) if target_node else None
+        # 严格使用 data_b64 与脱敏 url_summary 入参策略引擎，确保审计账本绝不落明文图或外链凭据
+        policy_params: dict[str, Any] = {
+            "urgency": urgency,
+            "duration_ms": duration_ms,
+        }
+        if has_b64:
+            policy_params["data_b64"] = data_b64
+            if mime_type:
+                policy_params["mime_type"] = mime_type
+        else:
+            policy_params["url_summary"] = summarize_url_for_audit(str(url))
+
+        decision = self.policy.evaluate_or_raise(
+            PolicyContext(
+                command="botbod_show_image",
+                node_id=target_node,
+                bot_id=bot_id,
+                params=policy_params,
+                device=policy_state,
+                user_request=user_request,
+            )
+        )
+        assert target_node is not None
+        effective_bot = bot_id or self.router.get_active_bot(target_node) or "system"
+        rec = self.registry.get_device(target_node)
+        if rec is None or not rec.online or rec.unregistered:
+            raise CoreError(
+                CoreErrorCode.DEVICE_OFFLINE,
+                f"目标物理设备 {target_node} 当前离线或未注册",
+                node_id=target_node,
+                bot_id=effective_bot,
+            )
+        if "display.show_image" not in rec.supported_commands:
+            raise CoreError(
+                CoreErrorCode.POLICY_DENIED,
+                f"unsupported_capability: 设备 {target_node} 未声明支持 display.show_image",
+                node_id=target_node,
+                bot_id=effective_bot,
+            )
+
+        download_ms = 0
+        if has_url:
+            try:
+                fetch_res = await safe_fetch_remote_image(
+                    str(url).strip(),
+                    audit_ledger=self.ledger,
+                    audit_node_id=target_node,
+                    audit_bot_id=effective_bot,
+                    **dict(net_guard_kwargs or {}),
+                )
+            except NetGuardError as exc:
+                raise SecurityPolicyError(
+                    InternalSecurityErrorCode.POLICY_BLOCKED,
+                    f"[{exc.code}] {exc.message}",
+                    node_id=target_node,
+                ) from exc
+            raw_bytes = fetch_res.data
+            download_ms = fetch_res.download_ms
+        else:
+            try:
+                raw_bytes = base64.b64decode(str(data_b64).strip(), validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise SecurityPolicyError(
+                    InternalSecurityErrorCode.POLICY_BLOCKED,
+                    f"图片 data_b64 编码非法: {exc}",
+                    node_id=target_node,
+                ) from exc
+            if len(raw_bytes) > MAX_RAW_IMAGE_BYTES:
+                raise SecurityPolicyError(
+                    InternalSecurityErrorCode.POLICY_BLOCKED,
+                    f"原始图片大小 ({len(raw_bytes)} 字节) 超过 6 MiB 上限",
+                    node_id=target_node,
+                )
+
+        target_w = rec.screen.width if (rec.screen.has_screen and rec.screen.width > 0) else 466
+        target_h = rec.screen.height if (rec.screen.has_screen and rec.screen.height > 0) else 466
+        try:
+            prepared = await asyncio.to_thread(
+                prepare_display_image,
+                raw_bytes,
+                target_width=target_w,
+                target_height=target_h,
+            )
+        except MediaPipelineError as exc:
+            raise CoreError(
+                CoreErrorCode.INVALID_TURN_CONTEXT,
+                exc.message,
+                node_id=target_node,
+                bot_id=effective_bot,
+                cause=exc,
+            ) from exc
+
+        sha256, _ref = self.media.stage_media_bytes(
+            prepared.jpeg_bytes,
+            mime_type=prepared.mime_type,
+        )
+        tok = self.media.issue_staged_download_ticket(
+            node_id=target_node,
+            sha256=sha256,
+            ttl_seconds=60.0,
+        )
+        bounded_duration = (
+            max(1000, min(int(duration_ms), 120_000))
+            if isinstance(duration_ms, int) and not isinstance(duration_ms, bool)
+            else 8000
+        )
+        invoke_params = {
+            "media_path": f"/v1/media/staged/{sha256}?tok={tok}",
+            "sha256": sha256,
+            "mime_type": prepared.mime_type,
+            "width": prepared.width,
+            "height": prepared.height,
+            "duration_ms": bounded_duration,
+        }
+        dev_res = await self._dispatch_device_invoke(
+            node_id=target_node,
+            bot_id=effective_bot,
+            command="display.show_image",
+            params=invoke_params,
+            timeout_s=15.0,
+        )
+        return {
+            "ok": True,
+            "displayed": True,
+            "node_id": target_node,
+            "sha256": sha256,
+            "bytes": prepared.byte_length,
+            "width": prepared.width,
+            "height": prepared.height,
+            "shown_for_ms": bounded_duration,
+            "download_ms": download_ms,
+            "device_result": dev_res,
+            "audit_entry_hash": decision.audit_entry_hash or ("0" * 64),
+        }
+
+    async def mcp_clear_display(
+        self,
+        *,
+        node_id: str | None,
+        bot_id: str | None,
+        mode: str | None = None,
+        user_request: str | None = None,
+    ) -> dict[str, Any]:
+        """校验设备在线与审计后清屏恢复待机形象（支持设备点分命令与 ui.state 优雅回退）。"""
+        target_node = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
+        policy_state = self.registry.get_policy_state(target_node) if target_node else None
+        decision = self.policy.evaluate_or_raise(
+            PolicyContext(
+                command="botbod_clear_display",
+                node_id=target_node,
+                bot_id=bot_id,
+                params={"mode": mode} if mode else {},
+                device=policy_state,
+                user_request=user_request,
+            )
+        )
+        assert target_node is not None
+        effective_bot = bot_id or self.router.get_active_bot(target_node) or "system"
+        rec = self.registry.get_device(target_node)
+        supported = rec.supported_commands if rec is not None else frozenset()
+        for cmd in ("display.show_animation", "display.clear"):
+            if cmd in supported:
+                dev_res = await self._dispatch_device_invoke(
+                    node_id=target_node,
+                    bot_id=effective_bot,
+                    command=cmd,
+                    params={"mode": mode} if mode else {},
+                    timeout_s=5.0,
+                )
+                return {
+                    "ok": True,
+                    "restored": True,
+                    "node_id": target_node,
+                    "command": cmd,
+                    "device_result": dev_res,
+                    "audit_entry_hash": decision.audit_entry_hash or ("0" * 64),
+                }
+
+        await self.event_bus.apublish(
+            HubEvent(
+                event_type="agent_status",
+                node_id=target_node,
+                bot_id=effective_bot,
+                payload={"state": TerminalState.IDLE.value, "detail": "clear_display"},
+            )
+        )
+        return {
+            "ok": True,
+            "restored": True,
+            "node_id": target_node,
+            "audit_entry_hash": decision.audit_entry_hash or ("0" * 64),
+        }
+
+    @staticmethod
+    def _truncate_utf8_text(
+        raw_text: str,
+        *,
+        max_bytes: int,
+        preserve_newlines: bool = False,
+    ) -> str:
+        """按 UTF-8 字节上限安全清洗并截断文本（绝不截断多字节字符中间）。"""
+        text = str(raw_text or "")
+        if preserve_newlines:
+            cleaned = "".join(
+                ch if (ch in ("\n", "\t") or ord(ch) >= 0x20 and ord(ch) != 0x7F) else " "
+                for ch in text
+            ).strip()
+        else:
+            cleaned = _CTRL_TEXT_RE.sub(" ", text).strip()
+        encoded = cleaned.encode("utf-8")
+        if len(encoded) <= max_bytes:
+            return cleaned
+        trimmed = encoded[:max_bytes]
+        while trimmed:
+            try:
+                return trimmed.decode("utf-8")
+            except UnicodeDecodeError:
+                trimmed = trimmed[:-1]
+        return ""
+
+    @staticmethod
+    def _sanitize_clock_label(raw_label: str) -> str:
+        cleaned = _CTRL_TEXT_RE.sub(" ", str(raw_label or "")).strip()[:40]
+        return HubCore._truncate_utf8_text(cleaned, max_bytes=64)
+
+    @staticmethod
+    def _compute_next_alarm_trigger_ms(hour: int, minute: int) -> tuple[int, float]:
+        now_dt = datetime.datetime.now().astimezone()
+        target_dt = now_dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if target_dt <= now_dt:
+            target_dt = target_dt + datetime.timedelta(days=1)
+        delay_s = max(1.0, (target_dt - now_dt).total_seconds())
+        return int(target_dt.timestamp() * 1000), delay_s
+
+    async def _fire_hosted_clock(
+        self,
+        *,
+        node_id: str,
+        bot_id: str,
+        alarm_id: str,
+        kind: str,
+        label: str,
+        delay_s: float,
+    ) -> None:
+        try:
+            await asyncio.sleep(delay_s)
+        except asyncio.CancelledError:
+            return
+        with self._lock:
+            node_map = self._hosted_clocks.get(node_id)
+            if node_map is None or alarm_id not in node_map:
+                return
+            node_map.pop(alarm_id, None)
+            if not node_map:
+                self._hosted_clocks.pop(node_id, None)
+
+        title = "倒计时结束" if kind == "timer" else "闹钟提醒"
+        body = label or ("定时时间已到" if kind == "timer" else "设定的闹钟时间已到")
+        with contextlib.suppress(Exception):
+            await self.event_bus.apublish(
+                HubEvent(
+                    event_type="assistant_card",
+                    node_id=node_id,
+                    bot_id=bot_id,
+                    payload={
+                        "card_id": f"clk-{alarm_id}",
+                        "title": title,
+                        "body": body,
+                        "urgency": "high",
+                        "ttl_seconds": 60,
+                    },
+                )
+            )
+            if self.registry.is_node_online(node_id):
+                await self.mcp_speak(
+                    node_id=node_id,
+                    bot_id=bot_id,
+                    text=f"{title}：{body}",
+                    urgency="critical",
+                    user_request="中枢托管定时闹钟到期播报",
+                )
+
+    async def mcp_clock_control(
+        self,
+        *,
+        node_id: str | None,
+        bot_id: str | None,
+        action: str,
+        seconds: Any = None,
+        hour: Any = None,
+        minute: Any = None,
+        label: str = "",
+        user_request: str | None = None,
+    ) -> dict[str, Any]:
+        """品牌中立通用闹钟/倒计时控制：设备声明 clock.* 则下发固件，否则中枢托管兜底。"""
+        clean_action = str(action or "").strip().lower()
+        if clean_action not in {"set_timer", "set_alarm", "cancel_all", "list"}:
+            raise SecurityPolicyError(
+                InternalSecurityErrorCode.POLICY_BLOCKED,
+                f"不支持的时钟操作 action: {action!r}",
+                node_id=node_id,
+            )
+        clean_label = self._sanitize_clock_label(label)
+        policy_params: dict[str, Any] = {"action": clean_action}
+        if clean_label:
+            policy_params["label"] = clean_label
+
+        valid_seconds: int | None = None
+        valid_hour: int | None = None
+        valid_minute: int | None = None
+        if clean_action == "set_timer":
+            if isinstance(seconds, bool) or not isinstance(seconds, int) or not (
+                1 <= seconds <= 86400
+            ):
+                raise SecurityPolicyError(
+                    InternalSecurityErrorCode.POLICY_BLOCKED,
+                    f"set_timer 的 seconds 必须为 1..86400 的整数: {seconds!r}",
+                    node_id=node_id,
+                )
+            valid_seconds = seconds
+            policy_params["seconds"] = valid_seconds
+        elif clean_action == "set_alarm":
+            if isinstance(hour, bool) or not isinstance(hour, int) or not (0 <= hour <= 23):
+                raise SecurityPolicyError(
+                    InternalSecurityErrorCode.POLICY_BLOCKED,
+                    f"set_alarm 的 hour 必须为 0..23 的整数: {hour!r}",
+                    node_id=node_id,
+                )
+            if isinstance(minute, bool) or not isinstance(minute, int) or not (0 <= minute <= 59):
+                raise SecurityPolicyError(
+                    InternalSecurityErrorCode.POLICY_BLOCKED,
+                    f"set_alarm 的 minute 必须为 0..59 的整数: {minute!r}",
+                    node_id=node_id,
+                )
+            valid_hour = hour
+            valid_minute = minute
+            policy_params["hour"] = valid_hour
+            policy_params["minute"] = valid_minute
+
+        target_node = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
+        policy_state = self.registry.get_policy_state(target_node) if target_node else None
+        decision = self.policy.evaluate_or_raise(
+            PolicyContext(
+                command="botbod_clock_control",
+                node_id=target_node,
+                bot_id=bot_id,
+                params=policy_params,
+                device=policy_state,
+                user_request=user_request,
+            )
+        )
+        assert target_node is not None
+        effective_bot = bot_id or self.router.get_active_bot(target_node) or "system"
+        rec = self.registry.get_device(target_node)
+        supported = rec.supported_commands if rec is not None else frozenset()
+        dot_cmd = f"clock.{clean_action}"
+
+        # 路径 A：设备固件原生声明支持对应 clock.* 指令，直接下发离线 NVS 闹钟
+        if dot_cmd in supported:
+            invoke_params: dict[str, Any] = {}
+            if clean_action == "set_timer":
+                assert valid_seconds is not None
+                invoke_params = {"seconds": valid_seconds}
+                if clean_label:
+                    invoke_params["label"] = clean_label
+            elif clean_action == "set_alarm":
+                assert valid_hour is not None and valid_minute is not None
+                trig_ms, _delay = self._compute_next_alarm_trigger_ms(valid_hour, valid_minute)
+                invoke_params = {
+                    "hour": valid_hour,
+                    "minute": valid_minute,
+                    "trigger_at_unix_ms": trig_ms,
+                }
+                if clean_label:
+                    invoke_params["label"] = clean_label
+            dev_res = await self._dispatch_device_invoke(
+                node_id=target_node,
+                bot_id=effective_bot,
+                command=dot_cmd,
+                params=invoke_params,
+                timeout_s=5.0,
+            )
+            out = dict(dev_res)
+            out.setdefault("ok", True)
+            out.setdefault("node_id", target_node)
+            out["source"] = "device_local"
+            out["audit_entry_hash"] = decision.audit_entry_hash or ("0" * 64)
+            return out
+
+        # 路径 B：老固件未声明 clock.* 时，由中枢按 node_id 隔离托管兜底
+        if clean_action == "list":
+            with self._lock:
+                node_map = self._hosted_clocks.get(target_node, {})
+                items = [
+                    {
+                        "alarm_id": e["alarm_id"],
+                        "kind": e["kind"],
+                        "label": e["label"],
+                        "trigger_at_unix_ms": e["trigger_at_unix_ms"],
+                    }
+                    for e in node_map.values()
+                ]
+            return {
+                "ok": True,
+                "node_id": target_node,
+                "alarms": items,
+                "source": "hub_hosted",
+                "audit_entry_hash": decision.audit_entry_hash or ("0" * 64),
+            }
+
+        if clean_action == "cancel_all":
+            with self._lock:
+                removed_map = self._hosted_clocks.pop(target_node, {})
+            for entry in removed_map.values():
+                t = entry.get("task")
+                if isinstance(t, asyncio.Task) and not t.done():
+                    t.cancel()
+            return {
+                "ok": True,
+                "node_id": target_node,
+                "cancelled_count": len(removed_map),
+                "source": "hub_hosted",
+                "audit_entry_hash": decision.audit_entry_hash or ("0" * 64),
+            }
+
+        with self._lock:
+            node_map = self._hosted_clocks.setdefault(target_node, {})
+            if len(node_map) >= _MAX_HOSTED_CLOCKS_PER_NODE:
+                raise SecurityPolicyError(
+                    InternalSecurityErrorCode.POLICY_BLOCKED,
+                    f"设备 {target_node} 活跃定时闹钟数量已达上限 ({_MAX_HOSTED_CLOCKS_PER_NODE})",
+                    node_id=target_node,
+                )
+            if clean_action == "set_timer":
+                assert valid_seconds is not None
+                alarm_id = f"tmr-{uuid.uuid4().hex[:8]}"
+                kind = "timer"
+                delay_s = float(valid_seconds)
+                trigger_ms = _now_ms() + valid_seconds * 1000
+            else:
+                assert valid_hour is not None and valid_minute is not None
+                alarm_id = f"alm-{uuid.uuid4().hex[:8]}"
+                kind = "alarm"
+                trigger_ms, delay_s = self._compute_next_alarm_trigger_ms(
+                    valid_hour, valid_minute
+                )
+            task = asyncio.create_task(
+                self._fire_hosted_clock(
+                    node_id=target_node,
+                    bot_id=effective_bot,
+                    alarm_id=alarm_id,
+                    kind=kind,
+                    label=clean_label,
+                    delay_s=delay_s,
+                ),
+                name=f"hub-clock-{target_node}-{alarm_id}",
+            )
+            node_map[alarm_id] = {
+                "alarm_id": alarm_id,
+                "kind": kind,
+                "label": clean_label,
+                "trigger_at_unix_ms": trigger_ms,
+                "task": task,
+            }
+
+        res_dict: dict[str, Any] = {
+            "ok": True,
+            "node_id": target_node,
+            "alarm_id": alarm_id,
+            "kind": kind,
+            "label": clean_label,
+            "trigger_at_unix_ms": trigger_ms,
+            "source": "hub_hosted",
+            "audit_entry_hash": decision.audit_entry_hash or ("0" * 64),
+        }
+        if clean_action == "set_timer":
+            res_dict["remaining_s"] = valid_seconds
+        return res_dict
 
     async def mcp_ask_approval(
         self,
@@ -2724,6 +3612,70 @@ class HubCore:
         )
         assert target_node is not None
         effective_bot = bot_id or self.router.get_active_bot(target_node) or "system"
+        if getattr(self.config, "require_approval_for_camera", False):
+            approval_res = await self.mcp_ask_approval(
+                node_id=target_node,
+                bot_id=effective_bot,
+                action="camera.capture",
+                title="请求使用相机拍照",
+                summary=sanitize_core_text(
+                    reason or f"智能体 {effective_bot} 请求在设备 {target_node} 上拍摄一张照片",
+                    max_chars=256,
+                    fallback="请求使用相机拍照",
+                ),
+                risk_level="high",
+                timeout_seconds=30.0,
+                user_request=user_request,
+                notify_adapter=False,
+            )
+            if str(approval_res.decision) != "approve":
+                raise CoreError(
+                    CoreErrorCode.POLICY_DENIED,
+                    f"物理拍照审批未通过 (decision={approval_res.decision})，已按故障闭锁拒绝",
+                    node_id=target_node,
+                    bot_id=effective_bot,
+                    http_status=403,
+                    retryable=False,
+                    security_error_code=InternalSecurityErrorCode.CAMERA_UNAUTHORIZED,
+                )
+            # 消除审批等待窗口期 TOCTOU 竞态：审批通过后再次校验设备在线、锁屏与相机本地授权态
+            post_state = self.registry.get_policy_state(target_node)
+            if post_state is None or not post_state.online:
+                raise CoreError(
+                    CoreErrorCode.DEVICE_OFFLINE,
+                    f"设备 {target_node} 在拍照审批期间已离线，已中止抓拍",
+                    node_id=target_node,
+                    bot_id=effective_bot,
+                )
+            if post_state.screen_locked:
+                self.policy.evaluate_or_raise(
+                    PolicyContext(
+                        command="botbod_capture_snapshot",
+                        node_id=target_node,
+                        bot_id=effective_bot,
+                        params={"resolution": resolution, "reason": f"{reason} (post-approval)"},
+                        device=post_state,
+                        user_request=user_request,
+                    )
+                )
+            if not (
+                post_state.has_camera
+                and (
+                    post_state.camera_authorized
+                    or target_node in self.config.camera_authorized_nodes
+                    or "*" in self.config.camera_authorized_nodes
+                )
+            ):
+                self.policy.evaluate_or_raise(
+                    PolicyContext(
+                        command="botbod_capture_snapshot",
+                        node_id=target_node,
+                        bot_id=effective_bot,
+                        params={"resolution": resolution, "reason": f"{reason} (post-approval)"},
+                        device=post_state,
+                        user_request=user_request,
+                    )
+                )
         res_payload = await self._dispatch_device_invoke(
             node_id=target_node,
             bot_id=bot_id,
@@ -2794,8 +3746,9 @@ class HubCore:
         sensor_names: Sequence[str] | None = None,
         timeout_s: float = 5.0,
         user_request: str | None = None,
+        fallback_to_registry: bool = False,
     ) -> dict[str, Any]:
-        """校验传感器白名单后，经事件总线读取设备传感器实时数据。"""
+        """校验传感器白名单后，经事件总线读取设备传感器实时数据（可选超时回退注册表电源遥测）。"""
         target_node = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
         policy_state = self.registry.get_policy_state(target_node) if target_node else None
         requested_list = list(sensor_names) if sensor_names is not None else None
@@ -2811,16 +3764,43 @@ class HubCore:
         )
         assert target_node is not None
         default_sensors = list(policy_state.sensors if policy_state else ())
-        res_payload = await self._dispatch_device_invoke(
-            node_id=target_node,
-            bot_id=bot_id,
-            command="sensors.read",
-            params={"sensor_names": requested_list or default_sensors},
-            timeout_s=timeout_s,
-        )
-        res_payload.setdefault("node_id", target_node)
-        res_payload["audit_entry_hash"] = decision.audit_entry_hash or ("0" * 64)
-        return res_payload
+        try:
+            res_payload = await self._dispatch_device_invoke(
+                node_id=target_node,
+                bot_id=bot_id,
+                command="sensors.read",
+                params={"sensor_names": requested_list or default_sensors},
+                timeout_s=timeout_s,
+            )
+            res_payload.setdefault("node_id", target_node)
+            res_payload["audit_entry_hash"] = decision.audit_entry_hash or ("0" * 64)
+            return res_payload
+        except CoreError as invoke_exc:
+            if not fallback_to_registry or invoke_exc.code != CoreErrorCode.DEVICE_INVOKE_TIMEOUT:
+                raise
+            rec = self.registry.get_device(target_node)
+            if (
+                rec is not None
+                and rec.online
+                and not rec.unregistered
+                and (rec.capabilities.sensors or rec.sensors)
+            ):
+                return {
+                    "ok": True,
+                    "node_id": rec.node_id,
+                    "online": rec.online,
+                    "battery_pct": rec.battery_pct,
+                    "battery_mv": rec.battery_mv,
+                    "charging": rec.charging,
+                    "usb_present": rec.usb_present,
+                    "battery_present": rec.battery_present,
+                    "sensors": list(rec.sensors),
+                    "sensors_supported": bool(rec.capabilities.sensors),
+                    "last_seen_at_ms": rec.last_seen_at_ms,
+                    "source": "device_registry_telemetry",
+                    "audit_entry_hash": decision.audit_entry_hash or ("0" * 64),
+                }
+            raise
 
 
 __all__ = ["HubCore"]

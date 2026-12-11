@@ -281,6 +281,17 @@ static void test_all_16_primitives_roundtrip(void) {
     ASSERT_EQ_INT(BBP_OK, bbp_envelope_decode(g_buf, len, &g_env_out));
     ASSERT_EQ_INT(BBP_UI_INTERACTED, g_env_out.payload.ui_state.state);
 
+    /* 12b. ui.state(state="idle") 归位空闲态编解码 */
+    bbp_envelope_init(&g_env_in, BBP_MSG_UI_STATE);
+    copy_str(g_env_in.id, sizeof(g_env_in.id), "env-006b");
+    g_env_in.payload.ui_state.has_widget_id = true;
+    copy_str(g_env_in.payload.ui_state.widget_id, sizeof(g_env_in.payload.ui_state.widget_id), "terminal_state");
+    g_env_in.payload.ui_state.state = BBP_UI_IDLE;
+    ASSERT_EQ_INT(BBP_OK, bbp_envelope_encode(&g_env_in, g_buf, sizeof(g_buf), &len));
+    ASSERT_EQ_INT(BBP_OK, bbp_envelope_decode(g_buf, len, &g_env_out));
+    ASSERT_EQ_INT(BBP_UI_IDLE, g_env_out.payload.ui_state.state);
+    ASSERT_EQ_STR("terminal_state", g_env_out.payload.ui_state.widget_id);
+
     /* 13. approval.request */
     bbp_envelope_init(&g_env_in, BBP_MSG_APPROVAL_REQUEST);
     copy_str(g_env_in.id, sizeof(g_env_in.id), "env-007");

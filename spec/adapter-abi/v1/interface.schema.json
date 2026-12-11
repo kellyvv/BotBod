@@ -112,7 +112,9 @@
         "source": {
           "type": "string",
           "enum": ["touch_widget", "physical_button", "timeout_fail_closed"]
-        }
+        },
+        "selected_option_index": { "type": "integer", "minimum": 0, "maximum": 7 },
+        "selected_option_label": { "type": "string", "minLength": 1, "maxLength": 191 }
       },
       "additionalProperties": false
     },

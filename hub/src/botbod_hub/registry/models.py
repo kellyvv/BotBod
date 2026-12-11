@@ -1504,9 +1504,14 @@ class DeviceRecord(BaseModel):
     active_bot_id: str | None = None
     allowed_bots: tuple[str, ...] = ()
     dnd_active: bool = False
+    screen_locked: bool = False
     has_camera: bool = False
     camera_authorized: bool = False
     battery_pct: int | None = None
+    battery_mv: int | None = None
+    charging: bool | None = None
+    usb_present: bool | None = None
+    battery_present: bool | None = None
     screen: ScreenSpec = Field(default_factory=ScreenSpec)
     audio: AudioCapability | None = None
     sensors: tuple[str, ...] = ()
@@ -1542,12 +1547,27 @@ class DeviceRecord(BaseModel):
         """判断设备是否经 PRODUCT_CONTROL_COMPONENT 注册了 botbod.* 扩展指令。"""
         return any(cmd.startswith("botbod.") for cmd in self.commands_v2)
 
+    @property
+    def supported_commands(self) -> frozenset[str]:
+        """聚合设备 manifest.capabilities.supported_commands 与 commands_v2 声明的命令全集。"""
+        cmds: set[str] = set()
+        raw_supported = (self.capabilities.extra or {}).get("supported_commands")
+        if isinstance(raw_supported, Sequence) and not isinstance(raw_supported, (str, bytes)):
+            for item in raw_supported:
+                if isinstance(item, str) and item.strip():
+                    cmds.add(item.strip())
+        for cmd_name in self.commands_v2:
+            if isinstance(cmd_name, str) and cmd_name.strip():
+                cmds.add(cmd_name.strip())
+        return frozenset(cmds)
+
     def to_policy_state(self) -> DevicePolicyState:
         """投影为供 PolicyEngine 消费的不可变设备安全快照。"""
         return DevicePolicyState(
             node_id=self.node_id,
             online=bool(self.online and not self.unregistered),
             dnd_active=self.dnd_active,
+            screen_locked=self.screen_locked,
             has_camera=self.has_camera,
             camera_authorized=self.camera_authorized,
             sensors=self.sensors,

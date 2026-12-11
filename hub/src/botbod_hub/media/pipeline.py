@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import re
+import secrets
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
@@ -80,6 +83,9 @@ class MediaPipeline:
         self._blob_lock = threading.Lock()
         self._staged_blobs: OrderedDict[str, tuple[str, bytes]] = OrderedDict()
         self._staged_total_bytes: int = 0
+        self._staged_ticket_secret: bytes = secrets.token_bytes(32)
+        # 一次性下载票据表：jti -> (node_id, sha256, exp_unix_s)
+        self._staged_tickets: OrderedDict[str, tuple[str, str, float]] = OrderedDict()
 
     @classmethod
     def from_hub_config(
@@ -580,6 +586,149 @@ class MediaPipeline:
                 "受控媒体暂存摘要校验失败",
             )
         return raw_bytes
+
+    def _compute_staged_ticket_sig(
+        self,
+        *,
+        node_id: str,
+        sha256: str,
+        exp_unix: int,
+        jti: str,
+    ) -> str:
+        msg = f"{node_id}|{sha256}|{exp_unix}|{jti}".encode()
+        return hmac.new(self._staged_ticket_secret, msg, hashlib.sha256).hexdigest()[:32]
+
+    def _evict_expired_staged_tickets_locked(self, now: float) -> None:
+        for k in [k for k, (_, _, exp_ts) in self._staged_tickets.items() if exp_ts < now]:
+            self._staged_tickets.pop(k, None)
+        while len(self._staged_tickets) > 2048:
+            self._staged_tickets.popitem(last=False)
+
+    def issue_staged_download_ticket(
+        self,
+        *,
+        node_id: str,
+        sha256: str,
+        ttl_seconds: float = 60.0,
+    ) -> str:
+        """为已暂存的受控媒体签发 60 秒绑定 (node_id, sha256) 的一次性 HMAC 票据。"""
+        clean_node = str(node_id or "").strip()
+        clean_sha = str(sha256 or "").strip().lower()
+        if not clean_node:
+            raise MediaPipelineError(
+                MediaErrorCode.INVALID_AUDIO_PAYLOAD,
+                "签发受控下载票据缺少 node_id",
+            )
+        if _SHA256_HEX_RE.fullmatch(clean_sha) is None:
+            raise MediaPipelineError(
+                MediaErrorCode.UNSUPPORTED_MEDIA_TYPE,
+                "签发受控下载票据的 sha256 格式非法",
+            )
+        bounded_ttl = max(1.0, min(float(ttl_seconds), 300.0))
+        now = time.time()
+        exp_unix = int(now + bounded_ttl) + (1 if (now + bounded_ttl) % 1.0 > 0.0 else 0)
+        jti = secrets.token_urlsafe(12)
+        sig = self._compute_staged_ticket_sig(
+            node_id=clean_node,
+            sha256=clean_sha,
+            exp_unix=exp_unix,
+            jti=jti,
+        )
+        with self._blob_lock:
+            if clean_sha not in self._staged_blobs:
+                raise MediaPipelineError(
+                    MediaErrorCode.TTS_MESSAGE_NOT_FOUND,
+                    f"受控媒体暂存区未找到摘要 {clean_sha}",
+                )
+            self._evict_expired_staged_tickets_locked(now)
+            self._staged_tickets[jti] = (clean_node, clean_sha, float(exp_unix))
+            self._staged_tickets.move_to_end(jti)
+        return f"{exp_unix}.{jti}.{sig}"
+
+    def consume_staged_download_ticket(
+        self,
+        *,
+        caller_node_id: str,
+        sha256: str,
+        tok: str,
+    ) -> tuple[str, bytes]:
+        """校验并一次性消费受控下载票据，返回 (mime_type, raw_bytes)；消费后立即失效。"""
+        clean_node = str(caller_node_id or "").strip()
+        clean_sha = str(sha256 or "").strip().lower()
+        clean_tok = str(tok or "").strip()
+        if _SHA256_HEX_RE.fullmatch(clean_sha) is None:
+            raise MediaPipelineError(
+                MediaErrorCode.UNSUPPORTED_MEDIA_TYPE,
+                "受控媒体摘要格式非法",
+                http_status=400,
+            )
+        parts = clean_tok.split(".")
+        if len(parts) != 3 or not parts[0].isdigit() or not parts[1] or not parts[2]:
+            raise MediaPipelineError(
+                MediaErrorCode.UNSUPPORTED_MEDIA_TYPE,
+                "受控媒体一次性下载票据格式非法",
+                http_status=403,
+            )
+        exp_unix = int(parts[0])
+        jti = parts[1]
+        provided_sig = parts[2]
+        expected_sig = self._compute_staged_ticket_sig(
+            node_id=clean_node,
+            sha256=clean_sha,
+            exp_unix=exp_unix,
+            jti=jti,
+        )
+        if not hmac.compare_digest(provided_sig, expected_sig):
+            raise MediaPipelineError(
+                MediaErrorCode.UNSUPPORTED_MEDIA_TYPE,
+                "受控媒体一次性下载票据验签失败或设备不匹配",
+                http_status=403,
+            )
+
+        now = time.time()
+        with self._blob_lock:
+            self._evict_expired_staged_tickets_locked(now)
+            if now > float(exp_unix):
+                self._staged_tickets.pop(jti, None)
+                raise MediaPipelineError(
+                    MediaErrorCode.UNSUPPORTED_MEDIA_TYPE,
+                    "受控媒体一次性下载票据已过期",
+                    http_status=403,
+                )
+            record = self._staged_tickets.get(jti)
+            if record is None:
+                raise MediaPipelineError(
+                    MediaErrorCode.UNSUPPORTED_MEDIA_TYPE,
+                    "受控媒体一次性下载票据已失效或已被消费",
+                    http_status=403,
+                )
+            bound_node, bound_sha, bound_exp = record
+            if bound_node != clean_node or bound_sha != clean_sha or now > bound_exp:
+                raise MediaPipelineError(
+                    MediaErrorCode.UNSUPPORTED_MEDIA_TYPE,
+                    "受控媒体一次性下载票据绑定主体不匹配",
+                    http_status=403,
+                )
+            # 校验通过立即弹出实现消费即失效
+            self._staged_tickets.pop(jti, None)
+            entry = self._staged_blobs.get(clean_sha)
+            if entry is not None:
+                self._staged_blobs.move_to_end(clean_sha)
+
+        if entry is None:
+            raise MediaPipelineError(
+                MediaErrorCode.TTS_MESSAGE_NOT_FOUND,
+                "受控媒体暂存内容不存在或已被驱逐",
+                http_status=404,
+            )
+        staged_mime, raw_bytes = entry
+        if hashlib.sha256(raw_bytes).hexdigest() != clean_sha:
+            raise MediaPipelineError(
+                MediaErrorCode.MEDIA_BACKEND_ERROR,
+                "受控媒体暂存摘要校验失败",
+                http_status=500,
+            )
+        return staged_mime, raw_bytes
 
     async def reconfigure(
         self,

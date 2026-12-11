@@ -521,10 +521,11 @@ class CapabilityGatedAdapterProxy:
         sdk_models = self._uses_external_sdk()
         if sdk_models is not None:
             sdk_cls = getattr(sdk_models, "ApprovalDecisionInput", None)
+            abi_payload = decision.to_abi_dict(include_option_selection=True)
             arg: Any = (
-                sdk_cls.model_validate(decision.to_abi_dict())
+                sdk_cls.model_validate(abi_payload)
                 if sdk_cls is not None
-                else decision.to_abi_dict()
+                else abi_payload
             )
         else:
             arg = decision.to_abi_dict()

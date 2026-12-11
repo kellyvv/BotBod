@@ -614,15 +614,23 @@ class ApprovalDecision(BaseModel):
             channel=self.channel,
         )
 
-    def to_abi_dict(self) -> dict[str, Any]:
-        """导出严格 5 键北向 approvalDecisionInput 字典。"""
-        return {
+    def to_abi_dict(self, *, include_option_selection: bool = False) -> dict[str, Any]:
+        """导出北向 approvalDecisionInput 字典；默认严格 5 键兼容旧桩，可按需附加索引与标签。"""
+        out: dict[str, Any] = {
             "approval_id": self.approval_id,
             "interaction_id": self.interaction_id,
             "decision": str(self.decision),
             "nonce_token": self.nonce_token,
             "source": self.to_abi_source(),
         }
+        if include_option_selection:
+            if self.selected_option_index is not None:
+                out["selected_option_index"] = int(self.selected_option_index)
+            if self.selected_option_label is not None:
+                clean_label = str(self.selected_option_label).strip()
+                if clean_label:
+                    out["selected_option_label"] = clean_label[:191]
+        return out
 
 
 class VoiceSession(_AbiBaseModel):
@@ -796,6 +804,50 @@ class VoiceStreamHandle(_AbiBaseModel):
             return bool(res)
         except Exception as exc:  # noqa: BLE001
             raise self._wrap_stream_error(exc) from exc
+
+    async def recv_audio(self) -> bytes | None:
+        """从底层语音流拉取下一块音频字节（若底层实现 recv_audio）。"""
+        target = self._upstream_handle
+        fn = getattr(target, "recv_audio", None) if target is not None else None
+        if not callable(fn):
+            return None
+        try:
+            res = fn()
+            if inspect.isawaitable(res):
+                res = await res
+            return bytes(res) if isinstance(res, (bytes, bytearray)) else None
+        except Exception as exc:  # noqa: BLE001
+            raise self._wrap_stream_error(exc) from exc
+
+    def iter_audio(self) -> Any:
+        """透传底层实时语音流的异步下行音频迭代器。"""
+        target = self._upstream_handle
+        fn = getattr(target, "iter_audio", None) if target is not None else None
+        if callable(fn):
+            return fn()
+        return None
+
+    def iter_events(self) -> Any:
+        """透传底层实时语音流的异步控制事件迭代器（含云端 VAD 打断信号）。"""
+        target = self._upstream_handle
+        fn = getattr(target, "iter_events", None) if target is not None else None
+        if callable(fn):
+            return fn()
+        return None
+
+    def set_on_upstream_barge_in(self, callback: Any) -> bool:
+        """向底层实时语音流句柄绑定云端 VAD 打断回调。"""
+        target = self._upstream_handle
+        if target is None:
+            return False
+        setter = getattr(target, "set_on_upstream_barge_in", None)
+        if callable(setter):
+            setter(callback)
+            return True
+        if hasattr(target, "on_upstream_barge_in"):
+            target.on_upstream_barge_in = callback
+            return True
+        return False
 
     async def close(self) -> None:
         """优雅关闭底层实时语音流连接并同步置位 active=False。"""

@@ -28,6 +28,7 @@ _DEFAULT_VOICE_ALIASES: dict[str, list[str]] = {
     "openai-dots-mcp": ["dots", "点点", "问dots"],
     "coze": ["扣子", "问扣子"],
     "local-companion": ["伴侣", "本地伴侣"],
+    "muse-gadget": ["muse", "缪斯", "问muse", "找缪斯"],
 }
 
 
@@ -793,6 +794,7 @@ class ConsoleStateStore:
         approval_timeout_s: float | None = None,
         camera_authorized_nodes: list[str] | None = None,
         require_physical_for_high_risk: bool | None = None,
+        require_approval_for_camera: bool | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             sec = self._state["security"]
@@ -815,6 +817,8 @@ class ConsoleStateStore:
                 )
             if require_physical_for_high_risk is not None:
                 sec["require_physical_for_high_risk"] = bool(require_physical_for_high_risk)
+            if require_approval_for_camera is not None:
+                sec["require_approval_for_camera"] = bool(require_approval_for_camera)
             self._save_state_locked()
             return copy.deepcopy(sec)
 
@@ -870,6 +874,45 @@ class ConsoleStateStore:
 
             configured_secret_keys = _flatten_configured_secret_keys(sec_map)
             return copy.deepcopy(bots_pub[bot_id]), configured_secret_keys
+
+    def update_bot_rotated_secrets(
+        self,
+        bot_id: str,
+        secret_updates: Mapping[str, str],
+        *,
+        expected_previous: Mapping[str, str] | None = None,
+    ) -> bool:
+        """供支持刷新令牌轮转的任意适配器原子回写新秘密，内置 CAS 防覆盖管理员手工换绑。"""
+        clean_bot = str(bot_id or "").strip()
+        if not clean_bot or not isinstance(secret_updates, Mapping):
+            return False
+
+        cleaned_updates: dict[str, str] = {}
+        for field_name, value in secret_updates.items():
+            key = str(field_name).strip()
+            if key and isinstance(value, str) and value.strip():
+                cleaned_updates[key] = value.strip()
+        if not cleaned_updates:
+            return False
+
+        with self._lock:
+            bots_sec = self._secrets.setdefault("bots", {})
+            sec_map = dict(bots_sec.get(clean_bot) or {})
+            if expected_previous is not None:
+                for exp_key, exp_val in expected_previous.items():
+                    key = str(exp_key).strip()
+                    if not key:
+                        continue
+                    current = sec_map.get(key)
+                    current_str = current.strip() if isinstance(current, str) else ""
+                    expected_str = exp_val.strip() if isinstance(exp_val, str) else ""
+                    # 若当前存储已有非空密钥且与预期旧值不等，说明管理员刚手工换绑，拒绝覆盖
+                    if current_str and current_str != expected_str:
+                        return False
+            sec_map.update(cleaned_updates)
+            bots_sec[clean_bot] = sec_map
+            self._save_secrets_locked()
+            return True
 
     def build_merged_adapter_config(self, bot_id: str) -> dict[str, Any]:
         """合并公开配置与隔离秘密，仅在内存提供给热加载器实例化适配器。"""

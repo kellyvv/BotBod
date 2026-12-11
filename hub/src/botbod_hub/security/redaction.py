@@ -20,6 +20,7 @@ SENSITIVE_KEYS: frozenset[str] = frozenset(
         "sdk_token",
         "access_token",
         "refresh_token",
+        "credentials_json",
         "auth_token",
         "vm_auth_token",
         "device_token",
@@ -301,7 +302,7 @@ def redact_value(
             key_str = str(key)
             key_lower = key_str.lower()
 
-            if key_lower == "data_b64":
+            if key_lower in {"data_b64", "data_base64"}:
                 if isinstance(item, str):
                     data_len, data_sha256 = _summarize_b64_bytes(item)
                     result["data_len"] = data_len
@@ -392,8 +393,8 @@ def contains_unredacted_secret(
         for key, item in value.items():
             key_str = str(key)
             key_lower = key_str.lower()
-            if key_lower == "data_b64":
-                return True, "检测到未脱敏的 data_b64 原始载荷键"
+            if key_lower in {"data_b64", "data_base64"}:
+                return True, f"检测到未脱敏的 {key_str} 原始载荷键"
             if key_lower in SENSITIVE_KEYS:
                 if isinstance(item, str):
                     if not _is_redacted_placeholder(item):

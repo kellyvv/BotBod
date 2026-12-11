@@ -80,7 +80,8 @@ typedef enum {
     BBP_UI_SHOWN = 0,
     BBP_UI_DISMISSED,
     BBP_UI_EXPIRED,
-    BBP_UI_INTERACTED
+    BBP_UI_INTERACTED,
+    BBP_UI_IDLE
 } bbp_ui_lifecycle_t;
 
 typedef enum {
