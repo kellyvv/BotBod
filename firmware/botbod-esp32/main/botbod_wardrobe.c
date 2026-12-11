@@ -2087,8 +2087,21 @@ bool botbod_wardrobe_handle_serial_cmd(const char *line, char *reply_buf, size_t
     const char *fx_val = NULL;
     int auto_set = -1;
 
-    char *saveptr = NULL;
-    for (char *tok = strtok_r(buf, " \t", &saveptr); tok != NULL; tok = strtok_r(NULL, " \t", &saveptr)) {
+    char *cursor = buf;
+    while (*cursor != '\0') {
+        while (*cursor == ' ' || *cursor == '\t') {
+            cursor++;
+        }
+        if (*cursor == '\0') {
+            break;
+        }
+        char *tok = cursor;
+        while (*cursor != '\0' && *cursor != ' ' && *cursor != '\t') {
+            cursor++;
+        }
+        if (*cursor != '\0') {
+            *cursor++ = '\0';
+        }
         if (wd_str_ieq(tok, "clear")) {
             clear_all = true;
         } else if (strncmp(tok, "effect=", 7) == 0) {
