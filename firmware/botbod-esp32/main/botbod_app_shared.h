@@ -7,6 +7,7 @@
 #pragma once
 
 #include "botbod_core.h"
+#include "botbod_wardrobe.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -29,6 +30,13 @@ void botbod_net_send_approval_choice(const botbod_ui_approval_item_t *item,
                                      int option_idx, bool timed_out,
                                      bool from_touch);
 void botbod_net_send_bot_switch(const char *target_bot_id);
+void botbod_net_notify_outfit_install_done(const char *outfit_id, bool ok,
+                                           const char *current_outfit_id,
+                                           const char *pack_id, uint32_t elapsed_ms,
+                                           const char *err_msg);
+void botbod_net_request_outfit_select(const char *outfit_id);
+void botbod_net_request_wardrobe_auto(bool enabled);
+void botbod_net_request_wardrobe_effect(const char *effect_slug);
 void botbod_net_begin_voice_turn(void);
 void botbod_net_push_voice_pcm(const int16_t *pcm, size_t samples, bool eos);
 void botbod_net_end_voice_turn(void);
@@ -73,6 +81,7 @@ bool botbod_avatar_is_bbdv_ready(void);
 const char *botbod_avatar_get_bbdv_pack_id(void);
 bool botbod_avatar_is_starling_60fps_active(void);
 bool botbod_avatar_get_active_y_bounds(int32_t *out_y0, int32_t *out_y1);
+bool botbod_avatar_get_track_state(botbod_avatar_track_state_t *out);
 bool botbod_avatar_get_tap_fx_state(int16_t *out_x, int16_t *out_y,
                                     uint32_t *out_age_ms, uint8_t *out_combo_stage);
 void botbod_avatar_trigger_happy(void);
@@ -113,6 +122,9 @@ void botbod_avatar_set_approval(bool active);
 void botbod_avatar_start_worker_core0(uint16_t *front_buf, uint16_t w, uint16_t h);
 bool botbod_avatar_is_worker_running(void);
 void botbod_avatar_set_worker_paused(bool paused);
+bool botbod_avatar_media_suspend_for_flash(void);
+bool botbod_avatar_media_reload_with_xfade(void);
+void botbod_avatar_media_resume_after_abort(void);
 bool botbod_avatar_lock_frame(uint32_t timeout_ms);
 void botbod_avatar_unlock_frame(void);
 bool botbod_avatar_needs_frame_lock(void);
@@ -173,6 +185,7 @@ void botbod_ui_menu_sync_settings(void);
 bool botbod_ui_menu_is_main_page(void);
 bool botbod_ui_menu_handle_back_button(void);
 void botbod_ui_menu_on_imu_flip(void);
+void botbod_ui_menu_goto_home_for_transform(void);
 
 /* 界面仿真与自动化测试专用受控页面切换扩展接口（避免 sim_main 脆弱猜测内部控件树） */
 #define BOTBOD_UI_HAS_DEBUG_API 1

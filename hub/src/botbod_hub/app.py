@@ -13,9 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Receive, Scope, Send
 
@@ -43,6 +43,7 @@ from botbod_hub.gateways import (
 from botbod_hub.mcp_server import McpMountHandle, mount_mcp_to_fastapi
 from botbod_hub.mcp_server.channel import McpChannelMountHandle, mount_mcp_channel_to_fastapi
 from botbod_hub.mcp_server.oauth_server import mount_mcp_oauth_to_fastapi
+from botbod_hub.mcp_server.wardrobe import McpWardrobeMountHandle, mount_mcp_wardrobe_to_fastapi
 from botbod_hub.media import MediaPipelineError, create_media_router
 from botbod_hub.network import MdnsBroadcaster
 from botbod_hub.provisioning import ProvisioningAuthError
@@ -865,6 +866,7 @@ def create_app(
     resolved_core = resolved_runtime.core
     mcp_handle_holder: list[McpMountHandle | None] = [None]
     mcp_channel_holder: list[McpChannelMountHandle | None] = [None]
+    mcp_wardrobe_holder: list[McpWardrobeMountHandle | None] = [None]
     console_handle_holder: list[ConsoleHandle | None] = [None]
     mdns_broadcaster = MdnsBroadcaster(
         http_host=resolved_cfg.http_host,
@@ -890,6 +892,9 @@ def create_app(
                     ch_handle = mcp_channel_holder[0]
                     if ch_handle is not None:
                         await stack.enter_async_context(ch_handle.session_manager.run())
+                    wd_handle = mcp_wardrobe_holder[0]
+                    if wd_handle is not None:
+                        await stack.enter_async_context(wd_handle.session_manager.run())
                     yield
             finally:
                 if c_handle is not None:
@@ -909,6 +914,9 @@ def create_app(
                     ch_handle = mcp_channel_holder[0]
                     if ch_handle is not None:
                         await stack.enter_async_context(ch_handle.session_manager.run())
+                    wd_handle = mcp_wardrobe_holder[0]
+                    if wd_handle is not None:
+                        await stack.enter_async_context(wd_handle.session_manager.run())
                     yield
             finally:
                 if c_handle is not None:
@@ -977,6 +985,45 @@ def create_app(
             },
         )
 
+    @fastapi_app.get("/v1/wardrobe/outfits/{outfit_id}/stream")
+    async def stream_wardrobe_outfit_bbdv(
+        outfit_id: str,
+        tok: str | None = Query(default=None, min_length=8, max_length=128),
+    ) -> Any:
+        """面向微雪 1.75C 固件的受控一次性令牌 `.bbdv` 流式下载端点。"""
+        rec = resolved_core.wardrobe_store.consume_stream_token(tok, outfit_id)
+        if rec is None or not rec.bbdv_path:
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "ok": False,
+                    "code": "WARDROBE_STREAM_UNAUTHORIZED",
+                    "message": "无线换装流令牌无效、已过期或与目标套装不匹配",
+                },
+            )
+        bbdv_file = Path(rec.bbdv_path)
+        if not bbdv_file.is_file():
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "ok": False,
+                    "code": "WARDROBE_OUTFIT_NOT_FOUND",
+                    "message": "套装实体流文件不可用",
+                },
+            )
+        return FileResponse(
+            path=bbdv_file,
+            media_type="application/octet-stream",
+            filename=f"{rec.id}.bbdv",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "X-BotBod-Outfit-Id": rec.id,
+                "X-BotBod-SHA256": rec.sha256,
+                "X-BotBod-Size-Bytes": str(rec.size_bytes),
+            },
+        )
+
     @fastapi_app.get("/api/discovery/info")
     async def get_discovery_info() -> JSONResponse:
         """面向局域网硬件的非敏感中枢自动发现信息接口（不含任何密钥或管理态）。"""
@@ -1014,6 +1061,13 @@ def create_app(
                 mcp_path="/mcp/channel",
             )
             mcp_channel_holder[0] = ch_handle
+            wd_handle = mount_mcp_wardrobe_to_fastapi(
+                fastapi_app,
+                resolved_core,
+                token_verifier=handle.token_verifier,
+                mcp_path="/mcp/wardrobe",
+            )
+            mcp_wardrobe_holder[0] = wd_handle
 
     should_mount_console = (
         mount_console
@@ -1065,6 +1119,8 @@ def create_app(
     fastapi_app.state.plugin_dirs = list(discovered_dirs)
     if mcp_handle_holder[0] is not None:
         fastapi_app.state.mcp_handle = mcp_handle_holder[0]
+    if mcp_wardrobe_holder[0] is not None:
+        fastapi_app.state.mcp_wardrobe_handle = mcp_wardrobe_holder[0]
     if console_handle_holder[0] is not None:
         fastapi_app.state.console_handle = console_handle_holder[0]
 

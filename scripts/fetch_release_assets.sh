@@ -3,9 +3,10 @@
 set -euo pipefail
 
 REPO="${BOTBOD_REPO:-kellyvv/BotBod}"
-TAG="${BOTBOD_RELEASE_TAG:-v0.2.0}"
+TAG="${BOTBOD_RELEASE_TAG:-v0.3.0}"
 WITH_SF32=0
 WITH_SOURCES=0
+WITH_WARDROBE=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -25,13 +26,18 @@ while [ $# -gt 0 ]; do
       WITH_SOURCES=1
       shift
       ;;
+    --with-wardrobe)
+      WITH_WARDROBE=1
+      shift
+      ;;
     -h|--help)
       cat <<'EOF'
 用法：bash scripts/fetch_release_assets.sh [选项]
 
 选项：
   --repo <owner/name>   指定 GitHub 仓库（默认：kellyvv/BotBod）
-  --tag <release-tag>   指定 Release 标签（默认：v0.2.0）
+  --tag <release-tag>   指定 Release 标签（默认：v0.3.0）
+  --with-wardrobe       同时拉取 3 套 60 FPS 全身穿搭流（法式默剧装、亮黄小雨衣、雾蓝星空睡衣）至 var/wardrobe_outfits/
   --with-sf32           同时拉取立创·黄山派 SF32 388P 60 FPS 媒体流至 var/sf32/
   --with-sources        同时拉取 9 套原创角色底图压缩包并解压至 firmware/assets/src/
 EOF
@@ -109,6 +115,14 @@ echo "正在执行 SHA-256 完整性校验..."
 for item in "${ASSETS[@]}"; do
   verify_file "$item" "$BOARD_DIR/$item"
 done
+
+if [ "$WITH_WARDROBE" -eq 1 ]; then
+  for outfit in french_mime raincoat pajamas; do
+    mkdir -p "$ROOT_DIR/var/wardrobe_outfits/${outfit}"
+    download_file "${outfit}_466.bbdv" "$ROOT_DIR/var/wardrobe_outfits/${outfit}/${outfit}_466.bbdv"
+    verify_file "${outfit}_466.bbdv" "$ROOT_DIR/var/wardrobe_outfits/${outfit}/${outfit}_466.bbdv"
+  done
+fi
 
 if [ "$WITH_SF32" -eq 1 ]; then
   mkdir -p "$ROOT_DIR/var/sf32"

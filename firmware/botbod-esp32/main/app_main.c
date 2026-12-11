@@ -236,6 +236,7 @@ static void load_persisted_settings(void) {
     char saved_avatar[BOTBOD_AVATAR_PACK_MAX] = "";
     botbod_net_nvs_get_str("bb_avatar", saved_avatar, sizeof(saved_avatar));
     botbod_avatar_init(saved_avatar[0] ? saved_avatar : "starling-fluff");
+    botbod_wardrobe_init();
 }
 
 static void ui_and_input_task(void *arg) {

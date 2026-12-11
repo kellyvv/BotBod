@@ -90,6 +90,8 @@ typedef struct {
     bool (*start_softap_portal)(void);
     void (*stop_softap_portal)(void);
     bool (*is_softap_active)(void);
+    /* 当前已安装全身穿搭 ID 回调（可选，供 @status 实时回传） */
+    const char *(*on_outfit_id_get)(void);
 } botbod_prov_ops_t;
 
 typedef enum {

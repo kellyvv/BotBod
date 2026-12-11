@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # Copyright 2026 BotBod Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""BotBod ESP32-S3 圆屏界面极简风格 4-bpp 压缩全量中文字库 + 8-bpp 大字时钟生成器。
+"""BotBod ESP32-S3 圆屏界面 Muse Charm 风格 4-bpp 压缩全量中文字库 + 8-bpp 大字时钟生成器。
 
 说明：
-- 采用现代圆屏几何无衬线排版：拉丁字母与数字采用平切方头几何无衬线（默认
+- 对标 Muse Charm 实机现代几何无衬线排版：拉丁字母与数字采用平切方头几何无衬线（默认
   SFNS 可变字体，按字号匹配视觉尺寸轴并设置字重 460/530/610/650/580），中文采用
   PingFang SC Regular/Medium/Semibold，1:1 等号基线对齐。
 - 16 / 18 / 22 px 中文字库收录全量 GB2312 一级常用汉字（3,755 字）+ 现代高频二级汉字
@@ -41,6 +41,7 @@ SOURCE_GLOBS = (
     ESP32_DIR / "main" / "botbod_disp.c",
     ESP32_DIR / "main" / "app_main.c",
     ESP32_DIR / "main" / "botbod_net_bbp.c",
+    ESP32_DIR / "main" / "botbod_wardrobe.c",
     ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_ui_core.c",
 )
 
@@ -67,7 +68,7 @@ EXTRA_ZH_CHARS = (
     "开启关闭调整调节当前活跃不可用未配网已配网已连接未连接正在连"
     "接中请稍候按键触摸圆屏主页菜单中心列表详情更多帮助关于退出"
     "频率高频试运行保留回退常规极速流畅花屏异常超时生效帧率微雪"
-    # 个性化主题、快捷面板、历史对话、录音笔记与滑动确认高频汉字
+    # Muse Charm 个性化主题、快捷面板、历史对话、录音笔记与滑动确认高频汉字
     "个性化主题配色风格定制外观琥珀金紫罗兰晴空冰蓝珊瑚粉翡翠绿雾银灰"
     "常亮永不息屏监听点按保持本机电源重新启动清除所有凭证轻触拖调节"
     "收音灵敏度扬声播报静默保护轮播动效圆润精灵活体电影快捷面板历史"
@@ -115,7 +116,7 @@ EXTRA_MODERN_ZH_CHARS = (
 
 TITLE_28_ZH_CHARS = (
     "·设备设置智能体与首页主页状态个性化外观连接电源重启置确认滑向右取消"
-    "历史对话语音录音笔记关于本机显示声音"
+    "历史对话语音录音笔记关于本机显示声音衣橱穿搭变装配饰"
 )
 CLOCK_40_CHARS = " 0123456789:"
 
@@ -623,7 +624,7 @@ def resolve_default_cjk_font(explicit: Path | None) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "生成 BotBod 圆屏全量 GB2312 一级汉字 4-bpp 压缩 16/18/22/28 + 40px 时钟字库"
+            "生成 BotBod Muse Charm 全量 GB2312 一级汉字 4-bpp 压缩 16/18/22/28 + 40px 时钟字库"
         )
     )
     parser.add_argument(
@@ -712,7 +713,7 @@ def main() -> None:
     header = (
         "/*\n"
         " * Copyright (c) BotBod Contributors\n"
-        " * 由 gen_ui_fonts.py 生成的 BotBod 圆屏极简风格 16/18/22/28 px "
+        " * 由 gen_ui_fonts.py 生成的 Muse Charm 风格 16/18/22/28 px "
         "(4-bpp RLE+XOR) + 40 px (8-bpp) 字库\n"
         " * - 16/18/22 px：全量 GB2312 一级汉字(3,755) + 现代高频字 + 源码汉字 + 完整中英文标点\n"
         " * - 28 px：大号精简主标题与滑动确认标题"

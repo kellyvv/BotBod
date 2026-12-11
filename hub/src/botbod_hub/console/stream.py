@@ -27,6 +27,8 @@ _EVENT_TYPE_MAP: dict[str, tuple[str, str]] = {
     "approval_requested": ("approval", "收到高危物理审批请求"),
     "approval_resolved": ("approval", "物理审批已处理"),
     "device_invoke": ("device", "智能体调用物理硬件能力"),
+    "wardrobe_updated": ("device", "设备全身衣橱状态更新"),
+    "wardrobe_job_updated": ("device", "AI 衣帽间定制进度更新"),
 }
 
 

@@ -9,6 +9,7 @@ import {
   FlashIcon,
   Link01Icon,
   SlidersHorizontalIcon,
+  SparklesIcon,
   UsbIcon,
   Wifi01Icon,
 } from "@hugeicons/core-free-icons";
@@ -39,6 +40,7 @@ import {
   StatusDotLabel,
   SurfacePanel,
 } from "@/components/PanelPrimitives";
+import { WardrobeModal } from "@/components/WardrobeModal";
 import { useConsoleStore } from "@/lib/useConsoleStore";
 import {
   formatTimeMs,
@@ -170,6 +172,10 @@ export function DevicesPage() {
   const [updatingNodeId, setUpdatingNodeId] = useState<string | null>(null);
   const [unbindingDevice, setUnbindingDevice] = useState<DeviceItem | null>(null);
   const [unbindingBusy, setUnbindingBusy] = useState(false);
+  const [wardrobeNodeId, setWardrobeNodeId] = useState<string | null>(null);
+  const wardrobeDevice = wardrobeNodeId
+    ? (devices.find((d) => d.node_id === wardrobeNodeId) ?? null)
+    : null;
 
   // 四通道配网状态
   const [provMode, setProvMode] = useState<ProvisionMode>("usb_serial");
@@ -718,16 +724,28 @@ export function DevicesPage() {
                       </div>
                     </div>
 
-                    <GlassButton
-                      size="sm"
-                      material="tinted"
-                      className="shrink-0 bg-rose-500/10 text-rose-600 dark:bg-rose-500/15 dark:text-rose-300"
-                      icon={<HugeiconsIcon icon={Delete02Icon} />}
-                      iconPosition="start"
-                      onClick={() => setUnbindingDevice(dev)}
-                    >
-                      {t("devices.unbindBtn")}
-                    </GlassButton>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <GlassButton
+                        size="sm"
+                        material="tinted"
+                        className="shrink-0 bg-amber-500/12 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300"
+                        icon={<HugeiconsIcon icon={SparklesIcon} />}
+                        iconPosition="start"
+                        onClick={() => setWardrobeNodeId(dev.node_id)}
+                      >
+                        实时衣橱
+                      </GlassButton>
+                      <GlassButton
+                        size="sm"
+                        material="tinted"
+                        className="shrink-0 bg-rose-500/10 text-rose-600 dark:bg-rose-500/15 dark:text-rose-300"
+                        icon={<HugeiconsIcon icon={Delete02Icon} />}
+                        iconPosition="start"
+                        onClick={() => setUnbindingDevice(dev)}
+                      >
+                        {t("devices.unbindBtn")}
+                      </GlassButton>
+                    </div>
                   </div>
 
                   <div className="space-y-3 border-t border-slate-900/[0.06] pt-4 dark:border-white/[0.07]">
@@ -1329,6 +1347,13 @@ export function DevicesPage() {
           </div>
         </GlassDialogContent>
       </GlassDialog>
+
+      {/* 实时变装衣橱组合预览与一键下发弹窗 */}
+      <WardrobeModal
+        api={api}
+        device={wardrobeDevice}
+        onClose={() => setWardrobeNodeId(null)}
+      />
 
       {/* 解除硬件绑定二次确认弹窗 */}
       <GlassDialog

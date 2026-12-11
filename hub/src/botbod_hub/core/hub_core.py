@@ -49,6 +49,18 @@ from botbod_hub.core.state_machine import (
     TerminalStateMachine,
     normalize_terminal_state,
 )
+from botbod_hub.core.wardrobe import (
+    WardrobeAutoRules,
+    WardrobeStore,
+    default_wardrobe_state,
+    describe_wardrobe_zh,
+    evaluate_auto_wardrobe_rule,
+    merge_wardrobe_state,
+    normalize_effect_value,
+    parse_wardrobe_voice_intent,
+    validate_outfit_id,
+)
+from botbod_hub.core.wardrobe_studio import WardrobeCustomJob, WardrobeStudio
 from botbod_hub.media.errors import MediaPipelineError
 from botbod_hub.media.image_prep import MAX_RAW_IMAGE_BYTES, prepare_display_image
 from botbod_hub.media.pipeline import (
@@ -56,6 +68,7 @@ from botbod_hub.media.pipeline import (
     MAX_STAGED_TEXT_BYTES,
     MediaPipeline,
 )
+from botbod_hub.network.mdns import detect_lan_ipv4
 from botbod_hub.northbridge.mcp_inbox import HardwareVoiceInbox
 from botbod_hub.registry.models import DeviceProtocol, DeviceRecord, DeviceRegistrationInput
 from botbod_hub.registry.store import DeviceRegistry
@@ -109,6 +122,7 @@ _ADAPTER_BRIDGED_MCP_TOOLS: frozenset[str] = frozenset(
         "botbod_clock_control",
         "botbod_capture_snapshot",
         "botbod_read_sensors",
+        "botbod_set_wardrobe",
     }
 )
 _UUID4_STRICT_RE = re.compile(
@@ -212,22 +226,29 @@ class HubCore:
         self._interactive_cards: OrderedDict[str, dict[str, Any]] = OrderedDict()
         # 品牌中立中枢托管定时闹钟兜底表：node_id -> {alarm_id -> entry}
         self._hosted_clocks: dict[str, dict[str, dict[str, Any]]] = {}
+        # 节点全身 60 FPS 衣橱状态缓存、换装前快照（用于失败回滚）与局域网流下载基址缓存
+        self._node_wardrobe_states: dict[str, dict[str, Any]] = {}
+        self._node_wardrobe_prev_states: dict[str, dict[str, Any]] = {}
+        self._node_http_bases: dict[str, str] = {}
+        self.wardrobe_store = WardrobeStore(config.db_path.parent / "wardrobe")
+        self.wardrobe_studio = WardrobeStudio(
+            self.wardrobe_store,
+            on_job_updated=self._on_wardrobe_job_updated,
+            on_install_ready=self._on_wardrobe_studio_install_ready,
+        )
+        self._wardrobe_auto_task: asyncio.Task[None] | None = None
         self._ui_state_cb_id: str | None = self.event_bus.add_callback(
             self._on_internal_ui_state_event,
             event_types=("ui_state",),
         )
 
-    def add_approval_resolved_listener(
-        self, listener: Callable[[dict[str, Any]], Any]
-    ) -> None:
+    def add_approval_resolved_listener(self, listener: Callable[[dict[str, Any]], Any]) -> None:
         """注册物理审批终态脱敏摘要只读监听器。"""
         with self._lock:
             if listener not in self._approval_resolved_listeners:
                 self._approval_resolved_listeners.append(listener)
 
-    def remove_approval_resolved_listener(
-        self, listener: Callable[[dict[str, Any]], Any]
-    ) -> None:
+    def remove_approval_resolved_listener(self, listener: Callable[[dict[str, Any]], Any]) -> None:
         """注销物理审批终态只读监听器。"""
         with self._lock:
             try:
@@ -547,6 +568,11 @@ class HubCore:
             return
         self.router.load_all()
         await self.router.subscribe_all_events(self._on_adapter_outbound_event)
+        if self._wardrobe_auto_task is None or self._wardrobe_auto_task.done():
+            self._wardrobe_auto_task = asyncio.create_task(
+                self._wardrobe_auto_scheduler_loop(),
+                name="botbod-wardrobe-auto-scheduler",
+            )
         self._started = True
 
     async def shutdown(self) -> None:
@@ -584,6 +610,14 @@ class HubCore:
 
         for nid in tts_nodes:
             await self._interrupt_node_tts_streams(nid)
+
+        if self._wardrobe_auto_task is not None and not self._wardrobe_auto_task.done():
+            self._wardrobe_auto_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._wardrobe_auto_task
+        self._wardrobe_auto_task = None
+        with contextlib.suppress(Exception):
+            await self.wardrobe_studio.shutdown()
 
         if self.mcp_events is not None and callable(getattr(self.mcp_events, "aclose", None)):
             with contextlib.suppress(Exception):
@@ -882,6 +916,23 @@ class HubCore:
                         }
                     else:
                         raise
+            elif command == "botbod_set_wardrobe":
+                raw_node = params.get("node_id")
+                target_node = (
+                    str(raw_node).strip()
+                    if isinstance(raw_node, str) and raw_node.strip()
+                    else node_id
+                )
+                result_payload = await self.mcp_set_wardrobe(
+                    node_id=target_node,
+                    bot_id=bot_id,
+                    outfit_id=params.get("outfit_id"),
+                    custom_prompt=params.get("custom_prompt"),
+                    effect=params.get("effect"),
+                    auto_enabled=params.get("auto_enabled"),
+                    clear_all=bool(params.get("clear_all", False)),
+                    user_request=effective_user_req,
+                )
             else:
                 return
         except SecurityPolicyError as exc:
@@ -1086,10 +1137,9 @@ class HubCore:
                                         self._turn_stream_tts_emitted.popitem(last=False)
                         else:
                             # 仅在未收到前序流式增量分片时记录完整文本，防止流式汇总帧重复朗读
-                            if (
-                                not self._turn_reply_text_buf.get(reply_key)
-                                and not self._turn_stream_tts_emitted.get(reply_key, False)
-                            ):
+                            if not self._turn_reply_text_buf.get(
+                                reply_key
+                            ) and not self._turn_stream_tts_emitted.get(reply_key, False):
                                 buf = self._turn_reply_text_buf.setdefault(reply_key, [])
                                 buf.append(delta_text)
                                 self._turn_reply_text_buf.move_to_end(reply_key)
@@ -1569,6 +1619,157 @@ class HubCore:
                     modality=str(request.modality),
                 )
 
+            # 本地秒级语音/文本全身衣橱变装闭环（已有套装立即无线变身，未知新造型后台 AI 现做）
+            wd_intent = (
+                parse_wardrobe_voice_intent(
+                    merged_text,
+                    known_outfits=self.wardrobe_store.list_outfits(),
+                )
+                if merged_text
+                else None
+            )
+            if wd_intent is not None:
+                wd_task_id = f"wd-{uuid.uuid4().hex[:10]}"
+                try:
+                    # 采用非阻塞下发+后台确认，杜绝 BBP-Lite 单读循环自死锁白等超时
+                    wd_res = await self.mcp_set_wardrobe(
+                        node_id=request.node_id,
+                        bot_id=target_bot_id,
+                        outfit_id=wd_intent.outfit_id,
+                        custom_prompt=wd_intent.custom_prompt,
+                        effect=wd_intent.effect,
+                        clear_all=wd_intent.clear_all,
+                        user_request=merged_text,
+                        wait_device_timeout_s=1.5,
+                        wait_device_result=False,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    err_msg = sanitize_core_text(
+                        str(exc),
+                        max_chars=512,
+                        fallback=exc.__class__.__name__,
+                    )
+                    recs = self.state_machine.fail_and_recover(
+                        request.node_id,
+                        target_bot_id,
+                        error_message=err_msg,
+                        turn_id=request.turn_id,
+                    )
+                    await self.event_bus.apublish(
+                        HubEvent(
+                            event_type="task_error",
+                            node_id=request.node_id,
+                            bot_id=target_bot_id,
+                            session_id=session_id,
+                            turn_id=request.turn_id,
+                            task_id=wd_task_id,
+                            payload={
+                                "code": str(
+                                    getattr(exc, "mcp_code", None)
+                                    or getattr(exc, "code", "WARDROBE_FAILED")
+                                ),
+                                "message": err_msg,
+                                "retryable": False,
+                            },
+                        )
+                    )
+                    for rec in recs:
+                        await self.event_bus.apublish(
+                            HubEvent(
+                                event_type="agent_status",
+                                node_id=request.node_id,
+                                bot_id=target_bot_id,
+                                session_id=session_id,
+                                turn_id=request.turn_id,
+                                payload={"state": rec.to_state.value, "detail": rec.reason},
+                            )
+                        )
+                    raise
+                reply_text = wd_intent.reply_zh or str(wd_res.get("summary") or "穿搭已更新")
+                await self.memory.aappend_message(
+                    node_id=request.node_id,
+                    bot_id=target_bot_id,
+                    session_id=session_id,
+                    turn_id=request.turn_id,
+                    role="assistant",
+                    content=reply_text,
+                    modality="text",
+                )
+                self.state_machine.mark_turn_dispatched(
+                    request.node_id,
+                    target_bot_id,
+                    request.turn_id,
+                    f"wardrobe:{wd_task_id}",
+                )
+                with contextlib.suppress(CoreError):
+                    self.state_machine.transition(
+                        request.node_id,
+                        target_bot_id,
+                        TerminalState.RESPONDING,
+                        reason="wardrobe_voice_reply",
+                        turn_id=request.turn_id,
+                        task_id=wd_task_id,
+                        allow_same=True,
+                    )
+                await self.event_bus.apublish(
+                    HubEvent(
+                        event_type="text_delta",
+                        node_id=request.node_id,
+                        bot_id=target_bot_id,
+                        session_id=session_id,
+                        turn_id=request.turn_id,
+                        task_id=wd_task_id,
+                        payload={"text": reply_text, "final": True},
+                    )
+                )
+                if self.media.config.auto_tts_on_bot_reply and reply_text:
+                    with contextlib.suppress(Exception):
+                        await self.mcp_speak(
+                            node_id=request.node_id,
+                            bot_id=target_bot_id,
+                            text=reply_text,
+                            priority="normal",
+                            interrupt=False,
+                            user_request=merged_text,
+                        )
+                with contextlib.suppress(CoreError):
+                    self.state_machine.transition(
+                        request.node_id,
+                        target_bot_id,
+                        TerminalState.IDLE,
+                        reason="wardrobe_voice_done",
+                        turn_id=request.turn_id,
+                        task_id=wd_task_id,
+                        allow_same=True,
+                    )
+                await self.event_bus.apublish(
+                    HubEvent(
+                        event_type="task_done",
+                        node_id=request.node_id,
+                        bot_id=target_bot_id,
+                        session_id=session_id,
+                        turn_id=request.turn_id,
+                        task_id=wd_task_id,
+                        payload={
+                            "ok": True,
+                            "wardrobe": wd_res.get("wardrobe"),
+                            "job_id": wd_res.get("job_id"),
+                            "summary_text": reply_text,
+                        },
+                    )
+                )
+                return TurnAck(
+                    turn_id=request.turn_id,
+                    node_id=request.node_id,
+                    bot_id=target_bot_id,
+                    session_id=session_id,
+                    accepted=True,
+                    task_id=wd_task_id,
+                    state=TerminalState.IDLE,
+                    queue_status=None,
+                    transcript_text=transcript_text,
+                )
+
             audio_ref = request.audio_ref
             media_items: list[MediaItem] | None = list(request.items) if request.items else None
             effective_text = merged_text if merged_text else None
@@ -1815,9 +2016,7 @@ class HubCore:
         # 清理该轮次可能残留的流式自动播报文本缓冲，避免打断后串入下轮播报
         with self._lock:
             cleanup_keys = {
-                (node_id, target_bot_id, k)
-                for k in (turn_id, task_id, effective_session, "_")
-                if k
+                (node_id, target_bot_id, k) for k in (turn_id, task_id, effective_session, "_") if k
             }
             for ck in cleanup_keys:
                 self._turn_reply_text_buf.pop(ck, None)
@@ -2845,9 +3044,7 @@ class HubCore:
                         _CTRL_TEXT_RE.sub(" ", sv).strip() if isinstance(sv, str) else sv
                     )
             if dot_cmd == "display.show_card":
-                invoke_params.setdefault(
-                    "title", self._truncate_utf8_text(title, max_bytes=64)
-                )
+                invoke_params.setdefault("title", self._truncate_utf8_text(title, max_bytes=64))
                 invoke_params.setdefault(
                     "body", self._truncate_utf8_text(body, max_bytes=512, preserve_newlines=True)
                 )
@@ -3251,8 +3448,10 @@ class HubCore:
         valid_hour: int | None = None
         valid_minute: int | None = None
         if clean_action == "set_timer":
-            if isinstance(seconds, bool) or not isinstance(seconds, int) or not (
-                1 <= seconds <= 86400
+            if (
+                isinstance(seconds, bool)
+                or not isinstance(seconds, int)
+                or not (1 <= seconds <= 86400)
             ):
                 raise SecurityPolicyError(
                     InternalSecurityErrorCode.POLICY_BLOCKED,
@@ -3383,9 +3582,7 @@ class HubCore:
                 assert valid_hour is not None and valid_minute is not None
                 alarm_id = f"alm-{uuid.uuid4().hex[:8]}"
                 kind = "alarm"
-                trigger_ms, delay_s = self._compute_next_alarm_trigger_ms(
-                    valid_hour, valid_minute
-                )
+                trigger_ms, delay_s = self._compute_next_alarm_trigger_ms(valid_hour, valid_minute)
             task = asyncio.create_task(
                 self._fire_hosted_clock(
                     node_id=target_node,
@@ -3801,6 +3998,734 @@ class HubCore:
                     "audit_entry_hash": decision.audit_entry_hash or ("0" * 64),
                 }
             raise
+
+    @staticmethod
+    def is_loopback_http_url(url: str | None) -> bool:
+        """判断给定 HTTP 基址是否指向本机回环地址（严禁误覆盖真实局域网路由）。"""
+        if not url:
+            return False
+        from urllib.parse import urlparse
+
+        parsed = urlparse(url.strip())
+        host = (parsed.hostname or "").strip().lower()
+        return host in {"127.0.0.1", "localhost", "::1", "0.0.0.0", "testserver"}
+
+    def get_node_http_base(self, node_id: str) -> str | None:
+        """读取物理终端最近一次握手记录的可达中枢 HTTP 基址。"""
+        clean_node = str(node_id or "").strip()
+        if not clean_node:
+            return None
+        with self._lock:
+            return self._node_http_bases.get(clean_node)
+
+    def set_node_http_base(self, node_id: str, base_url: str | None) -> None:
+        """记录物理终端连接所用的中枢局域网 HTTP 基址（绝不被回环控制台地址覆盖）。"""
+        clean_node = str(node_id or "").strip()
+        clean_base = str(base_url or "").strip().rstrip("/")
+        if clean_node and clean_base.startswith(("http://", "https://")):
+            with self._lock:
+                existing = self._node_http_bases.get(clean_node)
+                if (
+                    existing
+                    and not self.is_loopback_http_url(existing)
+                    and self.is_loopback_http_url(clean_base)
+                ):
+                    return
+                self._node_http_bases[clean_node] = clean_base
+
+    def resolve_wardrobe_stream_base_url(
+        self,
+        node_id: str | None = None,
+        *,
+        override_base_url: str | None = None,
+    ) -> str:
+        """解析设备可达的中枢下载基址（非回环覆盖 -> 设备握手非回环 -> 局域网 IPv4 -> 兜底）。"""
+        recorded: str | None = None
+        if node_id:
+            with self._lock:
+                recorded = self._node_http_bases.get(node_id.strip())
+        clean_override = (
+            override_base_url.strip().rstrip("/")
+            if override_base_url and override_base_url.strip().startswith(("http://", "https://"))
+            else None
+        )
+        if clean_override and not self.is_loopback_http_url(clean_override):
+            return clean_override
+        if recorded and not self.is_loopback_http_url(recorded):
+            return recorded
+        scheme = "https" if getattr(self.config, "tls_enabled", False) else "http"
+        port = int(getattr(self.config, "http_port", 8080) or 8080)
+        host = str(getattr(self.config, "http_host", "127.0.0.1") or "127.0.0.1").strip()
+        if host in {"0.0.0.0", "::", ""}:
+            lan_ip = detect_lan_ipv4()
+            if lan_ip:
+                return f"{scheme}://{lan_ip}:{port}"
+            host = "127.0.0.1"
+        if recorded:
+            return recorded
+        if clean_override:
+            return clean_override
+        return f"{scheme}://{host}:{port}"
+
+    def get_wardrobe_state(self, node_id: str) -> dict[str, Any]:
+        """读取指定物理终端当前已同步的全身衣橱穿搭状态。"""
+        clean_node = str(node_id or "").strip()
+        with self._lock:
+            saved = self._node_wardrobe_states.get(clean_node)
+            state = dict(saved) if saved is not None else default_wardrobe_state()
+        rules = self.wardrobe_store.get_auto_rules()
+        state["auto_enabled"] = bool(rules.auto_enabled)
+        rec = self.wardrobe_store.get_outfit(str(state.get("outfit_id") or "default"))
+        if rec is not None:
+            state["outfit_name"] = rec.name_zh
+            if not state.get("pack_id"):
+                state["pack_id"] = rec.pack_id
+        return state
+
+    def clear_wardrobe_cache(self, node_id: str) -> None:
+        """解除绑定设备时清理其内存衣橱状态与基址缓存。"""
+        clean_node = str(node_id or "").strip()
+        if clean_node:
+            with self._lock:
+                self._node_wardrobe_states.pop(clean_node, None)
+                self._node_wardrobe_prev_states.pop(clean_node, None)
+                self._node_http_bases.pop(clean_node, None)
+
+    def get_wardrobe_catalog_view(self) -> dict[str, Any]:
+        """返回完整衣橱目录、定制工坊任务进度与自动穿搭规则。"""
+        return self.wardrobe_store.build_catalog_payload(
+            jobs=self.wardrobe_studio.list_jobs(limit=20),
+        )
+
+    async def sync_wardrobe_state(
+        self,
+        node_id: str,
+        *,
+        timeout_s: float = 0.6,
+    ) -> tuple[dict[str, Any], str]:
+        """经 BBP-Lite 向在线设备查询 wardrobe.get 实况并刷新缓存，超时回退缓存。"""
+        clean_node = str(node_id or "").strip()
+        dev = self.registry.get_device(clean_node)
+        cached = self.get_wardrobe_state(clean_node)
+        if dev is None or not dev.online:
+            return cached, "hub_cached"
+        effective_bot = dev.active_bot_id or self.router.get_active_bot(clean_node) or "system"
+        try:
+            dev_res = await self._dispatch_device_invoke(
+                node_id=clean_node,
+                bot_id=effective_bot,
+                command="wardrobe.get",
+                params={},
+                timeout_s=timeout_s,
+            )
+            dev_wd = dev_res.get("wardrobe") if isinstance(dev_res, Mapping) else None
+            if isinstance(dev_wd, Mapping):
+                synced = merge_wardrobe_state(cached, dev_wd)
+                with self._lock:
+                    self._node_wardrobe_states[clean_node] = dict(synced)
+                return self.get_wardrobe_state(clean_node), "device_live"
+        except CoreError:
+            pass
+        return cached, "hub_cached"
+
+    async def push_wardrobe_catalog_to_device(
+        self,
+        node_id: str,
+        *,
+        wait_result: bool = False,
+        timeout_s: float = 1.0,
+    ) -> bool:
+        """向指定在线设备同步最新全身套装清单、AI 定制进度摘要与自动穿搭总开关。"""
+        clean_node = str(node_id or "").strip()
+        dev = self.registry.get_device(clean_node)
+        if dev is None or not dev.online:
+            return False
+        effective_bot = dev.active_bot_id or self.router.get_active_bot(clean_node) or "system"
+        outfits = [rec.to_device_catalog_entry() for rec in self.wardrobe_store.list_outfits()[:12]]
+        custom_zh, custom_en = self.wardrobe_studio.active_job_summary()
+        rules = self.wardrobe_store.get_auto_rules()
+        params = {
+            "outfits": outfits,
+            "custom_status_zh": custom_zh,
+            "custom_status_en": custom_en,
+            "auto_enabled": bool(rules.auto_enabled),
+        }
+        if wait_result:
+            try:
+                await self._dispatch_device_invoke(
+                    node_id=clean_node,
+                    bot_id=effective_bot,
+                    command="wardrobe.sync_catalog",
+                    params=params,
+                    timeout_s=timeout_s,
+                )
+                return True
+            except CoreError:
+                return False
+        await self.event_bus.apublish(
+            HubEvent(
+                event_type="device_invoke",
+                node_id=clean_node,
+                bot_id=effective_bot,
+                payload={
+                    "invoke_id": f"inv-{uuid.uuid4().hex[:12]}",
+                    "command": "wardrobe.sync_catalog",
+                    "params": params,
+                    "timeout_ms": int(timeout_s * 1000),
+                },
+            )
+        )
+        return True
+
+    async def _broadcast_wardrobe_catalog_online(self) -> None:
+        for dev in self.registry.list_devices():
+            if dev.online:
+                with contextlib.suppress(Exception):
+                    await self.push_wardrobe_catalog_to_device(dev.node_id, wait_result=False)
+
+    async def _on_wardrobe_job_updated(self, job: WardrobeCustomJob) -> None:
+        await self.event_bus.apublish(
+            HubEvent(
+                event_type="wardrobe_job_updated",
+                node_id=job.node_id,
+                bot_id=None,
+                payload=job.to_dict(),
+            )
+        )
+        await self._broadcast_wardrobe_catalog_online()
+
+    async def _on_wardrobe_studio_install_ready(
+        self,
+        node_id: str,
+        outfit_id: str,
+        default_effect: str,
+    ) -> None:
+        dev = self.registry.get_device(node_id)
+        if dev is None or not dev.online:
+            return
+        await self.mcp_set_wardrobe(
+            node_id=node_id,
+            bot_id=dev.active_bot_id or self.router.get_active_bot(node_id) or "system",
+            outfit_id=outfit_id,
+            effect=default_effect if default_effect != "none" else None,
+            user_request=f"wardrobe_studio_ready:{outfit_id}",
+            wait_device_result=False,
+        )
+
+    async def handle_device_wardrobe_event(
+        self,
+        node_id: str,
+        payload: Mapping[str, Any],
+        *,
+        base_url: str | None = None,
+    ) -> None:
+        """处理物理圆屏上行的 wardrobe.event（目录同步、触屏选装、自动开关、变身回执）。"""
+        clean_node = str(node_id or "").strip()
+        if base_url:
+            self.set_node_http_base(clean_node, base_url)
+        action = str(payload.get("action") or "").strip().lower()
+        dev = self.registry.get_device(clean_node)
+        effective_bot = (
+            (dev.active_bot_id if dev is not None else None)
+            or self.router.get_active_bot(clean_node)
+            or "system"
+        )
+
+        if action == "catalog_req":
+            oid = str(payload.get("outfit_id") or "").strip().lower()
+            if oid:
+                cur = self.get_wardrobe_state(clean_node)
+                merged = merge_wardrobe_state(cur, {"outfit_id": oid, "installing": False})
+                with self._lock:
+                    self._node_wardrobe_states[clean_node] = dict(merged)
+            await self.push_wardrobe_catalog_to_device(clean_node, wait_result=False)
+            return
+
+        if action == "select_outfit":
+            oid = str(payload.get("outfit_id") or "").strip().lower()
+            if oid:
+                with contextlib.suppress(CoreError, SecurityPolicyError, ValueError):
+                    await self.mcp_set_wardrobe(
+                        node_id=clean_node,
+                        bot_id=effective_bot,
+                        outfit_id=oid,
+                        user_request=f"device_touch_select:{oid}",
+                        wait_device_result=False,
+                        base_url=base_url,
+                    )
+            return
+
+        if action == "set_auto":
+            auto_on = bool(payload.get("auto_enabled"))
+            await self.update_wardrobe_auto_rules(
+                {"auto_enabled": auto_on},
+                apply_now=auto_on,
+                base_url=base_url,
+            )
+            return
+
+        if action == "set_effect":
+            raw_fx = str(payload.get("effect") or "").strip().lower()
+            if raw_fx:
+                cur = self.get_wardrobe_state(clean_node)
+                merged = merge_wardrobe_state(cur, {"effect": raw_fx})
+                with self._lock:
+                    self._node_wardrobe_states[clean_node] = dict(merged)
+                await self.event_bus.apublish(
+                    HubEvent(
+                        event_type="wardrobe_updated",
+                        node_id=clean_node,
+                        bot_id=effective_bot,
+                        payload={
+                            "node_id": clean_node,
+                            "wardrobe": dict(merged),
+                            "summary": describe_wardrobe_zh(merged),
+                            "source": "device_touch_effect",
+                        },
+                    )
+                )
+            return
+
+        if action == "install_done":
+            ok = bool(payload.get("ok"))
+            oid = str(payload.get("outfit_id") or "").strip().lower()
+            cur_dev_oid = str(payload.get("current_outfit_id") or "").strip().lower()
+            pack_id = str(payload.get("pack_id") or "").strip()
+            elapsed_ms = int(payload.get("elapsed_ms") or 0)
+            err_text = str(payload.get("error") or "").strip()
+            cur = self.get_wardrobe_state(clean_node)
+            with self._lock:
+                prev_state = self._node_wardrobe_prev_states.pop(clean_node, None)
+            if ok:
+                patch: dict[str, Any] = {
+                    "installing": False,
+                    "progress_pct": 100,
+                }
+                if oid:
+                    patch["outfit_id"] = oid
+                    rec = self.wardrobe_store.get_outfit(oid)
+                    if rec is not None:
+                        patch["outfit_name"] = rec.name_zh
+                        patch["pack_id"] = pack_id or rec.pack_id
+                elif pack_id:
+                    patch["pack_id"] = pack_id
+                merged = merge_wardrobe_state(cur, patch)
+            else:
+                # 换装失败时回滚到设备实态（清零回退保底则切 default，未触盘则还原旧装）
+                fallback_base = dict(prev_state) if prev_state is not None else dict(cur)
+                resolved_oid = cur_dev_oid or str(fallback_base.get("outfit_id") or "default")
+                rec_fb = self.wardrobe_store.get_outfit(resolved_oid)
+                fail_patch: dict[str, Any] = {
+                    "outfit_id": resolved_oid,
+                    "outfit_name": rec_fb.name_zh if rec_fb is not None else resolved_oid,
+                    "installing": False,
+                    "progress_pct": 0,
+                    "pack_id": pack_id
+                    if pack_id
+                    else (
+                        ""
+                        if cur_dev_oid == "default"
+                        else str(fallback_base.get("pack_id") or "")
+                    ),
+                }
+                merged = merge_wardrobe_state(fallback_base, fail_patch)
+            with self._lock:
+                self._node_wardrobe_states[clean_node] = dict(merged)
+            summary = (
+                f"{describe_wardrobe_zh(merged)}（耗时 {elapsed_ms} ms）"
+                if ok
+                else f"无线换装失败：{err_text or '已安全回退'}（当前：{merged['outfit_name']}）"
+            )
+            await self.event_bus.apublish(
+                HubEvent(
+                    event_type="wardrobe_updated",
+                    node_id=clean_node,
+                    bot_id=effective_bot,
+                    payload={
+                        "node_id": clean_node,
+                        "wardrobe": dict(merged),
+                        "summary": summary,
+                        "source": "device_install_done",
+                        "install_ok": ok,
+                        "elapsed_ms": elapsed_ms,
+                        "error": err_text or None,
+                    },
+                )
+            )
+            await self.push_wardrobe_catalog_to_device(clean_node, wait_result=False)
+
+    async def submit_custom_wardrobe_outfit(
+        self,
+        *,
+        prompt: str,
+        name_zh: str | None = None,
+        name_en: str | None = None,
+        node_id: str | None = None,
+        auto_install: bool = True,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        """提交 AI 无限衣橱后台定制任务（完成后自动入库并可选无线推送目标设备）。"""
+        if node_id and base_url:
+            self.set_node_http_base(node_id, base_url)
+        try:
+            job = await self.wardrobe_studio.submit_custom_job(
+                prompt=prompt,
+                name_zh=name_zh,
+                name_en=name_en,
+                node_id=node_id,
+                auto_install=auto_install,
+            )
+        except ValueError as exc:
+            raise CoreError(CoreErrorCode.INVALID_ARGUMENT, str(exc), node_id=node_id) from exc
+        return {
+            "ok": True,
+            "job": job.to_dict(),
+            "summary": f"已启动 AI 衣帽间定制「{job.name_zh}」",
+        }
+
+    async def update_wardrobe_auto_rules(
+        self,
+        patch: Mapping[str, Any],
+        *,
+        apply_now: bool = False,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        """更新每日/昼夜/天气自动换装规则，并同步全部在线微雪终端。"""
+        rules = self.wardrobe_store.update_auto_rules(patch)
+        await self._broadcast_wardrobe_catalog_online()
+        applied_nodes: list[dict[str, Any]] = []
+        if apply_now and rules.auto_enabled:
+            applied_nodes = await self.evaluate_and_apply_auto_wardrobe(base_url=base_url)
+        return {
+            "ok": True,
+            "auto_rules": rules.to_dict(),
+            "applied_nodes": applied_nodes,
+        }
+
+    async def evaluate_and_apply_auto_wardrobe(
+        self,
+        *,
+        node_id: str | None = None,
+        now: Any = None,
+        weather: str | None = None,
+        base_url: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """按当前自动换装规则对指定或全部在线终端评估并触发无线换装。"""
+        rules: WardrobeAutoRules = self.wardrobe_store.get_auto_rules()
+        if not rules.auto_enabled:
+            return []
+        outfits = self.wardrobe_store.list_outfits()
+        targets = (
+            [self.registry.get_device(node_id)]
+            if node_id
+            else list(self.registry.list_devices())
+        )
+        applied: list[dict[str, Any]] = []
+        for dev in targets:
+            if dev is None or not dev.online:
+                continue
+            cur = self.get_wardrobe_state(dev.node_id)
+            if cur.get("installing"):
+                continue
+            rec = evaluate_auto_wardrobe_rule(
+                rules,
+                outfits,
+                now=now,
+                weather=weather,
+                current_outfit=str(cur.get("outfit_id") or "default"),
+                current_effect=str(cur.get("effect") or "none"),
+            )
+            if rec is None:
+                continue
+            effective_bot = (
+                getattr(dev, "active_bot_id", None)
+                or self.router.get_active_bot(dev.node_id)
+                or "system"
+            )
+            try:
+                await self.mcp_set_wardrobe(
+                    node_id=dev.node_id,
+                    bot_id=effective_bot,
+                    outfit_id=rec.outfit_id if rec.outfit_id != cur.get("outfit_id") else None,
+                    effect=rec.effect,
+                    user_request=f"auto_wardrobe:{rec.reason_code}",
+                    wait_device_result=False,
+                    base_url=base_url,
+                )
+                applied.append(
+                    {
+                        "node_id": dev.node_id,
+                        "outfit_id": rec.outfit_id,
+                        "effect": rec.effect,
+                        "reason_code": rec.reason_code,
+                        "reason_zh": rec.reason_zh,
+                    }
+                )
+            except (CoreError, SecurityPolicyError):
+                continue
+        return applied
+
+    async def _wardrobe_auto_scheduler_loop(self) -> None:
+        """中枢后台轻量自动穿搭周期评估器（每 60 秒巡检一次，零性能开销）。"""
+        try:
+            while True:
+                await asyncio.sleep(60.0)
+                with contextlib.suppress(Exception):
+                    await self.evaluate_and_apply_auto_wardrobe()
+        except asyncio.CancelledError:
+            raise
+
+    async def mcp_set_wardrobe(
+        self,
+        *,
+        node_id: str | None,
+        bot_id: str | None,
+        outfit_id: str | None = None,
+        custom_prompt: str | None = None,
+        effect: str | None = None,
+        auto_enabled: bool | None = None,
+        clear_all: bool = False,
+        user_request: str | None = None,
+        wait_device_timeout_s: float = 1.5,
+        wait_device_result: bool = True,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        """品牌中立全身衣橱统一入口：无线切换全身 60 FPS 套装、AI 现做新衣、氛围粒子与自动规则。"""
+        target_node = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
+        if target_node and base_url:
+            self.set_node_http_base(target_node, base_url)
+
+        clean_outfit_id: str | None = None
+        clean_effect: str | None = None
+        clean_prompt: str | None = None
+
+        try:
+            if clear_all:
+                clean_outfit_id = "default"
+                clean_effect = "none"
+            if outfit_id is not None and str(outfit_id).strip():
+                clean_outfit_id = validate_outfit_id(outfit_id)
+            if effect is not None and str(effect).strip():
+                clean_effect = normalize_effect_value(effect)
+            if custom_prompt is not None and str(custom_prompt).strip():
+                clean_prompt = str(custom_prompt).strip()
+                if len(clean_prompt) < 2 or len(clean_prompt) > 120:
+                    raise ValueError("定制服装描述 custom_prompt 长度需在 2 至 120 字之间")
+        except ValueError as exc:
+            raise CoreError(
+                CoreErrorCode.INVALID_ARGUMENT,
+                str(exc),
+                node_id=target_node,
+                bot_id=bot_id,
+            ) from exc
+
+        policy_params: dict[str, Any] = {}
+        if clean_outfit_id is not None:
+            policy_params["outfit_id"] = clean_outfit_id
+        if clean_prompt is not None:
+            policy_params["custom_prompt"] = clean_prompt
+        if clean_effect is not None:
+            policy_params["effect"] = clean_effect
+        if auto_enabled is not None:
+            policy_params["auto_enabled"] = bool(auto_enabled)
+        if clear_all:
+            policy_params["clear_all"] = True
+
+        policy_state = self.registry.get_policy_state(target_node) if target_node else None
+        decision = self.policy.evaluate_or_raise(
+            PolicyContext(
+                command="botbod_set_wardrobe",
+                node_id=target_node,
+                bot_id=bot_id,
+                params=policy_params,
+                device=policy_state,
+                user_request=user_request,
+            )
+        )
+        assert target_node is not None
+        effective_bot = bot_id or self.router.get_active_bot(target_node) or "system"
+        audit_hash = decision.audit_entry_hash or ("0" * 64)
+
+        if auto_enabled is not None:
+            self.wardrobe_store.update_auto_rules({"auto_enabled": bool(auto_enabled)})
+
+        # 分支 A：触发 AI 后台定制新衣工坊
+        if clean_prompt is not None:
+            job_res = await self.submit_custom_wardrobe_outfit(
+                prompt=clean_prompt,
+                node_id=target_node,
+                auto_install=True,
+                base_url=base_url,
+            )
+            cur_state = self.get_wardrobe_state(target_node)
+            job_obj = job_res["job"]
+            summary = f"正在衣帽间为你量身定制「{job_obj['name_zh']}」，做好马上无线变身亮相！"
+            return {
+                "ok": True,
+                "applied": True,
+                "mode": "custom_job",
+                "node_id": target_node,
+                "wardrobe": cur_state,
+                "job_id": job_obj["job_id"],
+                "job": job_obj,
+                "summary": summary,
+                "source": "wardrobe_studio",
+                "audit_entry_hash": audit_hash,
+            }
+
+        cur_state = self.get_wardrobe_state(target_node)
+        merged_state = dict(cur_state)
+        if auto_enabled is not None:
+            merged_state["auto_enabled"] = bool(auto_enabled)
+
+        mode = "noop"
+        source = "hub_cached"
+
+        # 分支 B：无线热写切换全身 60 FPS 套装（携带受控一次性令牌流 URL + 字节长度 + SHA-256）
+        if clean_outfit_id is not None:
+            try:
+                tok, rec = self.wardrobe_store.issue_stream_token(clean_outfit_id, target_node)
+            except ValueError as exc:
+                raise CoreError(
+                    CoreErrorCode.INVALID_ARGUMENT,
+                    str(exc),
+                    node_id=target_node,
+                    bot_id=bot_id,
+                ) from exc
+
+            stream_base = self.resolve_wardrobe_stream_base_url(
+                target_node,
+                override_base_url=base_url,
+            )
+            stream_url = f"{stream_base}/v1/wardrobe/outfits/{rec.id}/stream?tok={tok}"
+            eff_to_apply = clean_effect if clean_effect is not None else rec.default_effect
+            install_params: dict[str, Any] = {
+                "outfit_id": rec.id,
+                "name": rec.name_zh,
+                "url": stream_url,
+                "size_bytes": int(rec.size_bytes),
+                "sha256": rec.sha256,
+                "effect": eff_to_apply,
+            }
+            mode = "install_outfit"
+            with self._lock:
+                # 记录换装前状态，若无线写盘中途失败可精确回滚，绝不残留错误的新套装名
+                if not cur_state.get("installing"):
+                    self._node_wardrobe_prev_states[target_node] = dict(cur_state)
+            merged_state = merge_wardrobe_state(
+                merged_state,
+                {
+                    "outfit_id": rec.id,
+                    "outfit_name": rec.name_zh,
+                    "effect": eff_to_apply,
+                    "installing": True,
+                    "progress_pct": 5,
+                    "pack_id": rec.pack_id,
+                },
+            )
+            if wait_device_result:
+                try:
+                    await self._dispatch_device_invoke(
+                        node_id=target_node,
+                        bot_id=effective_bot,
+                        command="wardrobe.install_outfit",
+                        params=install_params,
+                        timeout_s=wait_device_timeout_s,
+                    )
+                    source = "device_installing"
+                except CoreError as exc:
+                    if exc.code != CoreErrorCode.DEVICE_INVOKE_TIMEOUT:
+                        raise
+                    source = "hub_pushed"
+            else:
+                source = "hub_pushed"
+                await self.event_bus.apublish(
+                    HubEvent(
+                        event_type="device_invoke",
+                        node_id=target_node,
+                        bot_id=effective_bot,
+                        payload={
+                            "invoke_id": f"inv-{uuid.uuid4().hex[:12]}",
+                            "command": "wardrobe.install_outfit",
+                            "params": install_params,
+                            "timeout_ms": int(wait_device_timeout_s * 1000),
+                        },
+                    )
+                )
+
+        # 分支 C：仅切换极简纯程序化氛围粒子或自动穿搭总开关
+        elif clean_effect is not None or auto_enabled is not None:
+            mode = "set_effect" if clean_effect is not None else "auto_config"
+            set_params: dict[str, Any] = {}
+            if clean_effect is not None:
+                set_params["effect"] = clean_effect
+                merged_state["effect"] = clean_effect
+            if auto_enabled is not None:
+                set_params["auto_enabled"] = bool(auto_enabled)
+                merged_state["auto_enabled"] = bool(auto_enabled)
+            if clear_all:
+                set_params["clear_all"] = True
+            if wait_device_result:
+                try:
+                    dev_res = await self._dispatch_device_invoke(
+                        node_id=target_node,
+                        bot_id=effective_bot,
+                        command="wardrobe.set",
+                        params=set_params,
+                        timeout_s=wait_device_timeout_s,
+                    )
+                    dev_wd = dev_res.get("wardrobe") if isinstance(dev_res, Mapping) else None
+                    if isinstance(dev_wd, Mapping):
+                        merged_state = merge_wardrobe_state(merged_state, dev_wd)
+                    source = "device_local"
+                except CoreError as exc:
+                    if exc.code != CoreErrorCode.DEVICE_INVOKE_TIMEOUT:
+                        raise
+                    source = "hub_pushed"
+            else:
+                source = "hub_pushed"
+                await self.event_bus.apublish(
+                    HubEvent(
+                        event_type="device_invoke",
+                        node_id=target_node,
+                        bot_id=effective_bot,
+                        payload={
+                            "invoke_id": f"inv-{uuid.uuid4().hex[:12]}",
+                            "command": "wardrobe.set",
+                            "params": set_params,
+                            "timeout_ms": int(wait_device_timeout_s * 1000),
+                        },
+                    )
+                )
+
+        with self._lock:
+            self._node_wardrobe_states[target_node] = dict(merged_state)
+
+        summary = describe_wardrobe_zh(merged_state)
+        await self.event_bus.apublish(
+            HubEvent(
+                event_type="wardrobe_updated",
+                node_id=target_node,
+                bot_id=effective_bot,
+                payload={
+                    "node_id": target_node,
+                    "wardrobe": dict(merged_state),
+                    "mode": mode,
+                    "summary": summary,
+                    "source": source,
+                },
+            )
+        )
+        return {
+            "ok": True,
+            "applied": True,
+            "mode": mode,
+            "node_id": target_node,
+            "wardrobe": dict(merged_state),
+            "summary": summary,
+            "source": source,
+            "audit_entry_hash": audit_hash,
+        }
 
 
 __all__ = ["HubCore"]
