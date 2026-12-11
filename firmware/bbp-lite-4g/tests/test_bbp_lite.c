@@ -822,7 +822,7 @@ static void test_four_byte_utf8_emoji_and_error_passthrough(void) {
     snprintf(g_buf, sizeof(g_buf),
              "{\"version\":\"1.0\",\"type\":\"ui.card\",\"id\":\"em-c1\","
              "\"ts\":1,\"seq\":2,\"payload\":{"
-             "\"card_id\":\"c1\",\"title\":\"%s\",\"body\":\"%s\","
+             "\"card_id\":\"c1\",\"title\":\"%.512s\",\"body\":\"%.8192s\","
              "\"urgency\":\"normal\",\"ttl_seconds\":30}}",
              g_emoji_str, g_big_str);
     ASSERT_EQ_INT(BBP_OK, bbp_envelope_decode(g_buf, strlen(g_buf), &g_env_out));
@@ -839,7 +839,7 @@ static void test_four_byte_utf8_emoji_and_error_passthrough(void) {
              "\"approval_id\":\"77777777-7777-4777-8777-777777777777\","
              "\"interaction_id\":\"88888888-8888-4888-8888-888888888888\","
              "\"nonce_token\":\"bb_nonce_once_abcdef0123456789abcdef0123456789\","
-             "\"bot_id\":\"grok-bot\",\"action\":\"%s\",\"title\":\"%s\",\"summary\":\"%s\","
+             "\"bot_id\":\"grok-bot\",\"action\":\"%.512s\",\"title\":\"%.384s\",\"summary\":\"%.2048s\","
              "\"risk_level\":\"low\",\"ttl_seconds\":60,\"expires_at_ms\":99999}}",
              g_emoji_str, g_big_str, g_buf2);
     ASSERT_EQ_INT(BBP_OK, bbp_envelope_decode(g_buf, strlen(g_buf), &g_env_out));

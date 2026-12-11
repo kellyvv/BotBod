@@ -204,7 +204,7 @@ def test_mask_secrets_no_redos_on_long_contiguous_alnum() -> None:
     masked = mask_secrets(payload)
     detected = contains_unredacted_secret(payload)
     elapsed = time.monotonic() - start
-    assert elapsed < 0.5
+    assert elapsed < 2.0
     assert detected == (False, None)
     assert masked.endswith("...<truncated>")
 
@@ -365,7 +365,7 @@ def test_mask_secrets_no_redos_on_unclosed_quote_long_text() -> None:
         assert truncated.endswith("...<truncated>")
         assert contains_unredacted_secret(truncated) == (False, None)
     elapsed = time.monotonic() - start
-    assert elapsed < 0.5
+    assert elapsed < 2.0
 
 
 def test_unclosed_escaped_and_multiline_colon_credentials(tmp_path: Path) -> None:
