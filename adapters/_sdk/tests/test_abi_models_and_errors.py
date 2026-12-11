@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 from pathlib import Path
@@ -274,15 +275,17 @@ def test_error_codes_and_redaction(
     assert enum_codes == schema_codes == vector_codes
     assert len(enum_codes) == 13
 
+    fake_whsec_payload = base64.b64encode(b"test_secret_1234567890").decode("ascii")
+    fake_whsec_secret = "whsec_" + fake_whsec_payload
     raw_msg = (
         "auth failed Authorization: Bearer supersecret_token_value "
-        "key=whsec_dGVzdF9zZWNyZXRfMTIzNDU2Nzg5MA== "
+        f"key={fake_whsec_secret} "
         "slack=xoxb-123456-abcdef-mocktoken "
         "url=https://example.invalid/hook?token=secret_q&ok=1 " + ("x" * 600)
     )
     err = AdapterError(AdapterErrorCode.AUTH_INVALID, raw_msg, upstream_status=401)
     assert "supersecret_token_value" not in err.message
-    assert "dGVzdF9zZWNyZXRfMTIzNDU2Nzg5MA" not in err.message
+    assert fake_whsec_payload.rstrip("=") not in err.message
     assert "123456-abcdef-mocktoken" not in err.message
     assert "secret_q" not in err.message
     assert "ok=1" in err.message

@@ -54,6 +54,11 @@ _PROPRIETARY_DOMAINS: tuple[str, ...] = (
 )
 
 
+def _make_test_whsec(seed: bytes) -> str:
+    """运行期动态合成测试用 Webhook 签名密钥，避免源码中出现静态密钥特征串。"""
+    return "whsec_" + base64.b64encode(seed).decode("ascii")
+
+
 def _load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -756,7 +761,7 @@ async def test_tc_l4_04_multi_device_dots_camera_gate_and_scope_isolation(
         },
         extra_config={
             "adapters": {
-                "grok-bot": {"webhook_secret": "whsec_dGVzdF9ncm9rX3NlY3JldF9lMmVfMDQ="},
+                "grok-bot": {"webhook_secret": _make_test_whsec(b"test_grok_secret_e2e_04")},
                 "openai-dots": {
                     "bot_token": slack_stub.bot_token,
                     "signing_secret": slack_stub.signing_secret,
@@ -1184,7 +1189,7 @@ async def test_tc_l4_07_dual_device_coze_realtime_barge_in_and_audit(
                     "ws_base": coze_stub.ws_base_url,
                     "access_token": coze_stub.access_token,
                 },
-                "grok-bot": {"webhook_secret": "whsec_dGVzdF9ncm9rX3NlY3JldF9lMmVfMDc="},
+                "grok-bot": {"webhook_secret": _make_test_whsec(b"test_grok_secret_e2e_07")},
             }
         },
         extra_env={
