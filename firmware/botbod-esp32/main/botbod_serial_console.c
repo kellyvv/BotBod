@@ -76,6 +76,9 @@ static void console_task(void *arg) {
                     if (!handled) {
                         handled = botbod_avatar_handle_serial_cmd(line_buf, reply_buf, sizeof(reply_buf));
                     }
+                    if (!handled) {
+                        handled = botbod_wardrobe_handle_serial_cmd(line_buf, reply_buf, sizeof(reply_buf));
+                    }
                 }
                 if (handled && reply_buf[0] != '\0') {
                     console_write_line(reply_buf);

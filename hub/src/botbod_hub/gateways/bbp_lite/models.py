@@ -48,6 +48,7 @@ BBP_EXTENSION_TYPES: tuple[str, ...] = (
     "voice.session",
     "tunnel.frame",
     "device.error",
+    "wardrobe.event",
 )
 
 

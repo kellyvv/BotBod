@@ -1,6 +1,6 @@
 /*
  * Copyright (c) BotBod Contributors
- * 微雪 1.75C 466x466 圆屏 BotBod 极简暗黑架构级界面系统（全量实现）
+ * 微雪 1.75C 466x466 圆屏 Muse Charm 架构级界面系统（P0+P1+P2 全量实现）
  * - 纯黑 AMOLED 圆屏美学 + 六色动态主题全链路热联动
  * - 上滑快捷控制面板（精灵上半身 + 40px 实时时钟 + 3 枚主题色有机异形大按钮）
  * - 下滑历史对话页（居中堆叠浅冰白大圆角黑字气泡卡）
@@ -33,7 +33,7 @@
 
 static const char *TAG = "botbod.ui.menu";
 
-/* ---------------- BotBod 圆屏极简暗黑设计系统色板与六色动态主题 ---------------- */
+/* ---------------- Muse Charm 设计系统色板与六色动态主题 ---------------- */
 #define UI_COL_BG           0x000000u /* 纯黑 AMOLED 底色，与圆屏玻璃盖板融为一体 */
 #define UI_COL_CARD         0x16171Cu /* 一级目录与独立药丸暗炭灰底 */
 #define UI_COL_CARD_PRESS   0x24262Eu /* 按压微提亮暗炭灰 */
@@ -120,6 +120,7 @@ typedef enum {
     SETTINGS_SUB_DISPLAY = 2,  /* 二级无卡片纯黑：显示与声音 */
     SETTINGS_SUB_PERSONAL = 3, /* 二级无卡片纯黑：个性化与主题 */
     SETTINGS_SUB_DEVICE = 4,   /* 二级无卡片纯黑：设备与电源重置 */
+    SETTINGS_SUB_WARDROBE = 5, /* 三级无卡片纯黑：衣橱穿搭与氛围粒子 */
 } ui_settings_subpage_t;
 
 static ui_overlay_view_t s_active_overlay_view = UI_VIEW_NONE;
@@ -163,7 +164,7 @@ static int32_t s_home_shift_y = 0;          /* 当前实际精灵构图垂直偏
 static int32_t s_home_shift_prev_y = 0;     /* 上一帧已提交构图偏移（用于脏带并集清零拖尾） */
 static int32_t s_home_shift_cur_q8 = 0;     /* 当前平滑插值 Q8 位置 */
 static int32_t s_home_shift_start_q8 = 0;   /* 本段三次缓动起点 Q8 */
-static int32_t s_home_shift_target_y = 0;   /* 目标构图偏移（0 / -34 / +128） */
+static int32_t s_home_shift_target_y = 0;   /* 目标构图偏移（弹字全程恒定 0，保持精灵稳居原位） */
 static uint64_t s_home_shift_start_ms = 0;  /* 本段缓动起始时间 */
 static uint32_t s_home_shift_dur_ms = 280u; /* 本段缓动总时长（毫秒） */
 static bool s_home_shift_animating = false;
@@ -219,6 +220,7 @@ typedef enum {
     BENCH_TOAST = 8,
     BENCH_MODAL = 9,
     BENCH_VOICE = 10,
+    BENCH_WARDROBE = 11,
 } botbod_bench_mode_t;
 static botbod_bench_mode_t s_bench_mode = BENCH_NONE;
 static char s_island_normal_text[BOTBOD_DISPLAY_NAME_MAX + 16] = "BotBod";
@@ -309,6 +311,7 @@ static lv_obj_t *s_sub_conn_list = NULL;      /* 二级：连接 */
 static lv_obj_t *s_sub_display_list = NULL;   /* 二级：显示与声音 */
 static lv_obj_t *s_sub_personal_list = NULL;  /* 二级：个性化 */
 static lv_obj_t *s_sub_device_list = NULL;    /* 二级：设备 */
+static lv_obj_t *s_sub_wardrobe_list = NULL;  /* 三级：衣橱穿搭 */
 
 static lv_obj_t *s_lbl_settings_hdr = NULL;
 static lv_obj_t *s_ico_root_conn = NULL;
@@ -326,6 +329,7 @@ static lv_obj_t *s_lbl_sub_conn_hdr = NULL;
 static lv_obj_t *s_lbl_sub_disp_hdr = NULL;
 static lv_obj_t *s_lbl_sub_pers_hdr = NULL;
 static lv_obj_t *s_lbl_sub_dev_hdr = NULL;
+static lv_obj_t *s_lbl_sub_wardrobe_hdr = NULL;
 
 /* 显示与声音子页控件 */
 static lv_obj_t *s_slider_brightness = NULL;
@@ -378,6 +382,26 @@ static lv_obj_t *s_theme_orbs[BOTBOD_THEME_COUNT] = {NULL};
 static lv_obj_t *s_ico_avatar = NULL;
 static lv_obj_t *s_lbl_avatar_title = NULL;
 static lv_obj_t *s_btn_avatar_lbl = NULL;
+static lv_obj_t *s_ico_wardrobe = NULL;
+static lv_obj_t *s_lbl_wardrobe_title = NULL;
+static lv_obj_t *s_btn_wardrobe_lbl = NULL;
+static lv_obj_t *s_wd_custom_row = NULL;
+static lv_obj_t *s_ico_wd_custom = NULL;
+static lv_obj_t *s_lbl_wd_custom_k = NULL;
+static lv_obj_t *s_lbl_wd_custom_v = NULL;
+static lv_obj_t *s_wd_outfit_box = NULL;
+static lv_obj_t *s_wd_outfit_chks[BOTBOD_WARDROBE_CATALOG_MAX] = {NULL};
+static size_t s_wd_outfit_cnt = 0u;
+static uint32_t s_wd_seen_rev = 0u;
+static char s_wd_seen_outfit_id[BOTBOD_OUTFIT_ID_MAX] = "";
+static bool s_wd_seen_lang_en = false;
+static lv_obj_t *s_ico_wd_fx = NULL;
+static lv_obj_t *s_lbl_wd_fx_k = NULL;
+static lv_obj_t *s_lbl_wd_fx_v = NULL;
+static lv_obj_t *s_sw_wd_auto = NULL;
+static lv_obj_t *s_lbl_wd_auto = NULL;
+static lv_obj_t *s_lbl_wd_auto_sub = NULL;
+static atomic_bool s_goto_home_transform_pending = ATOMIC_VAR_INIT(false);
 static lv_obj_t *s_lbl_demo = NULL;
 static lv_obj_t *s_lbl_demo_sub = NULL;
 static lv_obj_t *s_sw_demo = NULL;
@@ -1052,7 +1076,7 @@ static void on_slider_visual_cb(lv_event_t *e) {
     }
 }
 
-/* 圆屏粗药丸滑块：暗底槽 #14151A + 48px 最小圆头前景胶囊底座 + 左端反色高对比图标 */
+/* Muse Charm 粗药丸滑块：暗底槽 #14151A + 48px 最小圆头前景胶囊底座 + 左端反色高对比图标 */
 static lv_obj_t *make_filled_slider_row(lv_obj_t *parent, const lv_image_dsc_t *icon_dsc,
                                         int32_t min_v, int32_t max_v, int32_t init_v,
                                         const char *title_txt, const char *val_txt,
@@ -2121,6 +2145,14 @@ static bool capture_tile_snapshot_locked(int idx, uint16_t *dst) {
     if (locked_frame) {
         botbod_avatar_unlock_frame();
     }
+    /* 主页快照同步叠加实时变装与氛围粒子，彻底消除横滑、开面板与弹窗退场时配饰 1 帧闪消 */
+    if (idx == 0 && ok) {
+        int32_t wd_shift = s_home_shift_y + ui_round_q8_to_px(s_last_canvas_offset_y_q8);
+        uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
+        if (botbod_wardrobe_prepare_frame(wd_shift, now_ms)) {
+            botbod_wardrobe_overlay_stripe(dst, (int32_t)s_canvas_w, 0, (int32_t)s_canvas_h - 1);
+        }
+    }
     return ok;
 }
 
@@ -2324,6 +2356,12 @@ static bool ui_compositor_render_cb(void) {
             }
             if (ty_min < req_y0) req_y0 = ty_min;
             if (ty_max > req_y1) req_y1 = ty_max;
+        }
+        int32_t wd_y0 = 0, wd_y1 = -1;
+        int32_t wd_dirty_shift = s_home_shift_y + ui_round_q8_to_px(s_last_canvas_offset_y_q8);
+        if (botbod_wardrobe_get_dirty_y_bounds(wd_dirty_shift, &wd_y0, &wd_y1)) {
+            if (wd_y0 < req_y0) req_y0 = wd_y0;
+            if (wd_y1 > req_y1) req_y1 = wd_y1;
         }
         if (req_y0 > req_y1) {
             req_y0 = 0;
@@ -2734,6 +2772,8 @@ static void sync_home_canvas_pos_locked(void) {
 
 static void set_home_shift_target_locked(int32_t target_y, uint32_t dur_ms, uint64_t now_ms) {
     if (dur_ms == 0u) {
+        bool changed = (s_home_shift_y != target_y || s_home_shift_prev_y != target_y ||
+                        s_home_shift_target_y != target_y || s_home_shift_animating);
         s_home_shift_animating = false;
         s_home_shift_target_y = target_y;
         s_home_shift_start_q8 = target_y * 256;
@@ -2741,8 +2781,10 @@ static void set_home_shift_target_locked(int32_t target_y, uint32_t dur_ms, uint
         s_home_shift_y = target_y;
         s_home_shift_prev_y = target_y;
         botbod_disp_set_home_compose_shift(target_y);
-        sync_home_canvas_pos_locked();
-        s_comp_home_force_full = true;
+        if (changed) {
+            sync_home_canvas_pos_locked();
+            s_comp_home_force_full = true;
+        }
         return;
     }
     int32_t target_q8 = target_y * 256;
@@ -3221,6 +3263,12 @@ static void apply_theme_locked(void) {
     recolor_icon(s_ico_root_dev, accent);
     recolor_icon(s_ico_root_agents, accent);
     recolor_icon(s_ico_avatar, accent);
+    recolor_icon(s_ico_wardrobe, accent);
+    recolor_icon(s_ico_wd_custom, accent);
+    recolor_icon(s_ico_wd_fx, accent);
+    for (size_t wi = 0u; wi < s_wd_outfit_cnt && wi < BOTBOD_WARDROBE_CATALOG_MAX; ++wi) {
+        recolor_icon(s_wd_outfit_chks[wi], accent);
+    }
     recolor_icon(s_ico_lang, accent);
     recolor_icon(s_ico_qspi, accent);
     recolor_icon(s_ico_dev_fw, accent);
@@ -3921,29 +3969,29 @@ static void build_home_tile(lv_obj_t *tile, uint16_t *front_canvas_buf,
         s_reply_dots[i] = make_dot(rdots, i == 0 ? 7 : 5, i == 0 ? ui_accent() : UI_COL_DIM);
     }
 
-    /* 双模式字幕/回复卡容器：
-     * - 思考态：底部无框纯白短词（透明底，居中纯白字，硬件精灵上移 -34px）；
-     * - 回复态：浅冰白 #ECF1F8 超大圆角 r=28 卡片（上提至 y=56 减少对精灵头部压盖，宽 306px）+ 居中纯黑 #111318 文字。 */
+    /* 双模式字幕/回复卡容器（弹字全程不移动底层精灵，人物稳居原位）：
+     * - 思考态：底部无框纯白短词（透明底，居中纯白字，落于精灵脚底下方纯黑月牙区）；
+     * - 回复态：浅冰白 #ECF1F8 超大圆角 r=28 贴顶卡片（y=52，宽 300px，紧凑行距，常规 1~3 行不遮精灵双眼）+ 居中纯黑 #111318 文字。 */
     s_subtitle_bar = lv_obj_create(tile);
     lv_obj_remove_style_all(s_subtitle_bar);
-    lv_obj_set_width(s_subtitle_bar, 306);
+    lv_obj_set_width(s_subtitle_bar, 300);
     lv_obj_set_height(s_subtitle_bar, LV_SIZE_CONTENT);
-    lv_obj_set_style_max_height(s_subtitle_bar, 144, 0);
-    lv_obj_align(s_subtitle_bar, LV_ALIGN_TOP_MID, 0, 56);
+    lv_obj_set_style_max_height(s_subtitle_bar, 138, 0);
+    lv_obj_align(s_subtitle_bar, LV_ALIGN_TOP_MID, 0, 52);
     lv_obj_set_style_bg_color(s_subtitle_bar, lv_color_hex(UI_COL_ICE_CARD), 0);
     lv_obj_set_style_bg_opa(s_subtitle_bar, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_subtitle_bar, 0, 0);
     lv_obj_set_style_radius(s_subtitle_bar, 28, 0);
-    lv_obj_set_style_pad_hor(s_subtitle_bar, 18, 0);
-    lv_obj_set_style_pad_ver(s_subtitle_bar, 10, 0);
+    lv_obj_set_style_pad_hor(s_subtitle_bar, 16, 0);
+    lv_obj_set_style_pad_ver(s_subtitle_bar, 8, 0);
     lv_obj_add_flag(s_subtitle_bar, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(s_subtitle_bar, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(s_subtitle_bar, on_reply_card_clicked_cb, LV_EVENT_CLICKED, NULL);
 
     s_subtitle_label = make_label(s_subtitle_bar, "", font_18(), UI_COL_ICE_TEXT);
     lv_obj_set_width(s_subtitle_label, lv_pct(100));
-    lv_obj_set_style_max_height(s_subtitle_label, 124, 0);
-    lv_obj_set_style_text_line_space(s_subtitle_label, 3, 0);
+    lv_obj_set_style_max_height(s_subtitle_label, 122, 0);
+    lv_obj_set_style_text_line_space(s_subtitle_label, 2, 0);
     lv_obj_center(s_subtitle_label);
     lv_label_set_long_mode(s_subtitle_label, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_align(s_subtitle_label, LV_TEXT_ALIGN_CENTER, 0);
@@ -3962,19 +4010,19 @@ static void apply_home_subtitle_presentation_locked(const char *text, bool is_re
     s_sub_render_card_mode = is_reply_card;
     s_sub_hiding = false;
     char wrapped[320];
-    format_cjk_kinsoku_wrap(text, font_18(), is_reply_card ? 266 : 220, wrapped, sizeof(wrapped));
+    format_cjk_kinsoku_wrap(text, font_18(), is_reply_card ? 264 : 220, wrapped, sizeof(wrapped));
     lv_label_set_text(s_subtitle_label, wrapped);
 
     if (is_reply_card) {
-        /* 浅冰白大圆角黑字回复卡 + 顶部主题微光（随语音电平律动）与分页点 + 底部精灵平滑下沉陪伴 */
-        lv_obj_set_width(s_subtitle_bar, 306);
-        lv_obj_set_style_max_height(s_subtitle_bar, 144, 0);
+        /* 浅冰白大圆角黑字贴顶回复卡 + 顶部主题微光（随语音电平律动）与分页点；底层精灵稳居原位零位移 */
+        lv_obj_set_width(s_subtitle_bar, 300);
+        lv_obj_set_style_max_height(s_subtitle_bar, 138, 0);
         lv_obj_set_style_bg_color(s_subtitle_bar, lv_color_hex(UI_COL_ICE_CARD), 0);
         lv_obj_set_style_bg_opa(s_subtitle_bar, LV_OPA_COVER, 0);
         lv_obj_set_style_radius(s_subtitle_bar, 28, 0);
-        lv_obj_set_style_pad_hor(s_subtitle_bar, 18, 0);
-        lv_obj_set_style_pad_ver(s_subtitle_bar, 10, 0);
-        lv_obj_align(s_subtitle_bar, LV_ALIGN_TOP_MID, 0, 56);
+        lv_obj_set_style_pad_hor(s_subtitle_bar, 16, 0);
+        lv_obj_set_style_pad_ver(s_subtitle_bar, 8, 0);
+        lv_obj_align(s_subtitle_bar, LV_ALIGN_TOP_MID, 0, 52);
         lv_obj_set_style_text_color(s_subtitle_label, lv_color_hex(UI_COL_ICE_TEXT), 0);
         lv_obj_set_style_shadow_width(s_subtitle_bar, 0, 0);
         lv_obj_add_flag(s_subtitle_bar, LV_OBJ_FLAG_CLICKABLE);
@@ -3986,13 +4034,13 @@ static void apply_home_subtitle_presentation_locked(const char *text, bool is_re
             }
         }
         s_chrome_target_opa = 255u;
-        set_home_shift_target_locked(128, 300u, now_ms);
+        set_home_shift_target_locked(0, 0u, now_ms);
         botbod_disp_set_home_reply_chrome(true, s_reply_audio_last_q8);
         botbod_disp_set_home_reply_chrome_opa(s_chrome_opa);
         s_reply_chrome_dirty = true;
         botbod_disp_set_home_sub_mode(1u);
     } else {
-        /* 思考态底部无框纯白短词（零背景框，精灵平滑上浮 -34px 留出底部纯黑月牙弧保障高对比度） */
+        /* 思考态底部无框纯白短词（零背景框，稳落于精灵脚底纯黑月牙区，底层精灵稳居原位零位移） */
         lv_obj_set_width(s_subtitle_bar, 240);
         lv_obj_set_style_max_height(s_subtitle_bar, 40, 0);
         lv_obj_set_style_bg_opa(s_subtitle_bar, LV_OPA_TRANSP, 0);
@@ -4003,7 +4051,7 @@ static void apply_home_subtitle_presentation_locked(const char *text, bool is_re
         lv_obj_set_style_text_color(s_subtitle_label, lv_color_hex(UI_COL_TEXT), 0);
         lv_obj_remove_flag(s_subtitle_bar, LV_OBJ_FLAG_CLICKABLE);
         s_chrome_target_opa = 0u;
-        set_home_shift_target_locked(-34, 280u, now_ms);
+        set_home_shift_target_locked(0, 0u, now_ms);
         botbod_disp_set_home_sub_mode(0u);
     }
     if (mode_changed) {
@@ -4132,18 +4180,19 @@ static void settings_subpage_exit_done_cb(lv_anim_t *a) {
 static void set_settings_subpage_ex_locked(ui_settings_subpage_t sub, bool animated) {
     stop_hw_transition_locked(false);
     ui_settings_subpage_t prev_sub = s_settings_subpage;
-    lv_obj_t *lists[5] = {
+    lv_obj_t *lists[6] = {
         s_settings_root_list,
         s_sub_conn_list,
         s_sub_display_list,
         s_sub_personal_list,
         s_sub_device_list,
+        s_sub_wardrobe_list,
     };
-    lv_obj_t *old_list = (prev_sub >= SETTINGS_SUB_ROOT && (int)prev_sub < 5) ? lists[(int)prev_sub] : NULL;
-    lv_obj_t *new_list = (sub >= SETTINGS_SUB_ROOT && (int)sub < 5) ? lists[(int)sub] : NULL;
+    lv_obj_t *old_list = (prev_sub >= SETTINGS_SUB_ROOT && (int)prev_sub < 6) ? lists[(int)prev_sub] : NULL;
+    lv_obj_t *new_list = (sub >= SETTINGS_SUB_ROOT && (int)sub < 6) ? lists[(int)sub] : NULL;
 
     /* 先彻底清理所有列表残余平移动画，严防快速连点卡死或叠影 */
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         if (!lists[i]) continue;
         lv_anim_delete(lists[i], anim_set_translate_x_cb);
         lv_anim_delete(lists[i], anim_set_opa_cb);
@@ -4155,7 +4204,7 @@ static void set_settings_subpage_ex_locked(ui_settings_subpage_t sub, bool anima
 
     bool do_anim = animated && old_list && new_list && (old_list != new_list) &&
                    !lv_obj_has_flag(old_list, LV_OBJ_FLAG_HIDDEN);
-    bool entering_sub = (prev_sub == SETTINGS_SUB_ROOT && sub != SETTINGS_SUB_ROOT);
+    bool entering_sub = ((int)sub > (int)prev_sub);
 
     /* 优先走 60 FPS 硬件双条带视差推拉（复用双页 PSRAM 快照与 128 位 PIE，零 LVGL 双列表透明软混卡顿） */
     bool hw_snap_from = false;
@@ -4166,7 +4215,7 @@ static void set_settings_subpage_ex_locked(ui_settings_subpage_t sub, bool anima
                                                  (int32_t)s_canvas_w, (int32_t)s_canvas_h, s_dot_bar);
     }
 
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         if (!lists[i]) continue;
         if (lists[i] == new_list) {
             lv_obj_remove_flag(lists[i], LV_OBJ_FLAG_HIDDEN);
@@ -4266,6 +4315,137 @@ static void on_subpage_back_cb(lv_event_t *e) {
     (void)e;
     botbod_app_poke_activity();
     set_settings_subpage_locked(SETTINGS_SUB_ROOT);
+}
+
+static void on_open_wardrobe_cb(lv_event_t *e) {
+    (void)e;
+    botbod_app_poke_activity();
+    set_settings_subpage_locked(SETTINGS_SUB_WARDROBE);
+}
+
+static void on_wardrobe_back_cb(lv_event_t *e) {
+    (void)e;
+    botbod_app_poke_activity();
+    set_settings_subpage_locked(SETTINGS_SUB_PERSONAL);
+}
+
+static void on_wd_outfit_clicked_cb(lv_event_t *e) {
+    size_t idx = (size_t)(uintptr_t)lv_event_get_user_data(e);
+    botbod_app_poke_activity();
+    botbod_wardrobe_outfit_entry_t entry;
+    if (!botbod_wardrobe_get_catalog_entry(idx, &entry)) {
+        return;
+    }
+    const char *cur_id = botbod_wardrobe_get_outfit_id();
+    bool en = ui_is_en();
+    if (cur_id && strcmp(cur_id, entry.id) == 0) {
+        botbod_ui_show_toast(en ? "Already wearing this look" : "当前已穿着该套装");
+        return;
+    }
+    if (!entry.ready) {
+        botbod_ui_show_toast(en ? "Outfit still crafting..." : "新装正在定制中...");
+        return;
+    }
+    if (!botbod_net_is_ws_connected()) {
+        botbod_ui_show_toast(en ? "Connect Hub to switch outfit" : "请先连接中枢以无线换装");
+        return;
+    }
+    botbod_net_request_outfit_select(entry.id);
+    char msg[80];
+    snprintf(msg, sizeof(msg), en ? "Switching: %s" : "正在无线变身：%s",
+             en ? entry.name_en : entry.name_zh);
+    botbod_ui_show_toast(msg);
+    set_settings_subpage_ex_locked(SETTINGS_SUB_ROOT, false);
+    goto_page_index(0, LV_ANIM_ON);
+}
+
+static void on_wd_fx_cb(lv_event_t *e) {
+    (void)e;
+    botbod_app_poke_activity();
+    botbod_wardrobe_cycle_effect(true);
+    botbod_wardrobe_state_t st;
+    botbod_wardrobe_get_state(&st);
+    botbod_net_request_wardrobe_effect(botbod_wardrobe_effect_slug(st.effect));
+    botbod_ui_menu_sync_settings();
+}
+
+static void on_wd_auto_toggled_cb(lv_event_t *e) {
+    if (s_syncing_widgets) return;
+    lv_obj_t *sw = lv_event_get_target_obj(e);
+    bool on = sw && lv_obj_has_state(sw, LV_STATE_CHECKED);
+    botbod_app_poke_activity();
+    botbod_wardrobe_set_auto_enabled(on, true);
+    botbod_net_request_wardrobe_auto(on);
+    botbod_ui_menu_sync_settings();
+}
+
+static void rebuild_wardrobe_outfits_locked(void) {
+    if (!s_wd_outfit_box) return;
+    lv_obj_clean(s_wd_outfit_box);
+    memset(s_wd_outfit_chks, 0, sizeof(s_wd_outfit_chks));
+    bool en = ui_is_en();
+    const char *cur_id = botbod_wardrobe_get_outfit_id();
+    size_t cnt = botbod_wardrobe_get_catalog_count();
+    if (cnt > BOTBOD_WARDROBE_CATALOG_MAX) cnt = BOTBOD_WARDROBE_CATALOG_MAX;
+    s_wd_outfit_cnt = cnt;
+
+    for (size_t i = 0u; i < cnt; ++i) {
+        botbod_wardrobe_outfit_entry_t entry;
+        if (!botbod_wardrobe_get_catalog_entry(i, &entry)) continue;
+        bool active = (cur_id && strcmp(cur_id, entry.id) == 0);
+
+        lv_obj_t *row = lv_button_create(s_wd_outfit_box);
+        lv_obj_remove_style_all(row);
+        lv_obj_set_width(row, lv_pct(100));
+        lv_obj_set_height(row, LV_SIZE_CONTENT);
+        lv_obj_set_style_min_height(row, 54, 0);
+        lv_obj_set_style_radius(row, 18, 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(active ? 0x1A1E28u : 0x111319u), 0);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_set_style_pad_hor(row, 14, 0);
+        lv_obj_set_style_pad_ver(row, 9, 0);
+        lv_obj_set_style_pad_column(row, 12, 0);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(row, on_wd_outfit_clicked_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+
+        /* 左侧套装专属主题色圆珠标 */
+        lv_obj_t *swatch = make_dot(row, 16, entry.accent_hex ? entry.accent_hex : ui_accent());
+        lv_obj_set_style_border_width(swatch, active ? 2 : 0, 0);
+        lv_obj_set_style_border_color(swatch, lv_color_hex(0xFFFFFFu), 0);
+
+        lv_obj_t *col = lv_obj_create(row);
+        lv_obj_remove_style_all(col);
+        lv_obj_set_flex_grow(col, 1);
+        lv_obj_set_height(col, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(col, 2, 0);
+        lv_obj_remove_flag(col, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+        const char *title = en ? entry.name_en : entry.name_zh;
+        lv_obj_t *lbl_k = make_label(col, title[0] ? title : entry.id, font_18(), UI_COL_TEXT);
+        lv_label_set_long_mode(lbl_k, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_width(lbl_k, lv_pct(100));
+
+        const char *sub = active
+                              ? (en ? "Currently worn" : "当前穿戴")
+                              : (!entry.ready ? (en ? "Crafting..." : "AI 定制中...")
+                                              : (entry.is_custom ? (en ? "AI Custom · Tap to wear" : "AI 定制 · 轻触变身")
+                                                                 : (en ? "Tap for wireless transform" : "轻触无线变身")));
+        lv_obj_t *lbl_v = make_label(col, sub, font_16(), active ? ui_accent() : UI_COL_SUBTEXT);
+        lv_label_set_long_mode(lbl_v, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_width(lbl_v, lv_pct(100));
+
+        lv_obj_t *chk = make_icon(row, &botbod_icon_check, ui_accent());
+        if (!active) {
+            lv_obj_add_flag(chk, LV_OBJ_FLAG_HIDDEN);
+        }
+        s_wd_outfit_chks[i] = chk;
+    }
+    s_wd_seen_rev = botbod_wardrobe_get_catalog_rev();
+    snprintf(s_wd_seen_outfit_id, sizeof(s_wd_seen_outfit_id), "%s", cur_id ? cur_id : "");
+    s_wd_seen_lang_en = en;
 }
 
 static void build_settings_tile(lv_obj_t *tile, const botbod_round_layout_t *layout) {
@@ -4470,6 +4650,13 @@ static void build_settings_tile(lv_obj_t *tile, const botbod_round_layout_t *lay
                              &s_ico_avatar, &s_lbl_avatar_title, &s_btn_avatar_lbl,
                              true, on_avatar_toggle_cb);
 
+    char wd_sum[64];
+    botbod_wardrobe_format_summary(wd_sum, sizeof(wd_sum), ui_is_en());
+    (void)make_flat_icon_row(s_sub_personal_list, &botbod_icon_sparkle, ui_accent(),
+                             "衣橱穿搭", wd_sum,
+                             &s_ico_wardrobe, &s_lbl_wardrobe_title, &s_btn_wardrobe_lbl,
+                             true, on_open_wardrobe_cb);
+
     s_sw_demo = make_switch_row(
         s_sub_personal_list, "表情互动演示", "自动轮播活体精灵动作",
         &s_lbl_demo, &s_lbl_demo_sub,
@@ -4487,7 +4674,7 @@ static void build_settings_tile(lv_obj_t *tile, const botbod_round_layout_t *lay
     s_lbl_sub_dev_hdr = make_subpage_back_header(s_sub_device_list, "设备", on_subpage_back_cb);
 
     (void)make_flat_icon_row(s_sub_device_list, &botbod_icon_sliders, ui_accent(),
-                             "关于本机", "v0.2.0 · 80MHz",
+                             "关于本机", "v0.3.0 · 80MHz",
                              &s_ico_dev_fw, &s_lbl_dev_fw_k, &s_lbl_dev_fw_v, false, NULL);
 
     /* 电源重启（主题色实心电源线标 + 纯白标题 -> 进入滑动确认条） */
@@ -4501,6 +4688,40 @@ static void build_settings_tile(lv_obj_t *tile, const botbod_round_layout_t *lay
                              "重置设备", "解除配对与令牌",
                              &s_ico_reset, &s_btn_reset_lbl, &s_btn_reset_sub,
                              true, on_reset_clicked_cb);
+
+    /* === F. 三级纯黑无卡片子页 5：衣橱穿搭（中枢同步全身套装列表 + AI 定制进度 + 氛围粒子 + 自动穿搭） === */
+    s_sub_wardrobe_list = make_scroll_column(tile, list_w, scr_h, 8);
+    s_lbl_sub_wardrobe_hdr = make_subpage_back_header(s_sub_wardrobe_list, "衣橱穿搭", on_wardrobe_back_cb);
+
+    botbod_wardrobe_state_t wd_init;
+    botbod_wardrobe_get_state(&wd_init);
+    bool wd_en = ui_is_en();
+
+    /* AI 定制新衣实时进度行（空闲时自动隐藏） */
+    s_wd_custom_row = make_flat_icon_row(s_sub_wardrobe_list, &botbod_icon_sparkle, ui_accent(),
+                                         "AI 定制工坊", "",
+                                         &s_ico_wd_custom, &s_lbl_wd_custom_k, &s_lbl_wd_custom_v,
+                                         false, NULL);
+    lv_obj_add_flag(s_wd_custom_row, LV_OBJ_FLAG_HIDDEN);
+
+    /* 中枢同步的全身一体化套装列表容器 */
+    s_wd_outfit_box = lv_obj_create(s_sub_wardrobe_list);
+    lv_obj_remove_style_all(s_wd_outfit_box);
+    lv_obj_set_width(s_wd_outfit_box, lv_pct(100));
+    lv_obj_set_height(s_wd_outfit_box, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(s_wd_outfit_box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_wd_outfit_box, 8, 0);
+    lv_obj_remove_flag(s_wd_outfit_box, LV_OBJ_FLAG_SCROLLABLE);
+    rebuild_wardrobe_outfits_locked();
+
+    /* 可选纯程序化氛围粒子 + 自动穿搭开关 */
+    (void)make_flat_icon_row(s_sub_wardrobe_list, &botbod_icon_sun, ui_accent(),
+                             "氛围粒子", botbod_wardrobe_effect_label(wd_init.effect, wd_en),
+                             &s_ico_wd_fx, &s_lbl_wd_fx_k, &s_lbl_wd_fx_v,
+                             true, on_wd_fx_cb);
+    s_sw_wd_auto = make_switch_row(s_sub_wardrobe_list, "自动穿搭", "随每日/昼夜与天气自动换装",
+                                   &s_lbl_wd_auto, &s_lbl_wd_auto_sub,
+                                   wd_init.auto_enabled, on_wd_auto_toggled_cb);
 
     set_settings_subpage_ex_locked(SETTINGS_SUB_ROOT, false);
     add_vertical_fade_masks(tile, list_w);
@@ -6151,6 +6372,7 @@ static void sync_settings_widgets_locked(void) {
     if (s_lbl_sub_disp_hdr) lv_label_set_text(s_lbl_sub_disp_hdr, en ? "DISPLAY" : "显示与声音");
     if (s_lbl_sub_pers_hdr) lv_label_set_text(s_lbl_sub_pers_hdr, en ? "PERSONALIZE" : "个性化");
     if (s_lbl_sub_dev_hdr) lv_label_set_text(s_lbl_sub_dev_hdr, en ? "DEVICE" : "设备");
+    if (s_lbl_sub_wardrobe_hdr) lv_label_set_text(s_lbl_sub_wardrobe_hdr, en ? "WARDROBE" : "衣橱穿搭");
 
     /* 3. 显示与声音子页 */
     char vbuf[64];
@@ -6221,6 +6443,40 @@ static void sync_settings_widgets_locked(void) {
     if (s_btn_avatar_lbl) {
         format_avatar_value(botbod_avatar_get_pack(), vbuf, sizeof(vbuf));
         lv_label_set_text(s_btn_avatar_lbl, vbuf);
+    }
+    if (s_lbl_wardrobe_title) lv_label_set_text(s_lbl_wardrobe_title, en ? "Wardrobe" : "衣橱穿搭");
+    if (s_btn_wardrobe_lbl) {
+        botbod_wardrobe_format_summary(vbuf, sizeof(vbuf), en);
+        lv_label_set_text(s_btn_wardrobe_lbl, vbuf);
+    }
+    botbod_wardrobe_state_t wd_cur;
+    botbod_wardrobe_get_state(&wd_cur);
+    char wd_custom[BOTBOD_OUTFIT_NAME_MAX] = "";
+    botbod_wardrobe_get_custom_status(wd_custom, sizeof(wd_custom), en);
+    if (s_wd_custom_row) {
+        if (wd_custom[0] != '\0') {
+            lv_obj_remove_flag(s_wd_custom_row, LV_OBJ_FLAG_HIDDEN);
+            if (s_lbl_wd_custom_k) lv_label_set_text(s_lbl_wd_custom_k, en ? "AI Studio" : "AI 定制工坊");
+            if (s_lbl_wd_custom_v) lv_label_set_text(s_lbl_wd_custom_v, wd_custom);
+        } else {
+            lv_obj_add_flag(s_wd_custom_row, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (s_wd_seen_rev != botbod_wardrobe_get_catalog_rev() ||
+        strcmp(s_wd_seen_outfit_id, wd_cur.outfit_id) != 0 ||
+        s_wd_seen_lang_en != en) {
+        rebuild_wardrobe_outfits_locked();
+    }
+    if (s_lbl_wd_fx_k) lv_label_set_text(s_lbl_wd_fx_k, en ? "Atmosphere" : "氛围粒子");
+    if (s_lbl_wd_fx_v) lv_label_set_text(s_lbl_wd_fx_v, botbod_wardrobe_effect_label(wd_cur.effect, en));
+    if (s_lbl_wd_auto) lv_label_set_text(s_lbl_wd_auto, en ? "Auto Wardrobe" : "自动穿搭");
+    if (s_lbl_wd_auto_sub) {
+        lv_label_set_text(s_lbl_wd_auto_sub,
+                          en ? "Switch by time & weather" : "随每日/昼夜与天气自动换装");
+    }
+    if (s_sw_wd_auto) {
+        if (wd_cur.auto_enabled) lv_obj_add_state(s_sw_wd_auto, LV_STATE_CHECKED);
+        else lv_obj_remove_state(s_sw_wd_auto, LV_STATE_CHECKED);
     }
     if (s_lbl_demo) lv_label_set_text(s_lbl_demo, en ? "Motion Demo" : "表情互动演示");
     if (s_lbl_demo_sub) lv_label_set_text(s_lbl_demo_sub, en ? "Auto-cycle live avatar moods" : "自动轮播活体精灵动作");
@@ -6308,6 +6564,11 @@ static void ui_menu_frame_timer_cb(lv_timer_t *timer) {
     /* 双向错峰防撞：回复卡淡入前等声波 85ms 速退，重新按启语音时声波也等回复卡 100ms 速退清零后再柔和淡入 */
     bool sub_blocking_arc = s_reply_card_mode || (s_sub_render_card_mode && s_sub_opa > 0u);
     bool arc_changed = voice_arc_step_locked(now_ms, !overlay_open && !sub_blocking_arc);
+    bool wd_anim_changed = botbod_wardrobe_tick(now_ms);
+    if (!overlay_open && (wd_anim_changed || botbod_wardrobe_has_active_effect() ||
+                          botbod_wardrobe_has_pending_dirty())) {
+        arc_changed = true;
+    }
     bool compose_anim_changed = !overlay_open && step_home_compose_anim_locked(now_ms);
     if (!overlay_open && s_reply_card_mode) {
         float rl = botbod_board_get_audio_level();
@@ -6631,6 +6892,12 @@ void botbod_ui_menu_on_imu_flip(void) {
     botbod_disp_wake_lvgl();
 }
 
+/* 无线换装启动时由后台安全请求切回主页，全屏呈现 60 FPS 魔法星光变身转场 */
+void botbod_ui_menu_goto_home_for_transform(void) {
+    atomic_store(&s_goto_home_transform_pending, true);
+    botbod_disp_wake_lvgl();
+}
+
 /* ---------------- 周期主同步循环（LVGL 显示线程安全） ---------------- */
 
 static void refresh_device_info_locked(uint64_t now_ms) {
@@ -6667,7 +6934,7 @@ static void refresh_device_info_locked(uint64_t now_ms) {
     uint32_t hub_dot_col = ws_ok ? UI_COL_SUCCESS : (softap_on ? ui_accent() : UI_COL_DIM);
 
     char fw_str[64];
-    snprintf(fw_str, sizeof(fw_str), "v%s · %uMHz", fw_ver ? fw_ver : "0.2.0", (unsigned)qspi_mhz);
+    snprintf(fw_str, sizeof(fw_str), "v%s · %uMHz", fw_ver ? fw_ver : "0.3.0", (unsigned)qspi_mhz);
 
     char sig[384];
     snprintf(sig, sizeof(sig), "%d|%d|%d|%s|%s|%s|%s",
@@ -6710,6 +6977,16 @@ static void refresh_device_info_locked(uint64_t now_ms) {
 void botbod_ui_menu_tick(uint64_t now_ms, bool asleep) {
     (void)asleep;
 
+    /* 0. 消费无线魔法变身切回主页请求（高危审批弹窗期间绝不打断审批） */
+    if (atomic_exchange(&s_goto_home_transform_pending, false)) {
+        if (!botbod_ui_has_approval()) {
+            close_overlay_view_ex_locked(false);
+            set_settings_subpage_ex_locked(SETTINGS_SUB_ROOT, false);
+            goto_page_index(0, LV_ANIM_OFF);
+            s_comp_home_force_full = true;
+        }
+    }
+
     /* 1. 消费非主页短按 PWR 分层返回事件（80 MHz 弹窗优先安全回退 40 MHz） */
     if (atomic_exchange(&s_back_btn_pending, false)) {
         botbod_app_poke_activity();
@@ -6717,6 +6994,8 @@ void botbod_ui_menu_tick(uint64_t now_ms, bool asleep) {
             on_trial_revert_cb(NULL);
         } else if (s_active_overlay_view != UI_VIEW_NONE) {
             close_overlay_view_locked();
+        } else if (s_active_page_idx == 1 && s_settings_subpage == SETTINGS_SUB_WARDROBE) {
+            set_settings_subpage_locked(SETTINGS_SUB_PERSONAL);
         } else if (s_active_page_idx == 1 && s_settings_subpage != SETTINGS_SUB_ROOT) {
             set_settings_subpage_locked(SETTINGS_SUB_ROOT);
         } else if (s_active_page_idx != 0) {
@@ -7095,6 +7374,10 @@ void botbod_ui_menu_debug_open_view(const char *view_name) {
         close_overlay_view_ex_locked(false);
         goto_page_index(1, LV_ANIM_OFF);
         set_settings_subpage_ex_locked(SETTINGS_SUB_DEVICE, false);
+    } else if (strcmp(view_name, "settings_wardrobe") == 0) {
+        close_overlay_view_ex_locked(false);
+        goto_page_index(1, LV_ANIM_OFF);
+        set_settings_subpage_ex_locked(SETTINGS_SUB_WARDROBE, false);
     } else if (strcmp(view_name, "voice_muted") == 0) {
         close_overlay_view_ex_locked(false);
         hide_reply_card_ex_locked(true);
@@ -7132,6 +7415,8 @@ static void stop_bench_locked(void) {
     } else if (done_mode == BENCH_VOICE) {
         botbod_app_set_mood(0u);
         voice_arc_release_locked();
+    } else if (done_mode == BENCH_WARDROBE) {
+        botbod_wardrobe_set_bench_override(false);
     }
     if (s_bench_saved_pack) {
         s_bench_saved_pack = false;
@@ -7155,6 +7440,7 @@ static void bench_timer_cb(lv_timer_t *t) {
         case BENCH_EXPR:
         case BENCH_BOD3D:
         case BENCH_PIXEL:
+        case BENCH_WARDROBE:
             break;
         case BENCH_SWIPE: {
             if (s_tileview && s_canvas_w > 0) {
@@ -7264,6 +7550,7 @@ bool botbod_ui_menu_start_bench(const char *scene) {
     else if (strcmp(scene, "toast") == 0) mode = BENCH_TOAST;
     else if (strcmp(scene, "modal") == 0) mode = BENCH_MODAL;
     else if (strcmp(scene, "voice") == 0) mode = BENCH_VOICE;
+    else if (strcmp(scene, "wardrobe") == 0) mode = BENCH_WARDROBE;
     else return false;
 
     if (!botbod_disp_lock(1000)) {
@@ -7309,10 +7596,11 @@ bool botbod_ui_menu_start_bench(const char *scene) {
         s_comp_snap_bots_dirty = true;
     } else {
         goto_page_index(0, LV_ANIM_OFF);
-        botbod_avatar_set_demo_mode(mode == BENCH_EXPR ? true : s_bench_prev_demo);
+        botbod_wardrobe_set_bench_override(mode == BENCH_WARDROBE);
+        botbod_avatar_set_demo_mode((mode == BENCH_EXPR || mode == BENCH_WARDROBE) ? true : s_bench_prev_demo);
         if (mode == BENCH_PIXEL) {
             botbod_avatar_set_pack("botbod-pixel");
-        } else if (mode == BENCH_BOD3D) {
+        } else if (mode == BENCH_BOD3D || mode == BENCH_WARDROBE) {
             botbod_avatar_set_pack("starling-fluff");
         }
     }

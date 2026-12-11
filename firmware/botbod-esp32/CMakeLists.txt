@@ -7,7 +7,7 @@ if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/version.txt")
     list(GET _botbod_ver_lines 0 PROJECT_VER)
     string(STRIP "${PROJECT_VER}" PROJECT_VER)
 else()
-    set(PROJECT_VER "0.2.0")
+    set(PROJECT_VER "0.3.0")
 endif()
 
 set(EXTRA_COMPONENT_DIRS

@@ -106,7 +106,7 @@ static bool stub_did_set(const char *did) {
     snprintf(s_device_id, sizeof(s_device_id), "%s", did);
     return true;
 }
-static const char *stub_ver(void) { return "0.2.0"; }
+static const char *stub_ver(void) { return "0.3.0"; }
 static const char *stub_bid(void) { return "botbod-waveshare-s3-175c"; }
 static int stub_mint(const char *hub, const char *sdk, const char *did,
                      char *oa, size_t ac, char *or_, size_t rc, int64_t *oe) {
@@ -647,7 +647,7 @@ int main(int argc, char **argv) {
 
     char reply[BOTBOD_SERIAL_REPLY_MAX];
     assert(botbod_serial_handle_line(">version", reply, sizeof(reply)));
-    assert(strcmp(reply, "@version 0.2.0") == 0);
+    assert(strcmp(reply, "@version 0.3.0") == 0);
     assert(botbod_serial_handle_line(">botbod_token=bad", reply, sizeof(reply)));
     assert(strcmp(reply, "@botbod_token error invalid") == 0);
     assert(botbod_serial_handle_line(">botbod_hub=ftp://bad", reply, sizeof(reply)));

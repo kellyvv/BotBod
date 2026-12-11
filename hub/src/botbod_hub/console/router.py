@@ -25,7 +25,10 @@ from botbod_hub.console.bootstrap import ConsoleStateStore
 from botbod_hub.console.hot_reload import ConsoleOrchestrator
 from botbod_hub.console.stream import ConsoleEventStream
 from botbod_hub.console.tunnel_manager import PublicTunnelManager
+from botbod_hub.core.errors import CoreError
+from botbod_hub.core.wardrobe import describe_wardrobe_zh, validate_outfit_id
 from botbod_hub.network.mdns import MdnsBroadcaster
+from botbod_hub.security.errors import SecurityPolicyError
 from botbod_hub.security.redaction import mask_secrets, redact_value
 
 _ALLOWED_STATIC_EXTENSIONS = frozenset(
@@ -171,6 +174,38 @@ class DeviceUpdateRequest(BaseModel):
     active_bot_id: str | None = Field(default=None, max_length=64)
     dnd_enabled: bool | None = None
     camera_authorized: bool | None = None
+
+
+class WardrobeUpdateRequest(BaseModel):
+    outfit_id: str | None = Field(default=None, max_length=48)
+    custom_prompt: str | None = Field(default=None, max_length=120)
+    effect: str | None = Field(default=None, max_length=32)
+    auto_enabled: bool | None = None
+    clear_all: bool = False
+
+
+class WardrobeCustomRequest(BaseModel):
+    prompt: str = Field(min_length=2, max_length=120)
+    name_zh: str | None = Field(default=None, max_length=32)
+    name_en: str | None = Field(default=None, max_length=32)
+    node_id: str | None = Field(default=None, max_length=128)
+    auto_install: bool = True
+
+
+class WardrobeAutoRulesRequest(BaseModel):
+    auto_enabled: bool | None = None
+    daily_enabled: bool | None = None
+    day_night_enabled: bool | None = None
+    weather_enabled: bool | None = None
+    current_weather: str | None = Field(default=None, max_length=24)
+    night_start_hour: int | None = Field(default=None, ge=0, le=23)
+    night_end_hour: int | None = Field(default=None, ge=0, le=23)
+    day_outfit_id: str | None = Field(default=None, max_length=48)
+    night_outfit_id: str | None = Field(default=None, max_length=48)
+    rain_outfit_id: str | None = Field(default=None, max_length=48)
+    snow_outfit_id: str | None = Field(default=None, max_length=48)
+    daily_pool: list[str] | None = None
+    apply_now: bool = False
 
 
 class SecurityPolicyUpdateRequest(BaseModel):
@@ -461,9 +496,7 @@ def mount_console_to_fastapi(
             require_csrf=True,
         )
         clean_public = (
-            _validate_public_url(body.public_base_url)
-            if body.public_base_url is not None
-            else None
+            _validate_public_url(body.public_base_url) if body.public_base_url is not None else None
         )
         try:
             st = await orchestrator.start_public_tunnel(
@@ -651,8 +684,7 @@ def mount_console_to_fastapi(
                 "auto_tts_on_bot_reply": updated["auto_tts_on_bot_reply"],
             },
             reason=(
-                f"热更新开源语音引擎（STT={updated['stt_engine']}，"
-                f"TTS={updated['tts_engine']}）"
+                f"热更新开源语音引擎（STT={updated['stt_engine']}，TTS={updated['tts_engine']}）"
             ),
         )
         stream.record_and_broadcast_sync(
@@ -1004,6 +1036,7 @@ def mount_console_to_fastapi(
             )
         runtime.token_service.revoke_device_tokens(node_id)
         store.set_node_default_bot(node_id, None)
+        runtime.core.clear_wardrobe_cache(node_id)
         _audit_console_action(
             command="console.device.unpair",
             params={"node_id": node_id},
@@ -1016,6 +1049,207 @@ def mount_console_to_fastapi(
             summary=f"设备 {node_id} 已从注册表移除",
         )
         return JSONResponse(status_code=200, content={"ok": True, "node_id": node_id})
+
+    def _resolve_device_stream_base(request: Request, node_id: str | None = None) -> str | None:
+        # 1. 最高优先：物理设备 WebSocket 握手已实证可达的非回环局域网基址
+        if node_id:
+            dev_base = runtime.core.get_node_http_base(node_id)
+            if dev_base and not runtime.core.is_loopback_http_url(dev_base):
+                return dev_base
+        # 2. 其次：mDNS 广播器探测到的非回环局域网地址
+        if mdns_broadcaster is not None:
+            lan_u = str(mdns_broadcaster.status().lan_url or "").strip().rstrip("/")
+            if lan_u.startswith(("http://", "https://")) and not runtime.core.is_loopback_http_url(
+                lan_u
+            ):
+                return lan_u
+        # 3. 再次：当前控制台请求的非回环局域网地址（严禁将 127.0.0.1 / ::1 下发给远端硬件）
+        req_base = str(request.base_url).rstrip("/")
+        host_name = (request.url.hostname or "").strip().lower()
+        if (
+            host_name
+            and host_name not in {"testserver", "localhost", "127.0.0.1", "::1", "0.0.0.0"}
+            and not runtime.core.is_loopback_http_url(req_base)
+        ):
+            return req_base
+        # 4. 最终回退：由中枢按网卡自动探测局域网 IPv4（仅纯本地环回测试才回落 127.0.0.1）
+        return runtime.core.resolve_wardrobe_stream_base_url(node_id)
+
+    @router.get("/wardrobe/catalog")
+    async def get_wardrobe_catalog_api(request: Request) -> JSONResponse:
+        auth.require_authenticated(request, remote_console_enabled=_remote_enabled())
+        return JSONResponse(
+            status_code=200,
+            content={"ok": True, **runtime.core.get_wardrobe_catalog_view()},
+        )
+
+    @router.get("/wardrobe/outfits/{outfit_id}/cover")
+    async def get_wardrobe_outfit_cover(request: Request, outfit_id: str) -> Response:
+        auth.require_authenticated(request, remote_console_enabled=_remote_enabled())
+        try:
+            clean_id = validate_outfit_id(outfit_id)
+        except ValueError as exc:
+            raise ConsoleAuthError(str(exc), status_code=400, code="INVALID_OUTFIT_ID") from exc
+        rec = runtime.core.wardrobe_store.get_outfit(clean_id)
+        if rec is None or not rec.cover_path or not Path(rec.cover_path).is_file():
+            raise ConsoleAuthError(
+                f"未找到套装 {clean_id} 的高清定妆封面",
+                status_code=404,
+                code="OUTFIT_COVER_NOT_FOUND",
+            )
+        resp = FileResponse(
+            path=Path(rec.cover_path),
+            media_type="image/png",
+            headers={"Cache-Control": "private, max-age=120"},
+        )
+        return _apply_security_headers(resp)
+
+    @router.delete("/wardrobe/outfits/{outfit_id}")
+    async def delete_wardrobe_custom_outfit(request: Request, outfit_id: str) -> JSONResponse:
+        auth.require_authenticated(
+            request,
+            remote_console_enabled=_remote_enabled(),
+            require_csrf=True,
+        )
+        try:
+            deleted = runtime.core.wardrobe_store.delete_custom_outfit(outfit_id)
+        except ValueError as exc:
+            raise ConsoleAuthError(
+                str(exc), status_code=400, code="OUTFIT_DELETE_FORBIDDEN"
+            ) from exc
+        if not deleted:
+            raise ConsoleAuthError(
+                f"未找到自定义套装 {outfit_id}",
+                status_code=404,
+                code="OUTFIT_NOT_FOUND",
+            )
+        await runtime.core._broadcast_wardrobe_catalog_online()
+        return JSONResponse(status_code=200, content={"ok": True, "deleted": outfit_id})
+
+    @router.post("/wardrobe/custom")
+    async def post_wardrobe_custom_outfit(
+        request: Request,
+        body: WardrobeCustomRequest,
+    ) -> JSONResponse:
+        auth.require_authenticated(
+            request,
+            remote_console_enabled=_remote_enabled(),
+            require_csrf=True,
+        )
+        try:
+            res = await runtime.core.submit_custom_wardrobe_outfit(
+                prompt=body.prompt,
+                name_zh=body.name_zh,
+                name_en=body.name_en,
+                node_id=body.node_id,
+                auto_install=bool(body.auto_install),
+                base_url=_resolve_device_stream_base(request, body.node_id),
+            )
+        except CoreError as exc:
+            raise ConsoleAuthError(exc.message, status_code=400, code=str(exc.code)) from exc
+        return JSONResponse(status_code=200, content=res)
+
+    @router.get("/wardrobe/jobs")
+    async def get_wardrobe_jobs(request: Request) -> JSONResponse:
+        auth.require_authenticated(request, remote_console_enabled=_remote_enabled())
+        return JSONResponse(
+            status_code=200,
+            content={"ok": True, "jobs": runtime.core.wardrobe_studio.list_jobs(limit=25)},
+        )
+
+    @router.get("/wardrobe/auto-rules")
+    async def get_wardrobe_auto_rules(request: Request) -> JSONResponse:
+        auth.require_authenticated(request, remote_console_enabled=_remote_enabled())
+        return JSONResponse(
+            status_code=200,
+            content={
+                "ok": True,
+                "auto_rules": runtime.core.wardrobe_store.get_auto_rules().to_dict(),
+            },
+        )
+
+    @router.put("/wardrobe/auto-rules")
+    async def put_wardrobe_auto_rules(
+        request: Request,
+        body: WardrobeAutoRulesRequest,
+    ) -> JSONResponse:
+        auth.require_authenticated(
+            request,
+            remote_console_enabled=_remote_enabled(),
+            require_csrf=True,
+        )
+        patch = body.model_dump(exclude={"apply_now"}, exclude_none=True)
+        res = await runtime.core.update_wardrobe_auto_rules(
+            patch,
+            apply_now=bool(body.apply_now),
+            base_url=_resolve_device_stream_base(request),
+        )
+        return JSONResponse(status_code=200, content=res)
+
+    @router.get("/devices/{node_id}/wardrobe")
+    async def get_device_wardrobe(request: Request, node_id: str) -> JSONResponse:
+        auth.require_authenticated(request, remote_console_enabled=_remote_enabled())
+        dev = runtime.core.registry.get_device(node_id)
+        if dev is None:
+            raise ConsoleAuthError(
+                f"未找到设备 {node_id}", status_code=404, code="DEVICE_NOT_FOUND"
+            )
+        state, source = await runtime.core.sync_wardrobe_state(node_id, timeout_s=0.45)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "ok": True,
+                "node_id": node_id,
+                "online": bool(dev.online),
+                "wardrobe": state,
+                "summary": describe_wardrobe_zh(state),
+                "source": source,
+            },
+        )
+
+    @router.put("/devices/{node_id}/wardrobe")
+    async def put_device_wardrobe(
+        request: Request,
+        node_id: str,
+        body: WardrobeUpdateRequest,
+    ) -> JSONResponse:
+        auth.require_authenticated(
+            request,
+            remote_console_enabled=_remote_enabled(),
+            require_csrf=True,
+        )
+        dev = runtime.core.registry.get_device(node_id)
+        if dev is None:
+            raise ConsoleAuthError(
+                f"未找到设备 {node_id}", status_code=404, code="DEVICE_NOT_FOUND"
+            )
+        try:
+            res = await runtime.core.mcp_set_wardrobe(
+                node_id=node_id,
+                bot_id=dev.active_bot_id
+                or runtime.core.router.get_active_bot(node_id)
+                or "console",
+                outfit_id=body.outfit_id,
+                custom_prompt=body.custom_prompt,
+                effect=body.effect,
+                auto_enabled=body.auto_enabled,
+                clear_all=bool(body.clear_all),
+                user_request="console_wardrobe_update",
+                base_url=_resolve_device_stream_base(request, node_id),
+            )
+        except SecurityPolicyError as exc:
+            raise ConsoleAuthError(
+                exc.message,
+                status_code=409 if not dev.online else 403,
+                code=str(exc.mcp_code),
+            ) from exc
+        except CoreError as exc:
+            raise ConsoleAuthError(
+                exc.message,
+                status_code=400,
+                code=str(exc.code),
+            ) from exc
+        return JSONResponse(status_code=200, content=res)
 
     @router.get("/security/policy")
     async def get_security_policy(request: Request) -> JSONResponse:

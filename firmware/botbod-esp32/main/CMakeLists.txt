@@ -10,6 +10,7 @@ idf_component_register(
         "botbod_softap_mdns.c"
         "botbod_net_bbp.c"
         "botbod_ui_menu.c"
+        "botbod_wardrobe.c"
     INCLUDE_DIRS
         "."
     LDFRAGMENTS

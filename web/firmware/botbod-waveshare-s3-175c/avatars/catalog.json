@@ -2,9 +2,9 @@
   "schema_version": 1,
   "board": "botbod-waveshare-s3-175c",
   "board_name": "Waveshare ESP32-S3-Touch-AMOLED-1.75C",
-  "firmware_version": "0.2.0",
-  "fw_size_bytes": 3800464,
-  "fw_size_mb": 3.62,
+  "firmware_version": "0.3.0",
+  "fw_size_bytes": 3803264,
+  "fw_size_mb": 3.63,
   "media_offset": 12713984,
   "media_offset_hex": "0xC20000",
   "nvs_range": [

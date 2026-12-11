@@ -109,6 +109,7 @@ _DEVICE_TARGETED_COMMANDS: frozenset[str] = frozenset(
         "botbod_show_image",
         "botbod_clear_display",
         "botbod_clock_control",
+        "botbod_set_wardrobe",
         "botbod_ask_approval",
         "botbod_capture_snapshot",
         "botbod_read_sensors",

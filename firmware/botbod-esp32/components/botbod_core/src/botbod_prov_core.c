@@ -564,7 +564,7 @@ bool botbod_serial_handle_line(const char *line, char *reply_buf,
     const botbod_prov_ops_t *ops = s_ops;
 
     if (strcmp(cmd, "version") == 0) {
-        const char *ver = (ops && ops->firmware_version) ? ops->firmware_version() : "0.2.0";
+        const char *ver = (ops && ops->firmware_version) ? ops->firmware_version() : "0.3.0";
         snprintf(reply_buf, reply_cap, "@version %s", ver);
         prov_unlock();
         return true;
@@ -582,6 +582,7 @@ bool botbod_serial_handle_line(const char *line, char *reply_buf,
         bool spk = (ops && ops->on_speaker_get) ? ops->on_speaker_get() : s_fb_speaker;
         int mg = (ops && ops->on_mic_gain_get) ? ops->on_mic_gain_get() : s_fb_mic_gain;
         const char *apack = (ops && ops->on_avatar_pack_get) ? ops->on_avatar_pack_get() : s_fb_avatar_pack;
+        const char *outfit_id = (ops && ops->on_outfit_id_get) ? ops->on_outfit_id_get() : "default";
         bool dnd = (ops && ops->on_dnd_get) ? ops->on_dnd_get() : s_fb_dnd;
         const char *lang = (ops && ops->on_lang_get) ? ops->on_lang_get() : s_fb_lang;
         char hub[BOTBOD_HUB_URL_MAX] = "";
@@ -593,7 +594,8 @@ bool botbod_serial_handle_line(const char *line, char *reply_buf,
         snprintf(reply_buf, reply_cap,
                  "@status {\"node_id\":\"%s\",\"board\":\"%s\",\"protocol\":\"bbp_lite\","
                  "\"wifi\":%s,\"ws\":%s,\"provisioned\":%s,\"hub\":\"%s\","
-                 "\"active_bot\":\"%s\",\"avatar_pack\":\"%s\",\"dnd\":%s,\"lang\":\"%s\","
+                 "\"active_bot\":\"%s\",\"avatar_pack\":\"%s\",\"outfit_id\":\"%s\","
+                 "\"dnd\":%s,\"lang\":\"%s\","
                  "\"device\":{\"brightness\":%d,\"sleep\":%d,\"volume\":%d,"
                  "\"speaker\":%s,\"mic_gain\":%d}}",
                  nid, bid,
@@ -603,6 +605,7 @@ bool botbod_serial_handle_line(const char *line, char *reply_buf,
                  hub,
                  active_bot,
                  apack ? apack : "starling-fluff",
+                 (outfit_id && outfit_id[0]) ? outfit_id : "default",
                  dnd ? "true" : "false",
                  (lang && lang[0]) ? lang : "zh",
                  br, slp, vol, spk ? "true" : "false", mg);

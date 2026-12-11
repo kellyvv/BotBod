@@ -8,11 +8,11 @@
 [![License: Apache-2.0](https://img.shields.io/badge/Apache--2.0-1C1614.svg?style=for-the-badge)](LICENSE)
 [![Flash in Chrome](https://img.shields.io/badge/Flash%20in%20Chrome-E8763C.svg?style=for-the-badge&logo=googlechrome&logoColor=white)](https://kellyvv.github.io/BotBod/)
 [![Avatar Gallery](https://img.shields.io/badge/Browse%20Characters-DF4B6D.svg?style=for-the-badge)](https://kellyvv.github.io/BotBod/avatars.html)
-[![Releases](https://img.shields.io/badge/Downloads-v0.2.0-6E6158.svg?style=for-the-badge&logo=github)](https://github.com/kellyvv/BotBod/releases)
+[![Releases](https://img.shields.io/badge/Downloads-v0.3.0-6E6158.svg?style=for-the-badge&logo=github)](https://github.com/kellyvv/BotBod/releases)
 
 <br />
 
-**English** &nbsp;·&nbsp; [简体中文](README_CN.md) &nbsp;·&nbsp; [Browser Flasher](https://kellyvv.github.io/BotBod/) &nbsp;·&nbsp; [Character Gallery](https://kellyvv.github.io/BotBod/avatars.html) &nbsp;·&nbsp; [Start in 3 Min](#start-in-3-minutes) &nbsp;·&nbsp; [`AGENTS.md`](AGENTS.md)
+**English** &nbsp;·&nbsp; [简体中文](README_CN.md) &nbsp;·&nbsp; [Browser Flasher](https://kellyvv.github.io/BotBod/) &nbsp;·&nbsp; [Character Gallery](https://kellyvv.github.io/BotBod/avatars.html) &nbsp;·&nbsp; [Live Wardrobe](#60-fps-live-wardrobe--ai-outfit-studio) &nbsp;·&nbsp; [Start in 3 Min](#start-in-3-minutes) &nbsp;·&nbsp; [`AGENTS.md`](AGENTS.md)
 
 </div>
 
@@ -30,6 +30,7 @@ Put your phone down. Your personal AI shouldn't live inside another noisy chat t
       <h3>Put the Phone Down. Hand the Busywork to Your Desk Buddy.</h3>
       <ul>
         <li><strong>The Character <em>Is</em> the Interface</strong> — No cluttered dashboards or endless notification feeds. Pet it and it blushes, clap and it perks up, flip it over and it gets dizzy. When your AI gets to work, it puts on headphones, opens a laptop, sips hot coffee mid-task, and jumps to celebrate when it's done.</li>
+        <li><strong>60 FPS Wireless Live Wardrobe &amp; AI Outfit Studio</strong> — Swap full-body 3D outfits over Wi-Fi with zero cable and zero tear: dress up in a French Mime beret, Sunny Raincoat, or Starry Pajamas with live ambient particles, or describe any new outfit and let AI Studio craft a custom 8-clip 60 FPS pack automatically.</li>
         <li><strong>AI Does 99%. Your Finger Owns the Final 1%.</strong> — Runs privately on your own laptop or home server. Let your AI handle the busywork in the background — then press a real physical button beside your keyboard before an important email or sensitive action actually goes out.</li>
         <li><strong>Break the $299 Single-Cloud Lock-In</strong> — Connect xAI Grok, OpenAI Dots, ByteDance Xiaodou/Coze, n8n/Dify webhooks, or your own local agent. Swap AI brains anytime without buying new hardware.</li>
         <li><strong>~$35 Off-the-Shelf. Ready in One Minute.</strong> — No soldering, no crowdfunding waitlist. Grab an affordable round or square screen board today, plug in USB-C, and flash it straight from Chrome.</li>
@@ -54,9 +55,24 @@ Glance beside your keyboard and you immediately know what your AI is up to — n
 
 ---
 
-## Dress Up Your Desk Companion
+## 60 FPS Live Wardrobe & AI Outfit Studio
 
-Feel like a translucent sea-glass jelly today, a starry floppy-eared bunny tomorrow, and a retro mecha buddy next week? Open the **[Character Gallery](https://kellyvv.github.io/BotBod/avatars.html)** in Chrome or Edge to swap looks over USB in under a minute — **without erasing your Wi-Fi or AI setup**:
+No stiff 2D stickers pasted on top of a face. BotBod brings **true full-body 60 FPS outfit transformations over Wi-Fi** — preserving natural 3D fabric folds, lighting, and seamless motion across every mood:
+
+<div align="center">
+  <img src="docs/assets/wardrobe-showcase.png" width="100%" alt="BotBod 60 FPS Live Wardrobe & AI Outfit Studio" />
+</div>
+
+- **Wireless Wi-Fi Hot-Swap & 60 FPS Magic Transform** — Stream verified `BBDV01` outfit packs directly into the dedicated `bb_media` flash partition (`0xC20000`, never touching NVS or firmware) while the round AMOLED plays an in-memory 60 FPS dual-helix starlight swirl, finishing with a 15-frame zero-flash crossfade.
+- **Starter Full-Body Outfits + Unlimited AI Studio** — Comes ready with **Classic Plush**, **French Mime**, **Sunny Raincoat**, and **Starry Pajamas**. Want a brand-new look? Describe any outfit in the local console or by voice (e.g. *"Put on an astronaut suit"*), and the self-hosted Hub's AI Studio asynchronously generates a face-locked full-body cover, renders 8 seamless 60 FPS clips, packs `BBDV01`, saves it to your wardrobe forever, and pushes it straight to your device.
+- **6 Live Procedural Ambient Effects & Auto-Dress Rules** — Instant 60 FPS overlays (`snow`, `rain`, `sparkles`, `sakura`, `bubbles`, `none`) rendered natively on ESP32-S3, plus automatic weather & time-of-day dressing rules (e.g. raincoat on rainy days, starry pajamas at night).
+- **4-Way Control** — Switch outfits or trigger AI tailoring from the **on-device round screen (`Settings → Wardrobe`)**, the **local Web Console**, **natural voice commands**, or any AI agent via **MCP (`botbod_set_wardrobe` / `botbod_create_custom_outfit`)**.
+
+---
+
+## Swap Characters in Chrome
+
+Feel like a translucent sea-glass jelly today, a starry floppy-eared bunny tomorrow, and a retro mecha buddy next week? Open the **[Character Gallery](https://kellyvv.github.io/BotBod/avatars.html)** in Chrome or Edge to swap base characters over USB in under a minute — **without erasing your Wi-Fi or AI setup**:
 
 <div align="center">
   <a href="https://kellyvv.github.io/BotBod/avatars.html">
@@ -119,6 +135,7 @@ Want to port a board sitting on your desk, wire up a new personal AI, or craft y
 - [x] Open device, wearable, adapter & physical-tool standards (`BBP-Lite/1.0`, `BBP-BLE/1.0`, `Adapter-ABI/1.0`, `MCP-Physical/1.0`)
 - [x] Round (Waveshare 1.75C) & square (Huangshan-Pi SF32) desk hardware support
 - [x] 1-click Chrome installer, character gallery, self-hosted setup dashboard & [`AGENTS.md`](AGENTS.md)
+- [x] **60 FPS Full-Body Wireless Live Wardrobe, AI Custom Outfit Studio, Ambient Particles & Auto-Dress Rules** (`v0.3.0`)
 - [ ] **More Off-the-Shelf Boards** (M5Stack CoreS3, ESP32-S3-BOX-3, SenseCAP Watcher) — **[Vote or add a board](https://github.com/kellyvv/BotBod/issues/new?template=board_request.yml)**
 - [ ] **More AI Brains** (Claude, OpenAI Realtime, local Ollama voice) — **[Request an integration](https://github.com/kellyvv/BotBod/issues/new?template=adapter_request.yml)**
 - [ ] **3D-Printable Desk Stands & Cases (STEP / STL)** + Community Character Creator Kit
@@ -134,10 +151,10 @@ Want to port a board sitting on your desk, wire up a new personal AI, or craft y
 BotBod/
 ├── AGENTS.md              # Coding-agent playbook (Board HAL, AI Adapters, Avatars, Compliance & Tests)
 ├── spec/                  # Open contracts (BBP-Lite/1.0, BBP-BLE/1.0, Adapter-ABI/1.0, MCP-Physical/1.0) & test vectors
-├── hub/                   # Self-hosted FastAPI Hub, autonomous provisioning tokens & remote MCP-Physical server
+├── hub/                   # Self-hosted FastAPI Hub, AI Wardrobe Studio, provisioning tokens & remote MCP-Physical server
 ├── adapters/              # 8 pluggable northbound AI adapters + shared adapter SDK
 ├── firmware/
-│   ├── botbod-esp32/      # Native ESP-IDF 6.0.3 firmware (Waveshare 1.75C, 60 FPS BBDV01, 24-slot life director)
+│   ├── botbod-esp32/      # Native ESP-IDF 6.0.3 firmware (Waveshare 1.75C, 60 FPS BBDV01, wireless wardrobe & magic transform)
 │   ├── botbod-sf32/       # Native SiFli SF32LB52-ULP (Huangshan-Pi) firmware with hardware GPU + 6-axis IMU
 │   ├── botbod-zephyr/     # Zero-heap C99 Zephyr BLE pendant firmware
 │   ├── bbp-lite-4g/       # Shared zero-heap C99 protocol core for ESP32 & 4G Cat.1
@@ -152,8 +169,8 @@ BotBod/
 ### Offline Web Flasher & Verification Commands
 
 ```bash
-# 1. Sync prebuilt firmware & character packs from GitHub Releases (with SHA-256 verification)
-bash scripts/fetch_release_assets.sh
+# 1. Sync prebuilt firmware, character packs & starter wardrobe outfits from GitHub Releases (with SHA-256 verification)
+bash scripts/fetch_release_assets.sh --with-wardrobe
 python3 -m http.server 8000 --bind 127.0.0.1 --directory web
 
 # 2. Run Python 3.12 test suites & Apache-2.0 compliance gate

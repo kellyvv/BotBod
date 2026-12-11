@@ -1,6 +1,6 @@
 {
   "name": "BotBod 60FPS · 哲学家 (Philosopher) 热刷形象",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "new_install_prompt_erase": false,
   "new_install_improv_wait_time": 0,
   "min_flash_bytes": 32636928,

@@ -64,7 +64,7 @@ static char s_cached_hub_url[BOTBOD_HUB_URL_MAX] = "";
 static bool s_wifi_connected = false;
 static bool s_ws_connected = false;
 static char s_node_id[BOTBOD_NODE_ID_MAX + 1] = "bb-175c-default";
-static char s_fw_version[32] = "0.2.0";
+static char s_fw_version[32] = "0.3.0";
 static int64_t s_token_expires_at_ms = 0;
 static atomic_bool s_force_token_refresh = ATOMIC_VAR_INIT(false);
 static atomic_int s_ws_consec_errors = ATOMIC_VAR_INIT(0);
@@ -569,6 +569,10 @@ static const char *on_lang_get_impl(void) {
     return botbod_app_get_lang();
 }
 
+static const char *on_outfit_id_get_impl(void) {
+    return botbod_wardrobe_get_outfit_id();
+}
+
 static const botbod_prov_ops_t k_esp32_prov_ops = {
     .nvs_get_str = botbod_net_nvs_get_str,
     .nvs_set_str = botbod_net_nvs_set_str,
@@ -609,6 +613,7 @@ static const botbod_prov_ops_t k_esp32_prov_ops = {
     .start_softap_portal = botbod_softap_portal_start,
     .stop_softap_portal = botbod_softap_portal_stop,
     .is_softap_active = botbod_softap_portal_is_active,
+    .on_outfit_id_get = on_outfit_id_get_impl,
 };
 
 static void send_envelope_locked(const bbp_envelope_t *env) {
@@ -701,6 +706,140 @@ static void send_bot_list_request(void) {
         (unsigned long long)seq,
         (unsigned long long)now_ms(),
         (unsigned long long)seq);
+    if (n > 0 && (size_t)n < 8192u) {
+        esp_websocket_client_send_text(s_ws, s_json_scratch, n, pdMS_TO_TICKS(1000));
+    }
+    net_tx_unlock();
+}
+
+static void send_wardrobe_catalog_request(void) {
+    net_tx_lock();
+    if (!s_ws || !s_ws_connected || !s_bbp_ctx || !s_json_scratch) {
+        net_tx_unlock();
+        return;
+    }
+    uint64_t seq = 0;
+    bbp_client_alloc_seq(s_bbp_ctx, &seq);
+    int n = snprintf(
+        s_json_scratch, 8192u,
+        "{\"version\":\"1.0\",\"type\":\"wardrobe.event\",\"id\":\"wc-%llu\","
+        "\"ts\":%llu,\"seq\":%llu,\"payload\":{\"action\":\"catalog_req\",\"outfit_id\":\"%s\"}}",
+        (unsigned long long)seq,
+        (unsigned long long)now_ms(),
+        (unsigned long long)seq,
+        botbod_wardrobe_get_outfit_id());
+    if (n > 0 && (size_t)n < 8192u) {
+        esp_websocket_client_send_text(s_ws, s_json_scratch, n, pdMS_TO_TICKS(1000));
+    }
+    net_tx_unlock();
+}
+
+void botbod_net_notify_outfit_install_done(const char *outfit_id, bool ok,
+                                           const char *current_outfit_id,
+                                           const char *pack_id, uint32_t elapsed_ms,
+                                           const char *err_msg) {
+    net_tx_lock();
+    if (!s_ws || !s_ws_connected || !s_bbp_ctx || !s_json_scratch) {
+        net_tx_unlock();
+        return;
+    }
+    uint64_t seq = 0;
+    bbp_client_alloc_seq(s_bbp_ctx, &seq);
+    cJSON *root = cJSON_CreateObject();
+    if (root) {
+        cJSON_AddStringToObject(root, "version", "1.0");
+        cJSON_AddStringToObject(root, "type", "wardrobe.event");
+        char idbuf[32];
+        snprintf(idbuf, sizeof(idbuf), "wd-%llu", (unsigned long long)seq);
+        cJSON_AddStringToObject(root, "id", idbuf);
+        cJSON_AddNumberToObject(root, "ts", (double)now_ms());
+        cJSON_AddNumberToObject(root, "seq", (double)seq);
+        cJSON *pl = cJSON_AddObjectToObject(root, "payload");
+        if (pl) {
+            cJSON_AddStringToObject(pl, "action", "install_done");
+            cJSON_AddStringToObject(pl, "outfit_id", outfit_id ? outfit_id : "");
+            cJSON_AddStringToObject(pl, "current_outfit_id",
+                                    (current_outfit_id && current_outfit_id[0])
+                                        ? current_outfit_id
+                                        : botbod_wardrobe_get_outfit_id());
+            cJSON_AddBoolToObject(pl, "ok", ok);
+            cJSON_AddStringToObject(pl, "pack_id", pack_id ? pack_id : "");
+            cJSON_AddNumberToObject(pl, "elapsed_ms", (double)elapsed_ms);
+            if (err_msg && err_msg[0]) {
+                cJSON_AddStringToObject(pl, "error", err_msg);
+            }
+        }
+        if (cJSON_PrintPreallocated(root, s_json_scratch, 8192, false)) {
+            esp_websocket_client_send_text(s_ws, s_json_scratch,
+                                           (int)strlen(s_json_scratch), pdMS_TO_TICKS(1000));
+        }
+        cJSON_Delete(root);
+    }
+    net_tx_unlock();
+}
+
+void botbod_net_request_outfit_select(const char *outfit_id) {
+    if (!outfit_id || !outfit_id[0]) return;
+    net_tx_lock();
+    if (!s_ws || !s_ws_connected || !s_bbp_ctx || !s_json_scratch) {
+        net_tx_unlock();
+        return;
+    }
+    uint64_t seq = 0;
+    bbp_client_alloc_seq(s_bbp_ctx, &seq);
+    int n = snprintf(
+        s_json_scratch, 8192u,
+        "{\"version\":\"1.0\",\"type\":\"wardrobe.event\",\"id\":\"ws-%llu\","
+        "\"ts\":%llu,\"seq\":%llu,\"payload\":{\"action\":\"select_outfit\",\"outfit_id\":\"%s\"}}",
+        (unsigned long long)seq,
+        (unsigned long long)now_ms(),
+        (unsigned long long)seq,
+        outfit_id);
+    if (n > 0 && (size_t)n < 8192u) {
+        esp_websocket_client_send_text(s_ws, s_json_scratch, n, pdMS_TO_TICKS(1000));
+    }
+    net_tx_unlock();
+}
+
+void botbod_net_request_wardrobe_auto(bool enabled) {
+    net_tx_lock();
+    if (!s_ws || !s_ws_connected || !s_bbp_ctx || !s_json_scratch) {
+        net_tx_unlock();
+        return;
+    }
+    uint64_t seq = 0;
+    bbp_client_alloc_seq(s_bbp_ctx, &seq);
+    int n = snprintf(
+        s_json_scratch, 8192u,
+        "{\"version\":\"1.0\",\"type\":\"wardrobe.event\",\"id\":\"wa-%llu\","
+        "\"ts\":%llu,\"seq\":%llu,\"payload\":{\"action\":\"set_auto\",\"auto_enabled\":%s}}",
+        (unsigned long long)seq,
+        (unsigned long long)now_ms(),
+        (unsigned long long)seq,
+        enabled ? "true" : "false");
+    if (n > 0 && (size_t)n < 8192u) {
+        esp_websocket_client_send_text(s_ws, s_json_scratch, n, pdMS_TO_TICKS(1000));
+    }
+    net_tx_unlock();
+}
+
+void botbod_net_request_wardrobe_effect(const char *effect_slug) {
+    if (!effect_slug || !effect_slug[0]) return;
+    net_tx_lock();
+    if (!s_ws || !s_ws_connected || !s_bbp_ctx || !s_json_scratch) {
+        net_tx_unlock();
+        return;
+    }
+    uint64_t seq = 0;
+    bbp_client_alloc_seq(s_bbp_ctx, &seq);
+    int n = snprintf(
+        s_json_scratch, 8192u,
+        "{\"version\":\"1.0\",\"type\":\"wardrobe.event\",\"id\":\"wf-%llu\","
+        "\"ts\":%llu,\"seq\":%llu,\"payload\":{\"action\":\"set_effect\",\"effect\":\"%s\"}}",
+        (unsigned long long)seq,
+        (unsigned long long)now_ms(),
+        (unsigned long long)seq,
+        effect_slug);
     if (n > 0 && (size_t)n < 8192u) {
         esp_websocket_client_send_text(s_ws, s_json_scratch, n, pdMS_TO_TICKS(1000));
     }
@@ -959,7 +1098,7 @@ static void handle_device_invoke(const bbp_device_invoke_t *inv) {
     }
     cJSON *args = inv->params_json[0] ? cJSON_Parse(inv->params_json) : NULL;
     bool ok = false;
-    char res_json[256] = "{\"ok\":true}";
+    char res_json[384] = "{\"ok\":true}";
     const char *err_code = "UNSUPPORTED_COMMAND";
     const char *err_msg = "未支持的设备指令";
 
@@ -1038,6 +1177,145 @@ static void handle_device_invoke(const bbp_device_invoke_t *inv) {
             err_code = "INVALID_ARGS";
             err_msg = "缺少 text 参数";
         }
+    } else if (strcmp(inv->command, "wardrobe.install_outfit") == 0) {
+        if (!args || !cJSON_IsObject(args)) {
+            err_code = "INVALID_ARGS";
+            err_msg = "wardrobe.install_outfit 缺少有效 JSON 对象参数";
+        } else {
+            const cJSON *j_oid = cJSON_GetObjectItemCaseSensitive(args, "outfit_id");
+            const cJSON *j_name = cJSON_GetObjectItemCaseSensitive(args, "name");
+            const cJSON *j_url = cJSON_GetObjectItemCaseSensitive(args, "url");
+            const cJSON *j_size = cJSON_GetObjectItemCaseSensitive(args, "size_bytes");
+            const cJSON *j_sha = cJSON_GetObjectItemCaseSensitive(args, "sha256");
+            const cJSON *j_fx = cJSON_GetObjectItemCaseSensitive(args, "effect");
+            if (!cJSON_IsString(j_oid) || !j_oid->valuestring ||
+                !cJSON_IsString(j_url) || !j_url->valuestring ||
+                !cJSON_IsNumber(j_size) || j_size->valuedouble <= 0 ||
+                !cJSON_IsString(j_sha) || !j_sha->valuestring) {
+                err_code = "INVALID_ARGS";
+                err_msg = "wardrobe.install_outfit 缺少必要字段 (outfit_id/url/size_bytes/sha256)";
+            } else {
+                botbod_outfit_install_req_t req;
+                memset(&req, 0, sizeof(req));
+                net_copy_cstr(req.outfit_id, sizeof(req.outfit_id), j_oid->valuestring);
+                net_copy_cstr(req.outfit_name, sizeof(req.outfit_name),
+                              (cJSON_IsString(j_name) && j_name->valuestring && j_name->valuestring[0])
+                                  ? j_name->valuestring
+                                  : j_oid->valuestring);
+                net_copy_cstr(req.url, sizeof(req.url), j_url->valuestring);
+                net_copy_cstr(req.sha256_hex, sizeof(req.sha256_hex), j_sha->valuestring);
+                req.size_bytes = (uint32_t)j_size->valuedouble;
+                req.effect_override = -1;
+                if (cJSON_IsString(j_fx) && j_fx->valuestring) {
+                    uint8_t fx_id = 0u;
+                    if (botbod_wardrobe_parse_effect(j_fx->valuestring, &fx_id)) {
+                        req.effect_override = (int8_t)fx_id;
+                    }
+                }
+                static char s_inst_err[96];
+                s_inst_err[0] = '\0';
+                if (botbod_wardrobe_start_install(&req, s_inst_err, sizeof(s_inst_err))) {
+                    snprintf(res_json, sizeof(res_json),
+                             "{\"ok\":true,\"status\":\"installing\",\"outfit_id\":\"%s\"}",
+                             req.outfit_id);
+                    ok = true;
+                } else {
+                    err_code = "WARDROBE_INSTALL_REJECTED";
+                    err_msg = s_inst_err[0] ? s_inst_err : "无法启动无线换装任务";
+                }
+            }
+        }
+    } else if (strcmp(inv->command, "wardrobe.sync_catalog") == 0) {
+        if (!args || !cJSON_IsObject(args)) {
+            err_code = "INVALID_ARGS";
+            err_msg = "wardrobe.sync_catalog 缺少有效参数";
+        } else {
+            const cJSON *j_list = cJSON_GetObjectItemCaseSensitive(args, "outfits");
+            const cJSON *j_czh = cJSON_GetObjectItemCaseSensitive(args, "custom_status_zh");
+            const cJSON *j_cen = cJSON_GetObjectItemCaseSensitive(args, "custom_status_en");
+            const cJSON *j_auto = cJSON_GetObjectItemCaseSensitive(args, "auto_enabled");
+            botbod_wardrobe_outfit_entry_t *entries = NULL;
+            size_t cnt = 0u;
+            if (cJSON_IsArray(j_list)) {
+                entries = heap_caps_calloc(BOTBOD_WARDROBE_CATALOG_MAX,
+                                           sizeof(botbod_wardrobe_outfit_entry_t),
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (entries) {
+                    const cJSON *it = NULL;
+                    cJSON_ArrayForEach(it, j_list) {
+                        if (cnt >= BOTBOD_WARDROBE_CATALOG_MAX || !cJSON_IsObject(it)) continue;
+                        const cJSON *ji = cJSON_GetObjectItemCaseSensitive(it, "id");
+                        const cJSON *jzh = cJSON_GetObjectItemCaseSensitive(it, "name_zh");
+                        const cJSON *jen = cJSON_GetObjectItemCaseSensitive(it, "name_en");
+                        const cJSON *jacc = cJSON_GetObjectItemCaseSensitive(it, "accent_hex");
+                        const cJSON *jrdy = cJSON_GetObjectItemCaseSensitive(it, "ready");
+                        const cJSON *jcst = cJSON_GetObjectItemCaseSensitive(it, "is_custom");
+                        if (!cJSON_IsString(ji) || !ji->valuestring || !ji->valuestring[0]) continue;
+                        net_copy_cstr(entries[cnt].id, sizeof(entries[cnt].id), ji->valuestring);
+                        net_copy_cstr(entries[cnt].name_zh, sizeof(entries[cnt].name_zh),
+                                      (cJSON_IsString(jzh) && jzh->valuestring) ? jzh->valuestring : ji->valuestring);
+                        net_copy_cstr(entries[cnt].name_en, sizeof(entries[cnt].name_en),
+                                      (cJSON_IsString(jen) && jen->valuestring) ? jen->valuestring : ji->valuestring);
+                        entries[cnt].accent_hex = cJSON_IsNumber(jacc) ? (uint32_t)jacc->valuedouble : 0xF59E0Bu;
+                        entries[cnt].ready = !cJSON_IsBool(jrdy) || cJSON_IsTrue(jrdy);
+                        entries[cnt].is_custom = cJSON_IsBool(jcst) && cJSON_IsTrue(jcst);
+                        cnt++;
+                    }
+                }
+            }
+            bool auto_on = cJSON_IsBool(j_auto) ? cJSON_IsTrue(j_auto) : botbod_wardrobe_get_auto_enabled();
+            botbod_wardrobe_sync_catalog(
+                entries, cnt,
+                (cJSON_IsString(j_czh) && j_czh->valuestring) ? j_czh->valuestring : "",
+                (cJSON_IsString(j_cen) && j_cen->valuestring) ? j_cen->valuestring : "",
+                auto_on);
+            if (entries) {
+                heap_caps_free(entries);
+            }
+            botbod_ui_menu_sync_settings();
+            snprintf(res_json, sizeof(res_json), "{\"ok\":true,\"synced\":%u}", (unsigned)cnt);
+            ok = true;
+        }
+    } else if (strcmp(inv->command, "wardrobe.set") == 0 ||
+               strcmp(inv->command, "botbod_set_wardrobe") == 0) {
+        if (!args || !cJSON_IsObject(args)) {
+            err_code = "INVALID_ARGS";
+            err_msg = "wardrobe.set 缺少有效 JSON 对象参数";
+        } else {
+            const cJSON *j_fx = cJSON_GetObjectItemCaseSensitive(args, "effect");
+            const cJSON *j_clear = cJSON_GetObjectItemCaseSensitive(args, "clear_all");
+            const cJSON *j_auto = cJSON_GetObjectItemCaseSensitive(args, "auto_enabled");
+            bool type_ok =
+                (!j_fx || cJSON_IsNull(j_fx) || cJSON_IsString(j_fx)) &&
+                (!j_clear || cJSON_IsNull(j_clear) || cJSON_IsBool(j_clear)) &&
+                (!j_auto || cJSON_IsNull(j_auto) || cJSON_IsBool(j_auto));
+            if (!type_ok) {
+                err_code = "INVALID_ARGS";
+                err_msg = "wardrobe.set 字段类型无效";
+            } else {
+                const char *s_fx = (cJSON_IsString(j_fx) && j_fx->valuestring) ? j_fx->valuestring : NULL;
+                bool clear_all = cJSON_IsBool(j_clear) && cJSON_IsTrue(j_clear);
+                if (cJSON_IsBool(j_auto)) {
+                    botbod_wardrobe_set_auto_enabled(cJSON_IsTrue(j_auto), true);
+                }
+                if (botbod_wardrobe_apply_effect_str(s_fx, clear_all, true, true)) {
+                    botbod_app_poke_activity();
+                    botbod_ui_menu_sync_settings();
+                    char wd_json[256];
+                    botbod_wardrobe_format_json(wd_json, sizeof(wd_json));
+                    snprintf(res_json, sizeof(res_json), "{\"ok\":true,\"wardrobe\":%s}", wd_json);
+                    ok = true;
+                } else {
+                    err_code = "INVALID_WARDROBE_ITEM";
+                    err_msg = "氛围特效参数无效";
+                }
+            }
+        }
+    } else if (strcmp(inv->command, "wardrobe.get") == 0) {
+        char wd_json[256];
+        botbod_wardrobe_format_json(wd_json, sizeof(wd_json));
+        snprintf(res_json, sizeof(res_json), "{\"ok\":true,\"wardrobe\":%s}", wd_json);
+        ok = true;
     }
 
     if (args) {
@@ -1252,6 +1530,7 @@ static void ws_event_handler(void *arg, esp_event_base_t base,
         }
         send_device_manifest();
         send_bot_list_request();
+        send_wardrobe_catalog_request();
         break;
     case WEBSOCKET_EVENT_ERROR: {
         s_ws_connected = false;

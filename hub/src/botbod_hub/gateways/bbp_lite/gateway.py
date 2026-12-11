@@ -86,6 +86,7 @@ class BbpLiteSession:
         self._subscription: Any = None
         self._event_task: asyncio.Task[None] | None = None
         self._registered_node_id: str | None = None
+        self._http_base_url = self._derive_http_base_url(websocket)
 
         self.translator = BbpLiteTranslator(
             core=core,
@@ -96,7 +97,17 @@ class BbpLiteSession:
             on_registered=self._on_device_registered,
             tunnel_uplink_hook=tunnel_uplink_hook,
             tunnel_half_open_timeout_s=tunnel_half_open_timeout_s,
+            http_base_url=self._http_base_url,
         )
+
+    @staticmethod
+    def _derive_http_base_url(websocket: WebSocket) -> str | None:
+        host = (websocket.headers.get("host") or "").strip()
+        if not host:
+            return None
+        ws_scheme = str(getattr(websocket.url, "scheme", "ws") or "ws").lower()
+        http_scheme = "https" if ws_scheme in {"wss", "https"} else "http"
+        return f"{http_scheme}://{host}"
 
     def mark_superseded(self) -> None:
         self._superseded = True
@@ -142,6 +153,8 @@ class BbpLiteSession:
         )
 
     async def _on_device_registered(self, node_id: str) -> None:
+        if self._http_base_url and hasattr(self.core, "set_node_http_base"):
+            self.core.set_node_http_base(node_id, self._http_base_url)
         await self._ensure_event_subscription(node_id)
 
     async def _outbound_event_loop(self) -> None:

@@ -87,9 +87,9 @@ def test_botbod_esp32_partitions_and_sdkconfig_safety_baseline() -> None:
     assert "botbod_ui_set_lang_en(" in main_src, "语言设置须同步至 UI 核心双语状态"
     assert "s_ui_expired_buf = heap_caps_calloc(" in main_src, "UI 任务审批数组须移出栈放 PSRAM"
 
-    ui_core_src = (
-        ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_ui_core.c"
-    ).read_text(encoding="utf-8")
+    ui_core_src = (ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_ui_core.c").read_text(
+        encoding="utf-8"
+    )
     assert '"Switched: %s"' in ui_core_src
     assert '"Approve [BOOT]"' in ui_core_src and '"Deny [PWR]"' in ui_core_src
 
@@ -484,9 +484,14 @@ def test_bbdv01_three_stage_clip_bc1_roundtrip_and_negative_bounds(tmp_path: Pat
         if cname == "waking":
             # 0..1 Intro, 2..5 Loop, 6..7 Outro
             coords = [
-                (0, 0), (6, -3),
-                (12, -6), (18, -2), (14, 6), (8, 2),
-                (6, -3), (0, 0),
+                (0, 0),
+                (6, -3),
+                (12, -6),
+                (18, -2),
+                (14, 6),
+                (8, 2),
+                (6, -3),
+                (0, 0),
             ]
             for idx, (dx, dy) in enumerate(coords):
                 _save_ball(cdir / f"frame_{idx:04d}.png", dx, dy, 90 + idx * 14, 210, 245)
@@ -666,9 +671,11 @@ def test_bbdv01_24_slots_expanded_and_legacy_compat(tmp_path: Path) -> None:
         Image.fromarray(arr, mode="RGB").save(p)
 
     # 1. 构建 16 组活体剪辑（0..15），其中 working 为三段式且 work_coffee/work_ponder 共享 work_hub
-    all_names = [name for _, name, _ in pack_bbdv.CLIP_ORDER] + ["idle_blink"] + [
-        name for _, name, _ in pack_bbdv.EXTENDED_CLIP_ORDER
-    ]
+    all_names = (
+        [name for _, name, _ in pack_bbdv.CLIP_ORDER]
+        + ["idle_blink"]
+        + [name for _, name, _ in pack_bbdv.EXTENDED_CLIP_ORDER]
+    )
     for idx_c, cname in enumerate(all_names):
         cdir = frames_root / cname
         if cname == "working":
@@ -788,13 +795,20 @@ int main(int argc, char **argv) {
     exe = tmp_path / "test_bbdv_24"
     subprocess.run(
         [
-            "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "cc",
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
             f"-I{ESP32_DIR / 'components' / 'botbod_bbhd' / 'include'}",
             str(harness_c),
             str(ESP32_DIR / "components" / "botbod_bbhd" / "src" / "botbod_bbdv.c"),
             str(ESP32_DIR / "components" / "botbod_bbhd" / "src" / "botbod_bbhd_engine.c"),
-            "-lm", "-o", str(exe),
+            "-lm",
+            "-o",
+            str(exe),
         ],
         check=True,
         capture_output=True,
@@ -1039,12 +1053,18 @@ int main(void) {
     exe = tmp_path / "test_life_director"
     subprocess.run(
         [
-            "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "cc",
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
             f"-I{ESP32_DIR / 'components' / 'botbod_bbhd' / 'include'}",
             str(harness_c),
             str(ESP32_DIR / "components" / "botbod_bbhd" / "src" / "botbod_life_director.c"),
-            "-o", str(exe),
+            "-o",
+            str(exe),
         ],
         check=True,
         capture_output=True,
@@ -1084,18 +1104,14 @@ def test_botbod_zh_font_gb2312_and_list_alignment_regression() -> None:
     required_cps = gb2312_l1 | extra_required
 
     for size in (16, 18, 22):
-        dsc_m = re.search(
-            rf"botbod_font_zh_{size}_dsc\s*=\s*\{{(.*?)\}};", font_src, re.S
-        )
+        dsc_m = re.search(rf"botbod_font_zh_{size}_dsc\s*=\s*\{{(.*?)\}};", font_src, re.S)
         assert dsc_m is not None, f"缺少 {size}px 字体描述符"
         assert ".bpp = 4" in dsc_m.group(1), f"{size}px 字库须为 4-bpp 抗锯齿格式"
         assert "LV_FONT_FMT_TXT_COMPRESSED" in dsc_m.group(1), (
             f"{size}px 字库须启用 LVGL 9 原生压缩以严守 4 MB App 分区余量"
         )
 
-        cm_m = re.search(
-            rf"botbod_font_zh_{size}_cmaps\[\]\s*=\s*\{{(.*?)\}};", font_src, re.S
-        )
+        cm_m = re.search(rf"botbod_font_zh_{size}_cmaps\[\]\s*=\s*\{{(.*?)\}};", font_src, re.S)
         assert cm_m is not None, f"缺少 {size}px cmap 表"
         covered: set[int] = set()
         for blk in re.findall(r"\{(.*?)\}", cm_m.group(1), re.S):
@@ -1110,9 +1126,8 @@ def test_botbod_zh_font_gb2312_and_list_alignment_regression() -> None:
                 for off_tok in re.findall(r"0x[0-9a-fA-F]+|\d+", lm.group(1)):
                     covered.add(rs + int(off_tok, 0))
         missing = required_cps - covered
-        assert not missing, (
-            f"{size}px 中文字库缺失 {len(missing)} 个必收字符，如: "
-            + "".join(chr(c) for c in sorted(missing)[:16])
+        assert not missing, f"{size}px 中文字库缺失 {len(missing)} 个必收字符，如: " + "".join(
+            chr(c) for c in sorted(missing)[:16]
         )
 
     # 校验列表合成器宽度与偶对称对齐（消除 s_comp_list_x0=81 与 dst_x0&~1=80 1 像素左右跳动）
@@ -1126,9 +1141,9 @@ def test_botbod_zh_font_gb2312_and_list_alignment_regression() -> None:
     net_src = (ESP32_DIR / "main" / "botbod_net_bbp.c").read_text(encoding="utf-8")
     assert "botbod_utf8_copy(" in net_src and "botbod_utf8_trim_tail_inplace(" in net_src
 
-    ui_core_src = (
-        ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_ui_core.c"
-    ).read_text(encoding="utf-8")
+    ui_core_src = (ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_ui_core.c").read_text(
+        encoding="utf-8"
+    )
     assert "size_t botbod_utf8_copy(" in ui_core_src
     assert "size_t botbod_utf8_trim_tail_inplace(" in ui_core_src
 
@@ -1155,10 +1170,12 @@ def test_smooth_transitions_and_xfade_architecture() -> None:
         "working 起势前半段切回待机须直接 15 帧叠化回归，避免空演 1 秒多 Intro+Outro"
     )
     assert "uint8_t dec_slot =" in avatar_src, "阶段 2B 解码须避开冻结旧槽防止双槽混色污染"
+    assert (
+        "if (s_pending_outfit_xfade && s_worker_bufs[0] != NULL && s_worker_bufs[1] != NULL)"
+        in avatar_src
+    ), "换装热重载首帧须直接触发 15 帧双槽叠化，严禁受 can_xfade 阻断导致 1 帧硬闪穿帮"
     # 验证 !is_kf && !seq_ok 路径绝不暴力清零 s_xfade_active
-    m_seq_guard = re.search(
-        r"if\s*\(!is_kf\s*&&\s*!seq_ok\)\s*\{(.*?)\}", avatar_src, re.S
-    )
+    m_seq_guard = re.search(r"if\s*\(!is_kf\s*&&\s*!seq_ok\)\s*\{(.*?)\}", avatar_src, re.S)
     assert m_seq_guard is not None
     assert "s_xfade_active = false" not in m_seq_guard.group(1), (
         "非关键帧失序分支禁止暴力清空 s_xfade_active 导致 1 帧硬跳"
@@ -1168,13 +1185,9 @@ def test_smooth_transitions_and_xfade_architecture() -> None:
     disp_src = (ESP32_DIR / "main" / "botbod_disp.c").read_text(encoding="utf-8")
     assert "void botbod_disp_set_home_sub_opa(uint8_t opa);" in disp_hdr
     assert "void botbod_disp_set_home_reply_chrome_opa(uint8_t opa);" in disp_hdr
+    assert "botbod_disp_present_bg_pill(" in disp_hdr and "botbod_disp_present_bg_pill(" in disp_src
     assert (
-        "botbod_disp_present_bg_pill(" in disp_hdr
-        and "botbod_disp_present_bg_pill(" in disp_src
-    )
-    assert (
-        "botbod_disp_present_modal_ex(" in disp_hdr
-        and "botbod_disp_present_modal_ex(" in disp_src
+        "botbod_disp_present_modal_ex(" in disp_hdr and "botbod_disp_present_modal_ex(" in disp_src
     )
     assert (
         "botbod_disp_present_transition(" in disp_hdr
@@ -1205,3 +1218,184 @@ def test_smooth_transitions_and_xfade_architecture() -> None:
         assert token in menu_src, f"botbod_ui_menu.c 缺少平滑过渡核心符号：{token}"
 
 
+def test_wardrobe_c_engine_asan_ubsan_and_safety_redlines(tmp_path: Path) -> None:
+    """ASan/UBSan 编译真机新版 botbod_wardrobe.c：验贴纸移除、分区红线、SHA-256 与变身粒子。"""
+    assets_h = ESP32_DIR / "main" / "botbod_wardrobe_assets.h"
+    wardrobe_c = ESP32_DIR / "main" / "botbod_wardrobe.c"
+    assert not assets_h.exists(), "废弃的 2D 贴纸位图头文件必须彻底移除以收回 App 空间"
+    assert wardrobe_c.is_file()
+
+    harness_c = tmp_path / "test_wardrobe_host.c"
+    harness_c.write_text(
+        r"""
+#include "botbod_wardrobe.h"
+#include "botbod_app_shared.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static size_t count_nonzero(const uint16_t *fb, size_t n) {
+    size_t c = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (fb[i] != 0u) ++c;
+    }
+    return c;
+}
+
+int main(void) {
+    /* 1. 初始化与默认全身套装目录 */
+    botbod_wardrobe_init();
+    botbod_wardrobe_state_t st;
+    botbod_wardrobe_get_state(&st);
+    assert(strcmp(st.outfit_id, "default") == 0);
+    assert(botbod_wardrobe_get_catalog_count() == 4u);
+    assert(!botbod_wardrobe_is_animating());
+
+    /* 2. 安全红线：仅允许写入 bb_media @ 0xC20000 <= 19 MiB，严禁触碰 NVS / 引导 / App */
+    assert(botbod_wardrobe_validate_media_partition("bb_media", 0xC20000u, 19u * 1024u * 1024u));
+    assert(!botbod_wardrobe_validate_media_partition("nvs", 0x11000u, 0xC000u));
+    assert(!botbod_wardrobe_validate_media_partition("ota_0", 0x20000u, 4u * 1024u * 1024u));
+    assert(!botbod_wardrobe_validate_media_partition("bb_media", 0x11000u, 4096u));
+    assert(!botbod_wardrobe_validate_media_partition("bb_media", 0xC20000u, 20u * 1024u * 1024u));
+
+    /* 3. 无线安装请求严格校验 */
+    botbod_outfit_install_req_t req;
+    memset(&req, 0, sizeof(req));
+    char err[96] = {0};
+    strcpy(req.outfit_id, "french_mime");
+    strcpy(req.outfit_name, "法式默剧装");
+    strcpy(req.url, "http://192.168.1.10:8080/v1/wardrobe/outfits/french_mime/stream?tok=abc");
+    strcpy(req.sha256_hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    req.size_bytes = 7u * 1024u * 1024u;
+    req.effect_override = -1;
+    assert(botbod_wardrobe_validate_install_req(&req, err, sizeof(err)));
+
+    /* 阻断非 http/https、超 19 MiB 与畸形 SHA-256 */
+    strcpy(req.url, "file:///etc/passwd");
+    assert(!botbod_wardrobe_validate_install_req(&req, err, sizeof(err)));
+    strcpy(req.url, "http://192.168.1.10/x");
+    req.size_bytes = 19u * 1024u * 1024u + 1u;
+    assert(!botbod_wardrobe_validate_install_req(&req, err, sizeof(err)));
+    req.size_bytes = 4096u;
+    strcpy(req.sha256_hex, "not-a-valid-sha");
+    assert(!botbod_wardrobe_validate_install_req(&req, err, sizeof(err)));
+
+    /* 4. 流式 SHA-256 标准 FIPS 180-4 向量校验 */
+    botbod_wd_sha256_t sha;
+    char hex[65] = {0};
+    botbod_wd_sha256_init(&sha);
+    botbod_wd_sha256_update(&sha, (const uint8_t *)"a", 1u);
+    botbod_wd_sha256_update(&sha, (const uint8_t *)"bc", 2u);
+    botbod_wd_sha256_final_hex(&sha, hex);
+    assert(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+
+    uint16_t *fb = (uint16_t *)calloc(466u * 466u, sizeof(uint16_t));
+    assert(fb != NULL);
+
+    /* 5. 60 FPS 纯内存魔法星光变身转场（编织 -> 星芒绽放 -> 归零） */
+    botbod_wardrobe_transform_begin("法式默剧装", 1000u);
+    botbod_wardrobe_transform_set_progress(60u, 1200u);
+    assert(botbod_wardrobe_get_transform_phase() == BOTBOD_TRANSFORM_WEAVING);
+    assert(botbod_wardrobe_is_animating());
+    memset(fb, 0, 466u * 466u * sizeof(uint16_t));
+    assert(botbod_wardrobe_prepare_frame(0, 1250u));
+    for (int32_t y0 = 0; y0 < 466; y0 += 32) {
+        int32_t y1 = (y0 + 31 < 466) ? (y0 + 31) : 465;
+        if (botbod_wardrobe_stripe_needs_overlay(y0, y1)) {
+            botbod_wardrobe_overlay_stripe(fb + (size_t)y0 * 466u, 466, y0, y1);
+        }
+    }
+    assert(count_nonzero(fb, 466u * 466u) > 2500u);
+
+    botbod_wardrobe_transform_trigger_burst(2000u);
+    assert(botbod_wardrobe_get_transform_phase() == BOTBOD_TRANSFORM_BURST);
+    memset(fb, 0, 466u * 466u * sizeof(uint16_t));
+    assert(botbod_wardrobe_prepare_frame(0, 2180u));
+    botbod_wardrobe_overlay_stripe(fb, 466, 0, 465);
+    assert(count_nonzero(fb, 466u * 466u) > 1500u);
+    for (uint64_t t = 2240u; t <= 3100u; t += 40u) {
+        botbod_wardrobe_tick(t);
+    }
+    assert(botbod_wardrobe_get_transform_phase() == BOTBOD_TRANSFORM_IDLE);
+
+    /* 6. 极简纯程序化氛围粒子（微雪/细雨/星光/樱花/气泡）与平滑淡入淡出 */
+    const char *fxs[] = {"snow", "rain", "sparkles", "sakura", "bubbles"};
+    for (size_t i = 0; i < 5u; ++i) {
+        assert(botbod_wardrobe_apply_effect_str(fxs[i], false, false, false));
+        memset(fb, 0, 466u * 466u * sizeof(uint16_t));
+        assert(botbod_wardrobe_prepare_frame(0, 5000u + i * 90u));
+        botbod_wardrobe_overlay_stripe(fb, 466, 0, 465);
+        assert(count_nonzero(fb, 466u * 466u) > 120u);
+    }
+
+    /* 7. 中枢衣橱目录同步、AI 定制进度、压测接管与串口调试命令 */
+    botbod_wardrobe_outfit_entry_t cat[2];
+    memset(cat, 0, sizeof(cat));
+    strcpy(cat[0].id, "default");
+    strcpy(cat[0].name_zh, "原版默认");
+    strcpy(cat[0].name_en, "Original");
+    cat[0].ready = true;
+    strcpy(cat[1].id, "astronaut");
+    strcpy(cat[1].name_zh, "宇航员太空服");
+    strcpy(cat[1].name_en, "Astronaut");
+    cat[1].ready = true;
+    cat[1].is_custom = true;
+    botbod_wardrobe_sync_catalog(cat, 2u, "定制中 45%", "Crafting 45%", true);
+    assert(botbod_wardrobe_get_catalog_count() == 2u);
+    assert(botbod_wardrobe_get_auto_enabled());
+
+    botbod_wardrobe_set_installed_outfit("french_mime", "法式默剧装", false);
+    assert(strcmp(botbod_wardrobe_get_outfit_id(), "french_mime") == 0);
+
+    botbod_wardrobe_set_bench_override(true);
+    assert(botbod_wardrobe_get_transform_phase() == BOTBOD_TRANSFORM_WEAVING);
+    botbod_wardrobe_set_bench_override(false);
+    assert(botbod_wardrobe_get_transform_phase() == BOTBOD_TRANSFORM_IDLE);
+
+    char reply[256] = {0};
+    assert(botbod_wardrobe_handle_serial_cmd(">wardrobe", reply, sizeof(reply)));
+    assert(strstr(reply, "\"outfit_id\":\"french_mime\"") != NULL);
+    assert(botbod_wardrobe_handle_serial_cmd(">wardrobe effect=rain instant=1",
+                                             reply, sizeof(reply)));
+    assert(strstr(reply, "\"effect\":\"rain\"") != NULL);
+    assert(botbod_wardrobe_handle_serial_cmd(">wardrobe effect=bogus", reply, sizeof(reply)));
+    assert(strstr(reply, "\"ok\":false") != NULL);
+    assert(!botbod_wardrobe_handle_serial_cmd(">status", reply, sizeof(reply)));
+
+    /* 8. JSON 安全转义防注入（含引号与反斜杠的自定义 AI 套装名不得破坏 JSON） */
+    botbod_wardrobe_set_installed_outfit("ai_quote_1", "宇航员\"阿波罗\"\\装", false);
+    char esc_json[320] = {0};
+    botbod_wardrobe_format_json(esc_json, sizeof(esc_json));
+    assert(strstr(esc_json, "\\\"阿波罗\\\"\\\\装") != NULL);
+    botbod_wardrobe_set_installed_outfit("french_mime", "法式默剧装", false);
+
+    free(fb);
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    exe = tmp_path / "test_wardrobe_host"
+    cmd = [
+        "cc",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fsanitize=address,undefined",
+        f"-I{ESP32_DIR / 'main'}",
+        f"-I{ESP32_DIR / 'components' / 'botbod_core' / 'include'}",
+        f"-I{ESP32_DIR / 'components' / 'botbod_bbhd' / 'include'}",
+        str(wardrobe_c),
+        str(harness_c),
+        "-lm",
+        "-o",
+        str(exe),
+    ]
+    comp = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, f"编译 botbod_wardrobe.c 失败:\n{comp.stdout}\n{comp.stderr}"
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+    assert run.returncode == 0, f"运行 botbod_wardrobe 主机测试失败:\n{run.stdout}\n{run.stderr}"
