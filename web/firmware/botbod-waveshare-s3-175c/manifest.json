@@ -1,6 +1,6 @@
 {
   "name": "BotBod Waveshare ESP32-S3-Touch-AMOLED-1.75C",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "new_install_prompt_erase": true,
   "new_install_improv_wait_time": 0,
   "min_flash_bytes": 32636928,
@@ -26,7 +26,7 @@
         {
           "path": "botbod-esp32.bin",
           "offset": 131072,
-          "size": 3767904
+          "size": 3803264
         },
         {
           "path": "mochi_plush_466.bbdv",

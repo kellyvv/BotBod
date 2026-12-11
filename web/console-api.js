@@ -311,6 +311,30 @@ export function createConsoleApi({
       request(`/api/console/devices/${encodeURIComponent(nodeId)}`, {
         method: "DELETE",
       }),
+    getWardrobeCatalog: () => request("/api/console/wardrobe/catalog"),
+    getDeviceWardrobe: (nodeId) =>
+      request(`/api/console/devices/${encodeURIComponent(nodeId)}/wardrobe`),
+    updateDeviceWardrobe: (nodeId, payload) =>
+      request(`/api/console/devices/${encodeURIComponent(nodeId)}/wardrobe`, {
+        method: "PUT",
+        body: payload,
+      }),
+    submitCustomWardrobe: (payload) =>
+      request("/api/console/wardrobe/custom", {
+        method: "POST",
+        body: payload,
+      }),
+    getWardrobeJobs: () => request("/api/console/wardrobe/jobs"),
+    deleteCustomWardrobe: (outfitId) =>
+      request(`/api/console/wardrobe/outfits/${encodeURIComponent(outfitId)}`, {
+        method: "DELETE",
+      }),
+    getWardrobeAutoRules: () => request("/api/console/wardrobe/auto-rules"),
+    updateWardrobeAutoRules: (payload) =>
+      request("/api/console/wardrobe/auto-rules", {
+        method: "PUT",
+        body: payload,
+      }),
 
     // 安全主权与防篡改审计
     getSecurityPolicy: () => request("/api/console/security/policy"),

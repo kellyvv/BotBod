@@ -1,4 +1,4 @@
-version: "0.2.0"
+version: "0.3.0"
 description: "BotBod 纯自主 ESP32-S3 原生固件主程序（首发支持微雪 1.75C AMOLED 圆屏与 BBP-Lite/1.0）"
 dependencies:
   idf: ">=6.0"

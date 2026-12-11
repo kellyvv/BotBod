@@ -13,6 +13,7 @@
 #include "botbod_disp.h"
 #include "board_hal.h"
 #include "botbod_app_shared.h"
+#include "botbod_wardrobe.h"
 
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -2959,7 +2960,6 @@ bool botbod_disp_snapshot_modal_bg(lv_obj_t *bg_tile,
                     pie_copy_bytes_fast((uint8_t *)drow,
                                         (const uint8_t *)(home_canvas_buf + (size_t)sy * (size_t)w),
                                         (size_t)w * sizeof(uint16_t));
-                    darken_row_shift(drow, w, 2u);
                 }
             }
         } else {
@@ -2970,12 +2970,18 @@ bool botbod_disp_snapshot_modal_bg(lv_obj_t *bg_tile,
                 const uint16_t *rb = (yb >= 0 && yb < h) ? (home_canvas_buf + (size_t)yb * (size_t)w) : s_zero_row;
                 uint16_t *drow = dst_rgb565 + (size_t)y * (size_t)w;
                 blend_rows_rgb565_w32_span(drow, ra, rb, 0, w, w32);
-                darken_row_shift(drow, w, 2u);
             }
         }
         botbod_avatar_mark_display_read(home_canvas_buf, false);
         if (locked_frame) {
             botbod_avatar_unlock_frame();
+        }
+        /* 先在未压暗主页快照上叠加当前实时穿搭与氛围粒子，再统一 75% 压暗，防止弹窗瞬间变装闪消 */
+        if (botbod_wardrobe_prepare_frame(-base_delta, (uint64_t)(esp_timer_get_time() / 1000LL))) {
+            botbod_wardrobe_overlay_stripe(dst_rgb565, w, 0, h - 1);
+        }
+        for (int32_t y = 0; y < h; ++y) {
+            darken_row_shift(dst_rgb565 + (size_t)y * (size_t)w, w, 2u);
         }
     } else if (bg_tile) {
         if (!botbod_disp_snapshot_tile(bg_tile, dst_rgb565, w, h, extra_overlay)) {
@@ -3392,6 +3398,9 @@ static void IRAM_ATTR overlay_tap_fx_row_fast(uint16_t *drow, int32_t w, int32_t
     }
 }
 
+/* 非主页背景直出时屏蔽主页实时衣橱与粒子，杜绝跨页泄漏 */
+static bool s_suppress_home_wardrobe = false;
+
 /* 主页 60 FPS 硬件双条带直出（Q8 亚像素平滑 + 双槽 32 级 PIE 实时叠化）：
  * - 当 blend_buf 非空且 blend_w32 ∈ [1..31] 时，利用现成 128 位 PIE 硬件 32 级混色引擎与 s_pie_row[2]，
  *   将旧槽 blend_buf 与新槽 avatar_buf 按权重 blend_w32/32 实时逐条带叠化直出（0 额外 PSRAM/DRAM 分配）；
@@ -3430,6 +3439,10 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
     }
     int32_t xfade_cur_delta = (((4096 - offset_y_q8) + 128) >> 8) - 16 - s_home_compose_shift_y;
     int32_t xfade_old_delta = (((4096 - blend_offset_y_q8) + 128) >> 8) - 16 - s_home_compose_shift_y;
+    const int32_t wd_avatar_shift_y = -(has_xfade ? xfade_cur_delta : base_delta);
+    const bool wardrobe_active =
+        (!s_suppress_home_wardrobe) &&
+        botbod_wardrobe_prepare_frame(wd_avatar_shift_y, (uint64_t)(esp_timer_get_time() / 1000LL));
 
     /* CO5300 要求偶行对齐，并将垂直发射窗口钳位在 [0, h-1] */
     if (req_y0 < 0) req_y0 = 0;
@@ -3476,6 +3489,18 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
     if (has_chrome_ov) {
         est_tx_us += 100ULL;
     }
+    if (wardrobe_active) {
+        uint64_t wd_us = (uint64_t)botbod_wardrobe_estimate_frame_us();
+        est_tx_us += wd_us;
+        if (has_xfade) {
+            /* 13~14 条满载变装叠加双槽叠化帧时按实际条带 CPU 下限精确判别 60/30 Hz，杜绝抢跑撕裂 */
+            uint64_t stripes = (uint64_t)((req_h + (int32_t)BOTBOD_DISP_STRIPE_H - 1) / (int32_t)BOTBOD_DISP_STRIPE_H);
+            uint64_t xfade_cpu_us = stripes * 1140ULL + wd_us;
+            if (xfade_cpu_us > est_tx_us) {
+                est_tx_us = xfade_cpu_us;
+            }
+        }
+    }
     uint64_t first_tx_us = ((uint64_t)w * first_lines * 2ULL * 2440000ULL) / (uint64_t)qhz +
                            ((qhz >= 60000000u) ? 80ULL : 180ULL);
     int64_t scan_reach_first = (int64_t)blank_us +
@@ -3499,7 +3524,7 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
         int64_t scan_ymin = (int64_t)blank_us + ((int64_t)req_y0 * (int64_t)active_us) / (int64_t)h;
         int64_t scan_fend = (int64_t)blank_us + ((int64_t)y_first_end * (int64_t)active_us) / (int64_t)h;
         int64_t scan_ymax = (int64_t)blank_us + ((int64_t)req_y1 * (int64_t)active_us) / (int64_t)h;
-        int64_t first_prep_us = has_xfade ? 500LL : 0LL;
+        int64_t first_prep_us = has_xfade ? 500LL : (wardrobe_active ? 650LL : 0LL);
         bool can_use_cur = fresh_cycle &&
                            (age + first_prep_us + 140LL < scan_ymin) &&
                            (age + first_prep_us + (int64_t)first_tx_us + 200LL < scan_fend) &&
@@ -3508,6 +3533,9 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
             int64_t next_blank_us = blank_ts + (int64_t)period_us;
             int64_t rem_us = next_blank_us - now_us;
             int64_t wake_lead = has_xfade ? 1150LL : ((has_voice_arc || has_sub_fade) ? 980LL : (has_sub_ov ? 760LL : 520LL));
+            if (wardrobe_active && wake_lead < 1080LL) {
+                wake_lead = 1080LL;
+            }
             int64_t flash_close_lead = wake_lead + (has_xfade ? 520LL : 340LL);
             if (rem_us > (wake_lead + 160LL) && rem_us < (int64_t)period_us) {
                 /* TE 等待纯空窗保持 always_safe=true 让 Core 0 用 4KB 静态内部缓冲满速预读，至起飞前提前 240us 关闸零撞车 */
@@ -3629,6 +3657,8 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
              * - 存在指尖涟漪/顶栏胶囊/字幕叠层时调用 pie_blend32_aligned16，叠加后再统一翻转为大端字节序。 */
             const bool old_in_bounds = (y0 + xfade_old_delta >= 0 && y1 + xfade_old_delta < h);
             const bool cur_in_bounds = (y0 + xfade_cur_delta >= 0 && y1 + xfade_cur_delta < h);
+            const bool wardrobe_hit =
+                wardrobe_active && botbod_wardrobe_stripe_needs_overlay(y0, y1);
             const bool tap_hit =
                 tap_fx_active && (y1 >= (int32_t)tap_fx_y - 68) && (y0 <= (int32_t)tap_fx_y + 68);
             const bool pill_hit =
@@ -3639,7 +3669,7 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
             const bool sub_hit =
                 (has_sub_ov && y1 >= sub_y && y0 < sub_y + sub_h);
             const bool chrome_hit = (has_chrome_ov && y1 >= 22 && y0 <= 40);
-            const bool has_overlays = tap_hit || pill_hit || arc_hit || sub_hit || chrome_hit;
+            const bool has_overlays = wardrobe_hit || tap_hit || pill_hit || arc_hit || sub_hit || chrome_hit;
             const size_t stripe_bytes = (size_t)sh * row_bytes;
             const size_t total_px = (size_t)sh * (size_t)w;
 
@@ -3699,18 +3729,23 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
             }
 
             if (has_overlays) {
-                for (int32_t ly = 0; ly < sh; ++ly) {
-                    int32_t sy = y0 + ly;
-                    uint16_t *drow = dst_stripe + (size_t)ly * (size_t)w;
-                    if (tap_fx_active) {
-                        overlay_tap_fx_row_fast(drow, w, sy, tap_fx_x, tap_fx_y, tap_fx_age, tap_fx_combo);
-                    }
-                    overlay_pill_row_fast(drow, 0, w, sy, pill_buf, pill_x, pill_y, pill_w, pill_h);
-                    overlay_voice_arc_row_fast(drow, w, sy, s_home_arc_buf, s_home_arc_x, s_home_arc_y,
-                                               s_home_arc_w, s_home_arc_h, s_home_arc_opa,
-                                               s_home_arc_row_x0, s_home_arc_row_x1);
-                    if (sub_hit) {
-                        overlay_home_sub_row_fast(drow, w, sy, sub_buf, sub_x, sub_y, sub_w, sub_h);
+                if (wardrobe_hit) {
+                    botbod_wardrobe_overlay_stripe(dst_stripe, w, y0, y1);
+                }
+                if (tap_hit || pill_hit || arc_hit || sub_hit) {
+                    for (int32_t ly = 0; ly < sh; ++ly) {
+                        int32_t sy = y0 + ly;
+                        uint16_t *drow = dst_stripe + (size_t)ly * (size_t)w;
+                        if (tap_fx_active) {
+                            overlay_tap_fx_row_fast(drow, w, sy, tap_fx_x, tap_fx_y, tap_fx_age, tap_fx_combo);
+                        }
+                        overlay_pill_row_fast(drow, 0, w, sy, pill_buf, pill_x, pill_y, pill_w, pill_h);
+                        overlay_voice_arc_row_fast(drow, w, sy, s_home_arc_buf, s_home_arc_x, s_home_arc_y,
+                                                   s_home_arc_w, s_home_arc_h, s_home_arc_opa,
+                                                   s_home_arc_row_x0, s_home_arc_row_x1);
+                        if (sub_hit) {
+                            overlay_home_sub_row_fast(drow, w, sy, sub_buf, sub_x, sub_y, sub_w, sub_h);
+                        }
                     }
                 }
                 if (chrome_hit) {
@@ -3719,6 +3754,8 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
             }
         } else {
             /* 两趟零跳页条带构建：先整条带突发拷完 avatar_buf（消除与叠层交替切页的 PSRAM 抖动），再做叠层混色 */
+            const bool wardrobe_hit =
+                wardrobe_active && botbod_wardrobe_stripe_needs_overlay(y0, y1);
             const bool tap_hit =
                 tap_fx_active && (y1 >= (int32_t)tap_fx_y - 68) && (y0 <= (int32_t)tap_fx_y + 68);
             const bool pill_hit =
@@ -3729,7 +3766,7 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
             const bool sub_hit =
                 (has_sub_ov && y1 >= sub_y && y0 < sub_y + sub_h);
             const bool chrome_hit = (has_chrome_ov && y1 >= 22 && y0 <= 40);
-            const bool has_overlays = tap_hit || pill_hit || arc_hit || sub_hit || chrome_hit;
+            const bool has_overlays = wardrobe_hit || tap_hit || pill_hit || arc_hit || sub_hit || chrome_hit;
 
             if (w32 == 0u && (y0 + base_delta >= 0) && (y1 + base_delta < h)) {
                 const uint8_t *src_base = (const uint8_t *)(avatar_buf + (size_t)(y0 + base_delta) * (size_t)w);
@@ -3797,26 +3834,31 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
             }
 
             if (has_overlays) {
-                for (int32_t ly = 0; ly < sh; ++ly) {
-                    int32_t sy = y0 + ly;
-                    uint16_t *drow = dst_stripe + (size_t)ly * (size_t)w;
-                    /* 60 FPS 零参考帧污染指尖星芒涟漪叠加（仅当 BBDV01 电影流播放且命中包围盒时执行，<35us） */
-                    if (tap_hit) {
-                        overlay_tap_fx_row_fast(drow, w, sy, tap_fx_x, tap_fx_y, tap_fx_age, tap_fx_combo);
-                    }
-                    /* 顶部胶囊（Toast / 系统提示）叠加：支持 pill_y < 0 顶部滑入裁剪 + 精确 r=20 圆角外角跳过 */
-                    if (pill_hit) {
-                        overlay_pill_row_fast(drow, 0, w, sy, pill_buf, pill_x, pill_y, pill_w, pill_h);
-                    }
-                    /* 右上角贴弧磨砂声波双胶囊叠加（零文字语音聆听/回复指示） */
-                    if (arc_hit) {
-                        overlay_voice_arc_row_fast(drow, w, sy, s_home_arc_buf, s_home_arc_x, s_home_arc_y,
-                                                   s_home_arc_w, s_home_arc_h, s_home_arc_opa,
-                                                   s_home_arc_row_x0, s_home_arc_row_x1);
-                    }
-                    /* 底部思考短词（无框纯白）或浅冰白 r=28 大圆角回复卡叠加 */
-                    if (sub_hit) {
-                        overlay_home_sub_row_fast(drow, w, sy, sub_buf, sub_x, sub_y, sub_w, sub_h);
+                if (wardrobe_hit) {
+                    botbod_wardrobe_overlay_stripe(dst_stripe, w, y0, y1);
+                }
+                if (tap_hit || pill_hit || arc_hit || sub_hit) {
+                    for (int32_t ly = 0; ly < sh; ++ly) {
+                        int32_t sy = y0 + ly;
+                        uint16_t *drow = dst_stripe + (size_t)ly * (size_t)w;
+                        /* 60 FPS 零参考帧污染指尖星芒涟漪叠加（仅当 BBDV01 电影流播放且命中包围盒时执行，<35us） */
+                        if (tap_hit) {
+                            overlay_tap_fx_row_fast(drow, w, sy, tap_fx_x, tap_fx_y, tap_fx_age, tap_fx_combo);
+                        }
+                        /* 顶部胶囊（Toast / 系统提示）叠加：支持 pill_y < 0 顶部滑入裁剪 + 精确 r=20 圆角外角跳过 */
+                        if (pill_hit) {
+                            overlay_pill_row_fast(drow, 0, w, sy, pill_buf, pill_x, pill_y, pill_w, pill_h);
+                        }
+                        /* 右上角贴弧磨砂声波双胶囊叠加（零文字语音聆听/回复指示） */
+                        if (arc_hit) {
+                            overlay_voice_arc_row_fast(drow, w, sy, s_home_arc_buf, s_home_arc_x, s_home_arc_y,
+                                                       s_home_arc_w, s_home_arc_h, s_home_arc_opa,
+                                                       s_home_arc_row_x0, s_home_arc_row_x1);
+                        }
+                        /* 底部思考短词（无框纯白）或浅冰白 r=28 大圆角回复卡叠加 */
+                        if (sub_hit) {
+                            overlay_home_sub_row_fast(drow, w, sy, sub_buf, sub_x, sub_y, sub_w, sub_h);
+                        }
                     }
                 }
                 if (chrome_hit) {
@@ -3874,16 +3916,18 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
             align_frame_start_to_te(fast_60, (uint16_t)req_y0, (uint16_t)req_y1,
                                     (uint32_t)first_tx_us, (uint32_t)est_tx_us);
         } else {
-            /* 仅在非叠化帧的 DMA 传输空窗开放 Core 0 3KB Flash 预读；双槽叠化期间禁开条带间隙 Flash 窗，根治 expr 0.96% 撕裂 */
+            /* 仅在非叠化帧的 DMA 传输空窗开放 Core 0 3KB Flash 预读；双槽叠化与变装叠层期间均禁开，防止总线抢占引发撕裂 */
             if (!has_xfade && s_fctx.dma_inflight && y1 < req_y1) {
-                int32_t inf_h = s_fctx.inflight_y2 - s_fctx.inflight_y1 + 1;
-                uint32_t inf_tx = (inf_h > 0)
-                                      ? (uint32_t)(((uint64_t)w * (uint64_t)inf_h * 2ULL * 2440000ULL) / (uint64_t)qhz)
-                                      : 0u;
-                if (inf_tx > 250u) {
-                    uint32_t safe_until = (uint32_t)(s_fctx.inflight_start_us + (int64_t)(inf_tx - 210u));
-                    if (safe_until == 0u) safe_until = 1u;
-                    atomic_store_explicit(&s_flash_window_until_us32, safe_until, memory_order_release);
+                if (!wardrobe_active) {
+                    int32_t inf_h = s_fctx.inflight_y2 - s_fctx.inflight_y1 + 1;
+                    uint32_t inf_tx = (inf_h > 0)
+                                          ? (uint32_t)(((uint64_t)w * (uint64_t)inf_h * 2ULL * 2440000ULL) / (uint64_t)qhz)
+                                          : 0u;
+                    if (inf_tx > 250u) {
+                        uint32_t safe_until = (uint32_t)(s_fctx.inflight_start_us + (int64_t)(inf_tx - 210u));
+                        if (safe_until == 0u) safe_until = 1u;
+                        atomic_store_explicit(&s_flash_window_until_us32, safe_until, memory_order_release);
+                    }
                 }
             }
             wait_compositor_dma_idle();
@@ -4000,11 +4044,13 @@ bool botbod_disp_present_bg_pill(const uint16_t *bg_buf,
     bool saved_chrome_vis = s_home_reply_chrome_vis;
     uint8_t saved_chrome_opa = s_home_reply_chrome_opa;
     uint8_t saved_sub_opa = s_home_sub_opa;
+    bool saved_wd_sup = s_suppress_home_wardrobe;
     s_home_compose_shift_y = 0;
     s_home_arc_opa = 0u;
     s_home_reply_chrome_vis = false;
     s_home_reply_chrome_opa = 0u;
     s_home_sub_opa = 0u;
+    s_suppress_home_wardrobe = true;
     bool ok = botbod_disp_present_home_blend_q8(bg_buf, 0, NULL, 0, 32u,
                                                 req_y0, req_y1,
                                                 pill_buf, pill_x, pill_y, pill_w, pill_h,
@@ -4014,6 +4060,7 @@ bool botbod_disp_present_bg_pill(const uint16_t *bg_buf,
     s_home_reply_chrome_vis = saved_chrome_vis;
     s_home_reply_chrome_opa = saved_chrome_opa;
     s_home_sub_opa = saved_sub_opa;
+    s_suppress_home_wardrobe = saved_wd_sup;
     return ok;
 }
 

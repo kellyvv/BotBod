@@ -320,4 +320,18 @@ test("1.0 开源体验拼图新增控制面接口（隧道、话术、自定义 
   assert.equal(calls[11].url, "https://hub.botbod.invalid/api/console/bots/openclaw-bot/greet");
   assert.equal(calls[11].init.method, "POST");
   assert.equal(calls[11].init.headers[CSRF_HEADER_NAME], "tok_1_0_csrf");
+
+  await api.getWardrobeCatalog();
+  assert.equal(calls[12].url, "https://hub.botbod.invalid/api/console/wardrobe/catalog");
+  assert.equal(calls[12].init.method, "GET");
+
+  await api.getDeviceWardrobe("bb 175c/01");
+  assert.equal(calls[13].url, "https://hub.botbod.invalid/api/console/devices/bb%20175c%2F01/wardrobe");
+  assert.equal(calls[13].init.method, "GET");
+
+  await api.updateDeviceWardrobe("bb-175c-01", { head: "santa", effect: "snow" });
+  assert.equal(calls[14].url, "https://hub.botbod.invalid/api/console/devices/bb-175c-01/wardrobe");
+  assert.equal(calls[14].init.method, "PUT");
+  assert.equal(calls[14].init.headers[CSRF_HEADER_NAME], "tok_1_0_csrf");
+  assert.deepEqual(JSON.parse(calls[14].init.body), { head: "santa", effect: "snow" });
 });

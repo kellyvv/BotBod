@@ -314,6 +314,7 @@ class BbpLiteTranslator:
         on_registered: OnRegisteredFn,
         tunnel_uplink_hook: TunnelUplinkHook | None = None,
         tunnel_half_open_timeout_s: float = float(TUNNEL_HALF_OPEN_TIMEOUT_S),
+        http_base_url: str | None = None,
     ) -> None:
         self._core = core
         self._auth_device_id = auth_device_id
@@ -323,6 +324,7 @@ class BbpLiteTranslator:
         self._on_registered = on_registered
         self._tunnel_uplink_hook = tunnel_uplink_hook
         self._tunnel_half_open_timeout_s = max(0.05, float(tunnel_half_open_timeout_s))
+        self._http_base_url = http_base_url
 
         self.node_id: str | None = None
         self._preferred_codec: Literal["opus", "lc3", "pcm16le"] = "pcm16le"
@@ -463,6 +465,8 @@ class BbpLiteTranslator:
             await self._handle_tunnel_frame(payload, ref_id=ref_id)
         elif msg_type == "device.error":
             await self._handle_device_error(payload, ref_id=ref_id)
+        elif msg_type == "wardrobe.event":
+            await self._handle_wardrobe_event(payload, ref_id=ref_id)
         else:
             await self._send_error(
                 "UNSUPPORTED_PRIMITIVE",
@@ -1689,6 +1693,19 @@ class BbpLiteTranslator:
                 seq=self._next_seq(),
             )
         )
+
+    async def _handle_wardrobe_event(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        ref_id: str | None,
+    ) -> None:
+        """处理物理圆屏上行的全身衣橱交互事件（目录同步请求、点击选套装、开关自动穿搭与变身完成回执）。"""
+        del ref_id
+        assert self.node_id is not None
+        handler = getattr(self._core, "handle_device_wardrobe_event", None)
+        if callable(handler):
+            await handler(self.node_id, payload, base_url=self._http_base_url)
 
     async def _flush_fallback_voice_session(self, bridge: _LiveVoiceSessionBridge) -> None:
         """在回退模式下将缓冲音频交由 MediaPipeline.transcribe + HubCore.submit_turn 处理。"""

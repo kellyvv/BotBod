@@ -372,14 +372,15 @@ def read_fw_version() -> str:
     try:
         version = version_file.read_text(encoding="utf-8").strip()
     except OSError:
-        return "0.2.0"
-    return version if re.fullmatch(r"[0-9A-Za-z.+_-]{1,31}", version) else "0.2.0"
+        return "0.3.0"
+    return version if re.fullmatch(r"[0-9A-Za-z.+_-]{1,31}", version) else "0.3.0"
 
 
 def collect_ui_sources() -> list[tuple[str, Path]]:
     """按通配规则收集界面侧源文件，返回（来源标记，路径）列表。"""
     ui_sources = sorted(MAIN_DIR.glob("botbod_ui_*.c"))
     font_sources = sorted(MAIN_DIR.glob("botbod_font_*.c"))
+    wardrobe_source = MAIN_DIR / "botbod_wardrobe.c"
     core_source = CORE_DIR / "src" / "botbod_ui_core.c"
     sim_source = SIM_DIR / "sim_main.c"
     if not ui_sources:
@@ -390,6 +391,8 @@ def collect_ui_sources() -> list[tuple[str, Path]]:
         if not required.is_file():
             raise BuildError(f"缺少必需的源文件：{rel(required)}")
     tagged = [("main", p) for p in ui_sources] + [("main", p) for p in font_sources]
+    if wardrobe_source.is_file():
+        tagged.append(("main", wardrobe_source))
     return [*tagged, ("core", core_source), ("sim", sim_source)]
 
 
@@ -457,11 +460,7 @@ def compile_ui(tc: Toolchain, sanitize: bool) -> tuple[list[Path], list[Path]]:
     for tag, src in collect_ui_sources():
         stem = f"{tag}__{src.stem}"
         jobs.append(CompileJob(src, obj_dir / f"{stem}.o", cflags, obj_dir / f"{stem}.d"))
-    info(
-        f"编译界面侧源文件：共 {len(jobs)} 个（"
-        + "、".join(job.src.name for job in jobs)
-        + "）"
-    )
+    info(f"编译界面侧源文件：共 {len(jobs)} 个（" + "、".join(job.src.name for job in jobs) + "）")
     results = compile_all(tc, jobs)
     order = {id(job): index for index, job in enumerate(jobs)}
     results.sort(key=lambda r: order[id(r.job)])
@@ -639,9 +638,7 @@ def audit_stubs(
         for n, (_, header) in declared.items()
         if n not in defined and n not in undefined and header.is_relative_to(MAIN_DIR)
     )
-    stale_stubs = sorted(
-        n for n in sim_defined if n.startswith("botbod_") and n not in declared
-    )
+    stale_stubs = sorted(n for n in sim_defined if n.startswith("botbod_") and n not in declared)
 
     # 界面源码自己应该实现的接口缺失时，空桩顶替没有意义，直接报错
     not_implemented = sorted(n for n in missing_used if n.startswith("botbod_ui_menu_"))
@@ -842,8 +839,10 @@ def run_scene(exe: Path, name: str, desc: str, canvas: Path, verbose: bool) -> S
             env=env,
         )
     except subprocess.TimeoutExpired as exc:
-        stderr = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode(
-            "utf-8", "replace"
+        stderr = (
+            exc.stderr
+            if isinstance(exc.stderr, str)
+            else (exc.stderr or b"").decode("utf-8", "replace")
         )
         result.log = stderr
         result.error = f"运行超过 {SCENE_TIMEOUT_S} 秒仍未结束，可能陷入了死循环或死锁"
@@ -1049,8 +1048,7 @@ def check_lv_conf_drift(tc: Toolchain) -> None:
     if drift:
         warn(
             f"预览器的 LVGL 配置有 {len(drift)} 项与固件的 {sdkconfig.name} 不一致，"
-            f"预览效果可能与真机有出入，请到 {rel(SIM_DIR / 'lv_conf.h')} 同步："
-            + "、".join(drift)
+            f"预览效果可能与真机有出入，请到 {rel(SIM_DIR / 'lv_conf.h')} 同步：" + "、".join(drift)
         )
 
 
@@ -1206,12 +1204,55 @@ def run(args: argparse.Namespace) -> int:
     canvas_path = OUT_DIR / "canvas_466x466.rgb565"
     make_canvas(args.avatar_image, canvas_path)
 
+    # 若仓库存在全身穿搭实盘帧，为魔法变身与全身实穿场景绑定真实 466x466 底图
+    def _opt_canvas(src_png: Path, dst_name: str, fallback: Path) -> Path:
+        if src_png.is_file():
+            dst = OUT_DIR / dst_name
+            make_canvas(src_png, dst)
+            return dst
+        return fallback
+
+    jolly_idle_canvas = _opt_canvas(
+        REPO_ROOT / "var" / "jolly_sprite_16" / "bbdv_frames" / "idle" / "frame_0000.png",
+        "canvas_jolly_idle_466x466.rgb565",
+        canvas_path,
+    )
+    outfits_dir = REPO_ROOT / "var" / "wardrobe_outfits"
+    mime_canvas = _opt_canvas(
+        outfits_dir / "french_mime" / "bbdv_frames" / "idle" / "frame_0000.png",
+        "canvas_mime_466x466.rgb565",
+        jolly_idle_canvas,
+    )
+    raincoat_canvas = _opt_canvas(
+        outfits_dir / "raincoat" / "bbdv_frames" / "idle" / "frame_0000.png",
+        "canvas_raincoat_466x466.rgb565",
+        jolly_idle_canvas,
+    )
+    pajamas_canvas = _opt_canvas(
+        outfits_dir / "pajamas" / "bbdv_frames" / "idle" / "frame_0000.png",
+        "canvas_pajamas_466x466.rgb565",
+        jolly_idle_canvas,
+    )
+
+    def _scene_canvas(scene_name: str) -> Path:
+        if scene_name == "wardrobe_transform_weave":
+            return jolly_idle_canvas
+        if scene_name == "wardrobe_transform_burst":
+            return mime_canvas
+        if scene_name == "wardrobe_raincoat_rain":
+            return raincoat_canvas
+        if scene_name == "wardrobe_pajamas_stars":
+            return pajamas_canvas
+        if scene_name.startswith("wardrobe_"):
+            return jolly_idle_canvas
+        return canvas_path
+
     started = time.monotonic()
     info(f"渲染 {len(scenes)} 个场景（每个场景一个独立进程）")
     results: dict[str, SceneResult] = {}
     with ThreadPoolExecutor(max_workers=min(tc.jobs, len(scenes))) as pool:
         futures = [
-            pool.submit(run_scene, exe_path, name, desc, canvas_path, args.verbose)
+            pool.submit(run_scene, exe_path, name, desc, _scene_canvas(name), args.verbose)
             for name, desc in scenes
         ]
         for future in as_completed(futures):

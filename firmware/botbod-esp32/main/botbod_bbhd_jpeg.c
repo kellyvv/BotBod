@@ -70,6 +70,9 @@ static atomic_int s_disp_cur_y0 = ATOMIC_VAR_INIT(0);
 static atomic_int s_disp_cur_y1 = ATOMIC_VAR_INIT(465);
 static atomic_int s_disp_prev_y0 = ATOMIC_VAR_INIT(0);
 static atomic_int s_disp_prev_y1 = ATOMIC_VAR_INIT(465);
+static atomic_uint_fast32_t s_disp_track_fidx = ATOMIC_VAR_INIT(0xFFFFFFFFu);
+static atomic_uint_fast32_t s_disp_track_blend_fidx = ATOMIC_VAR_INIT(0xFFFFFFFFu);
+static atomic_uint s_disp_track_blend_w32 = ATOMIC_VAR_INIT(32u);
 static uint16_t s_bbdv_active_state = 0xFFFFu;
 static atomic_uint s_bbdv_oneshot_done_state = ATOMIC_VAR_INIT(0xFFFFu);
 static uint32_t s_bbdv_cur_frame = 0u;
@@ -189,6 +192,11 @@ static uint16_t s_worker_w = 0u;
 static uint16_t s_worker_h = 0u;
 static TaskHandle_t s_worker_task = NULL;
 static atomic_bool s_worker_paused = ATOMIC_VAR_INIT(false);
+static atomic_bool s_media_flash_hold = ATOMIC_VAR_INIT(false);
+static atomic_bool s_worker_idle_ack = ATOMIC_VAR_INIT(false);
+static bool s_pending_outfit_xfade = false;
+static uint8_t s_frozen_transform_slot = 0u;
+static int s_frozen_transform_off_q8 = 0;
 static bool s_pub_ready = false;
 static bool s_pub_is_3d = false;
 static bool s_pub_full = false;
@@ -436,8 +444,35 @@ static bool bbdv_partition_read_cb(uint32_t offset, void *dst, size_t len, void 
     return esp_partition_read(part, offset, dst, len) == ESP_OK;
 }
 
-static void bbdv_init_partition_locked(void) {
+static void bbdv_release_partition_locked(void) {
     s_bbdv_ready = false;
+    s_bbdv_prefetch_valid = false;
+    if (s_bbdv_mmap_ptr != NULL && s_bbdv_mmap_handle != 0) {
+        esp_partition_munmap(s_bbdv_mmap_handle);
+    }
+    s_bbdv_mmap_ptr = NULL;
+    s_bbdv_mmap_len = 0u;
+    s_bbdv_mmap_handle = 0;
+    if (s_bbdv_frames) {
+        heap_caps_free(s_bbdv_frames);
+        s_bbdv_frames = NULL;
+    }
+    if (s_bbdv_io_buf) {
+        heap_caps_free(s_bbdv_io_buf);
+        s_bbdv_io_buf = NULL;
+    }
+    if (s_bbdv_chunk_buf) {
+        heap_caps_free(s_bbdv_chunk_buf);
+        s_bbdv_chunk_buf = NULL;
+    }
+    s_bbdv_active_state = 0xFFFFu;
+    s_bbdv_need_keyframe = true;
+    s_bbdv_reset_gen++;
+    atomic_store_explicit(&s_bbdv_reset_gen_atomic, s_bbdv_reset_gen, memory_order_release);
+}
+
+static void bbdv_init_partition_locked(void) {
+    bbdv_release_partition_locked();
     s_bbdv_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
                                            (esp_partition_subtype_t)0x40,
                                            "bb_media");
@@ -917,6 +952,60 @@ bool botbod_avatar_get_active_y_bounds(int32_t *out_y0, int32_t *out_y1) {
     }
     if (out_y0) *out_y0 = atomic_load(&s_disp_cur_y0);
     if (out_y1) *out_y1 = atomic_load(&s_disp_cur_y1);
+    return true;
+}
+
+static bool bbdv_lookup_fidx_clip_pos(uint32_t fidx, uint8_t *out_clip,
+                                      uint16_t *out_rel, uint16_t *out_total) {
+    if (!s_bbdv_ready || fidx >= s_bbdv_hdr.frame_count) {
+        return false;
+    }
+    for (uint32_t c = 0u; c < s_bbdv_hdr.clip_count && c < BOTBOD_BBDV_MAX_CLIPS; ++c) {
+        const botbod_bbdv_clip_desc_t *cd = &s_bbdv_hdr.clips[c];
+        if (fidx >= cd->start_frame && fidx < cd->start_frame + cd->frame_count) {
+            if (out_clip) *out_clip = (uint8_t)cd->state_id;
+            if (out_rel) *out_rel = (uint16_t)(fidx - cd->start_frame);
+            if (out_total) *out_total = (uint16_t)cd->frame_count;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool botbod_avatar_get_track_state(botbod_avatar_track_state_t *out) {
+    if (!out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!botbod_avatar_is_starling_60fps_active()) {
+        return false;
+    }
+    uint32_t cur_fidx = atomic_load_explicit(&s_disp_track_fidx, memory_order_acquire);
+    uint8_t c_id = 0u;
+    uint16_t rel = 0u, tot = 0u;
+    if (!bbdv_lookup_fidx_clip_pos(cur_fidx, &c_id, &rel, &tot)) {
+        return false;
+    }
+    out->valid = true;
+    out->is_jolly = (s_bbdv_hdr.clip_count == 16u) ||
+                    (strstr(s_bbdv_hdr.pack_id, "jolly") != NULL);
+    out->clip_idx = c_id;
+    out->rel_frame = rel;
+    out->clip_frames = tot;
+
+    uint32_t bw32 = atomic_load_explicit(&s_disp_track_blend_w32, memory_order_acquire);
+    uint32_t bfidx = atomic_load_explicit(&s_disp_track_blend_fidx, memory_order_acquire);
+    out->blend_w32 = (bw32 <= 32u) ? (uint8_t)bw32 : 32u;
+    if (out->blend_w32 < 32u && bfidx < s_bbdv_hdr.frame_count) {
+        uint8_t bc_id = 0u;
+        uint16_t brel = 0u, btot = 0u;
+        if (bbdv_lookup_fidx_clip_pos(bfidx, &bc_id, &brel, &btot)) {
+            out->blend_valid = true;
+            out->blend_clip_idx = bc_id;
+            out->blend_rel_frame = brel;
+            out->blend_clip_frames = btot;
+        }
+    }
     return true;
 }
 
@@ -2270,7 +2359,29 @@ static bool bbdv_prefetch_next_frame(uint8_t mood_state, uint8_t cur_front_idx) 
     s_bbdv_prefetch_bake_cur_off_q8 = 0;
     s_bbdv_prefetch_bake_w32 = 0u;
 
-    if (start_xfade && can_xfade) {
+    if (s_pending_outfit_xfade && s_worker_bufs[0] != NULL && s_worker_bufs[1] != NULL) {
+        /* 无线换装 bb_media 热重载完成首帧：冻结槽位仍完整保留变身前的旧服装画面，
+         * 无需等待 can_xfade（首帧 s_bbdv_need_keyframe 恒为 true），直接在首帧关键帧启动
+         * 15 帧 S 曲线硬件双槽 PIE 叠化：新服装解码入 1-old_slot，杜绝首帧 100% 硬闪穿帮！ */
+        s_pending_outfit_xfade = false;
+        s_xfade_old_slot = (s_frozen_transform_slot < 2u) ? s_frozen_transform_slot : cur_front_idx;
+        s_xfade_old_off_y_q8 = s_frozen_transform_off_q8;
+        /* 为冻结旧槽写入当前版本号与特殊占位帧号，确保叠化途中遇关键帧或被打断时可无缝烘焙续接 */
+        s_bbdv_buf_gen[s_xfade_old_slot] = s_bbdv_reset_gen;
+        s_bbdv_buf_fidx[s_xfade_old_slot] = 0xFFFFFFFEu;
+        s_xfade_active = true;
+        s_breath_in_idle = false;
+        s_breath_decay_from_q8 = 0;
+        s_breath_cur_off_y_q8 = 0;
+        off_y_q8 = 0;
+        s_bbdv_prefetch_start_xfade = true;
+        s_bbdv_prefetch_xfade_old_slot = (int8_t)s_xfade_old_slot;
+        s_bbdv_prefetch_xfade_old_off_y_q8 = s_xfade_old_off_y_q8;
+        s_bbdv_prefetch_xfade_w32 = k_xfade_w32[0];
+        s_xfade_step = 1u;
+        state_changed = true;
+        reuse_front = false;
+    } else if (start_xfade && can_xfade) {
         uint8_t prev_w32 = (s_xfade_active && s_xfade_step > 0u && s_xfade_step <= BOTBOD_XFADE_FRAMES)
                                ? k_xfade_w32[s_xfade_step - 1u]
                                : 0u;
@@ -2663,14 +2774,16 @@ static void avatar_worker_core0_task(void *arg) {
     bool first_3d_frame = true;
     bool first_single_frame = true;
     while (1) {
-        if (atomic_load(&s_worker_paused) || botbod_board_is_display_asleep() ||
-            !s_worker_bufs[0]) {
+        if (atomic_load(&s_media_flash_hold) || atomic_load(&s_worker_paused) ||
+            botbod_board_is_display_asleep() || !s_worker_bufs[0]) {
             bbdv_invalidate_prefetch();
+            atomic_store_explicit(&s_worker_idle_ack, true, memory_order_release);
             first_3d_frame = true;
             first_single_frame = true;
             vTaskDelay(pdMS_TO_TICKS(16));
             continue;
         }
+        atomic_store_explicit(&s_worker_idle_ack, false, memory_order_release);
 
         /* 亮屏期间在 Core 0 轮询板载 QMI8658 六轴 IMU（内部限频 >=14ms，0 额外线程栈与 DRAM 开销） */
         botbod_imu_poll();
@@ -3260,6 +3373,74 @@ void botbod_avatar_set_worker_paused(bool paused) {
     atomic_store(&s_worker_paused, paused);
 }
 
+bool botbod_avatar_media_suspend_for_flash(void) {
+    /* 1. 强暂停 Core 0 BBDV 解码与 Flash 读盘，并放行光栅追尾栅栏杜绝死锁 */
+    atomic_store_explicit(&s_media_flash_hold, true, memory_order_release);
+    atomic_store_explicit(&s_disp_read_safe_px, 0x7FFFFFFFu, memory_order_release);
+    atomic_store_explicit(&s_disp_frame_busy, false, memory_order_release);
+    if (s_worker_task) {
+        xTaskNotifyGive(s_worker_task);
+        for (int i = 0; i < 60 && !atomic_load_explicit(&s_worker_idle_ack, memory_order_acquire); ++i) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+    }
+    /* 2. 持锁释放 bb_media MMU 映射与索引内存，同时完整保留当前 PSRAM 画布供魔法变身期间显示 */
+    avatar_lock();
+    pub_lock();
+    s_frozen_transform_slot = s_disp_front_idx;
+    s_frozen_transform_off_q8 = (s_last_pub_offset_y_q8 == 0x7FFFFFFF) ? 0 : s_last_pub_offset_y_q8;
+    s_pub_ready = false;
+    s_pub_blend_buf_idx = -1;
+    s_pub_blend_w32 = 32u;
+    pub_unlock();
+    bbdv_release_partition_locked();
+    avatar_unlock();
+    ESP_LOGI(TAG, "已安全挂起 bb_media 解码并冻结旧精灵槽 #%u（零总线冲突热写就绪）",
+             (unsigned)s_frozen_transform_slot);
+    return true;
+}
+
+bool botbod_avatar_media_reload_with_xfade(void) {
+    avatar_lock();
+    bbdv_init_partition_locked();
+    bool ready = s_bbdv_ready;
+    if (ready) {
+        atomic_store(&s_selected_pack_kind, s_bbdv_pack_kind);
+        s_pending_outfit_xfade = (s_worker_bufs[0] != NULL && s_worker_bufs[1] != NULL);
+        s_bbdv_need_keyframe = true;
+        s_bbdv_buf_fidx[0] = 0xFFFFFFFFu;
+        s_bbdv_buf_fidx[1] = 0xFFFFFFFFu;
+        s_bbdv_buf_gen[0] = 0u;
+        s_bbdv_buf_gen[1] = 0u;
+    } else if (s_bbhd_ready) {
+        /* 兜底保护：若热重载失败，确保内置 BBHD01 静态热区随时可安全渲染绝不变砖 */
+        (void)botbod_bbhd_engine_prepare_state(&s_bbhd_eng, BOTBOD_BBHD_STATE_IDLE);
+        atomic_store(&s_selected_pack_kind, AVATAR_PACK_STARLING);
+        s_pending_outfit_xfade = false;
+    }
+    avatar_unlock();
+    atomic_store_explicit(&s_media_flash_hold, false, memory_order_release);
+    if (s_worker_task) {
+        xTaskNotifyGive(s_worker_task);
+    }
+    return ready;
+}
+
+void botbod_avatar_media_resume_after_abort(void) {
+    avatar_lock();
+    bbdv_init_partition_locked();
+    if (!s_bbdv_ready && s_bbhd_ready) {
+        (void)botbod_bbhd_engine_prepare_state(&s_bbhd_eng, BOTBOD_BBHD_STATE_IDLE);
+        atomic_store(&s_selected_pack_kind, AVATAR_PACK_STARLING);
+    }
+    s_pending_outfit_xfade = false;
+    avatar_unlock();
+    atomic_store_explicit(&s_media_flash_hold, false, memory_order_release);
+    if (s_worker_task) {
+        xTaskNotifyGive(s_worker_task);
+    }
+}
+
 bool botbod_avatar_acquire_latest_frame_blend_q8(uint16_t **out_front_buf,
                                                  int *out_offset_y_q8,
                                                  uint16_t **out_blend_buf,
@@ -3277,6 +3458,17 @@ bool botbod_avatar_acquire_latest_frame_blend_q8(uint16_t **out_front_buf,
     }
     s_disp_front_idx = s_pub_buf_idx;
     if (s_bbdv_ready && s_bbdv_pack_kind == AVATAR_PACK_STARLING) {
+        atomic_store_explicit(&s_disp_track_fidx, s_pub_fidx, memory_order_release);
+        atomic_store_explicit(&s_disp_track_blend_fidx,
+                              (s_pub_blend_buf_idx >= 0 && s_pub_blend_w32 < 32u)
+                                  ? s_pub_blend_fidx
+                                  : 0xFFFFFFFFu,
+                              memory_order_release);
+        atomic_store_explicit(&s_disp_track_blend_w32,
+                              (s_pub_blend_buf_idx >= 0 && s_pub_blend_w32 < 32u)
+                                  ? (uint32_t)s_pub_blend_w32
+                                  : 32u,
+                              memory_order_release);
         int32_t cy0 = (int32_t)s_bbdv_hdr.height;
         int32_t cy1 = -1;
         bbdv_lookup_fidx_y_bounds(s_pub_fidx, &cy0, &cy1);

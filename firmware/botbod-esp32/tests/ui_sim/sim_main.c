@@ -56,7 +56,7 @@
 #define SIM_SCROLL_TO_END 1000000
 
 #ifndef UI_SIM_FW_VERSION
-#define UI_SIM_FW_VERSION "0.2.0"
+#define UI_SIM_FW_VERSION "0.3.0"
 #endif
 
 #define SIM_MAYBE_UNUSED __attribute__((unused))
@@ -520,6 +520,29 @@ void botbod_net_send_bot_switch(const char *target_bot_id) {
     sim_stub_trace("上报切换智能体：%s", target_bot_id ? target_bot_id : "(空)");
 }
 
+void botbod_net_notify_outfit_install_done(const char *outfit_id, bool ok,
+                                           const char *current_outfit_id,
+                                           const char *pack_id, uint32_t elapsed_ms,
+                                           const char *err_msg) {
+    sim_stub_trace("无线换装完成回执：outfit=%s ok=%d cur=%s pack=%s ms=%u err=%s",
+                   outfit_id ? outfit_id : "-", ok ? 1 : 0,
+                   current_outfit_id ? current_outfit_id : "-",
+                   pack_id ? pack_id : "-", (unsigned)elapsed_ms,
+                   err_msg ? err_msg : "");
+}
+
+void botbod_net_request_outfit_select(const char *outfit_id) {
+    sim_stub_trace("圆屏请求无线换装：%s", outfit_id ? outfit_id : "(空)");
+}
+
+void botbod_net_request_wardrobe_auto(bool enabled) {
+    sim_stub_trace("圆屏切换自动穿搭：%s", enabled ? "开启" : "关闭");
+}
+
+void botbod_net_request_wardrobe_effect(const char *effect_slug) {
+    sim_stub_trace("圆屏切换氛围粒子：%s", effect_slug ? effect_slug : "none");
+}
+
 void botbod_net_begin_voice_turn(void) {
     sim_stub_trace("开始语音回合");
 }
@@ -724,6 +747,13 @@ bool botbod_avatar_is_starling_60fps_active(void) {
 bool botbod_avatar_get_active_y_bounds(int32_t *out_y0, int32_t *out_y1) {
     if (out_y0) *out_y0 = 0;
     if (out_y1) *out_y1 = 465;
+    return false;
+}
+
+bool botbod_avatar_get_track_state(botbod_avatar_track_state_t *out) {
+    if (out) {
+        memset(out, 0, sizeof(*out));
+    }
     return false;
 }
 
@@ -1824,7 +1854,7 @@ static void scene_home_toast(void) {
     botbod_ui_show_toast("扬声器已静音");
 }
 
-/* 主页按住物理按键说话态：全屏零文字 + 右上角贴弧主题色声波与麦克风小圆胶囊 */
+/* 主页按住物理按键说话态（Muse Charm 风格）：全屏零文字 + 右上角贴弧磨砂声波与麦克风小圆胶囊 */
 static void scene_home_ptt_listen(void) {
     s_mood_state = 1u;
     s_talking = true;
@@ -1890,6 +1920,49 @@ static void scene_settings_personal(void) {
 /* 二级设备子页：核验主题色实心垃圾桶重置图标与纯白标题 */
 static void scene_settings_device(void) {
     botbod_ui_menu_debug_open_view("settings_device");
+}
+
+/* 三级衣橱穿搭设置子页：核验中枢同步的全身套装列表、AI 定制进度与自动穿搭开关 */
+static void scene_settings_wardrobe(void) {
+    static const botbod_wardrobe_outfit_entry_t k_sim_outfits[5] = {
+        {"default", "原版默认", "Original", 0xE7D6BCu, true, false},
+        {"french_mime", "法式默剧装", "French Mime", 0x9F2B42u, true, false},
+        {"raincoat", "亮黄小雨衣", "Sunny Raincoat", 0xEAB308u, true, false},
+        {"pajamas", "星空连体睡衣", "Starry Pajamas", 0x60A5FAu, true, false},
+        {"custom_astronaut", "宇航员太空服", "Astronaut Suit", 0x38BDF8u, false, true},
+    };
+    botbod_wardrobe_set_installed_outfit("french_mime", "法式默剧装", false);
+    botbod_wardrobe_sync_catalog(k_sim_outfits, 5u,
+                                 "定制中 · 宇航员太空服 65%",
+                                 "Crafting · Astronaut 65%",
+                                 true);
+    (void)botbod_wardrobe_set_effect(BOTBOD_WD_FX_SPARKLES, false, false);
+    botbod_ui_menu_sync_settings();
+    botbod_ui_menu_debug_open_view("settings_wardrobe");
+}
+
+/* 魔法星光变身转场帧 1：无线换装编织中（双螺旋流光织带 + 外缘星辉进度弧 + 绕身星芒） */
+static void scene_wardrobe_transform_weave(void) {
+    botbod_wardrobe_transform_begin("法式默剧装", s_now_ms);
+    botbod_wardrobe_transform_set_progress(64u, s_now_ms);
+}
+
+/* 魔法星光变身转场帧 2：校验通过瞬间星芒绽放 + 法式默剧装全新亮相 */
+static void scene_wardrobe_transform_burst(void) {
+    botbod_wardrobe_set_installed_outfit("french_mime", "法式默剧装", false);
+    botbod_wardrobe_transform_trigger_burst(s_now_ms);
+}
+
+/* 全身实穿 + 极简程序化氛围粒子 1：亮黄连帽小雨衣 + 细雨微粒 */
+static void scene_wardrobe_raincoat_rain(void) {
+    botbod_wardrobe_set_installed_outfit("raincoat", "亮黄小雨衣", false);
+    (void)botbod_wardrobe_set_effect(BOTBOD_WD_FX_RAIN, false, false);
+}
+
+/* 全身实穿 + 极简程序化氛围粒子 2：雾蓝星空连体睡衣 + 星光粒子 */
+static void scene_wardrobe_pajamas_stars(void) {
+    botbod_wardrobe_set_installed_outfit("pajamas", "星空连体睡衣", false);
+    (void)botbod_wardrobe_set_effect(BOTBOD_WD_FX_SPARKLES, false, false);
 }
 
 /* P2-1 主页上滑快捷控制面板（默认琥珀金） */
@@ -2197,18 +2270,18 @@ static void scene_interactive_audit(void) {
         sim_fatal("历史对话页返回主页失败或异常开启了后台录音");
     }
 
-    /* 4. 核验思考短词与浅冰白回复卡 60 FPS 平滑构图位移、淡入淡出及顶栏微光律动（严禁 1 帧大跳变） */
+    /* 4. 核验思考短词与浅冰白回复卡全过程人物零位移（严禁弹字推动精灵上下移动）及平滑淡入淡出、顶栏微光律动 */
     s_compose_shift_steps = 0u;
     s_compose_shift_max_jump = 0;
     s_sub_opa_saw_mid = false;
     s_mood_state = 2u;
     sim_advance(420u);
-    if (s_last_compose_shift_y != -34) {
-        sim_fatal("思考态未同步硬件合成器精灵上移偏移 -34（实际=%d）", (int)s_last_compose_shift_y);
+    if (s_last_compose_shift_y != 0 || s_compose_shift_steps != 0u) {
+        sim_fatal("思考态弹字期间精灵发生非预期移动（shift=%d, steps=%u）",
+                  (int)s_last_compose_shift_y, (unsigned)s_compose_shift_steps);
     }
-    if (s_compose_shift_steps < 5u || s_compose_shift_max_jump > 16 || !s_sub_opa_saw_mid || s_last_sub_opa != 255u) {
-        sim_fatal("思考态构图位移或短词淡入存在硬跳（steps=%u, max_jump=%d, mid_opa=%d, opa=%u）",
-                  (unsigned)s_compose_shift_steps, (int)s_compose_shift_max_jump,
+    if (!s_sub_opa_saw_mid || s_last_sub_opa != 255u) {
+        sim_fatal("思考态短词淡入存在硬跳或未完全显示（mid_opa=%d, opa=%u）",
                   s_sub_opa_saw_mid ? 1 : 0, (unsigned)s_last_sub_opa);
     }
 
@@ -2219,19 +2292,21 @@ static void scene_interactive_audit(void) {
     s_audio_level = 0.65f;
     botbod_app_show_subtitle("硬件直出浅冰白回复卡与顶栏微光测试。");
     sim_advance(460u);
-    if (s_last_compose_shift_y != 128 || !s_last_reply_chrome_vis ||
-        s_last_reply_audio_q8 == 0u || s_last_reply_chrome_opa != 255u) {
-        sim_fatal("回复态未同步硬件直出位移(+128)或顶部微光律动（shift=%d, vis=%d, audio=%u, copa=%u）",
-                  (int)s_last_compose_shift_y, s_last_reply_chrome_vis ? 1 : 0,
+    if (s_last_compose_shift_y != 0 || s_compose_shift_steps != 0u) {
+        sim_fatal("回复卡弹字期间精灵发生非预期移动（shift=%d, steps=%u）",
+                  (int)s_last_compose_shift_y, (unsigned)s_compose_shift_steps);
+    }
+    if (!s_last_reply_chrome_vis || s_last_reply_audio_q8 == 0u || s_last_reply_chrome_opa != 255u) {
+        sim_fatal("回复态未同步顶部微光律动（vis=%d, audio=%u, copa=%u）",
+                  s_last_reply_chrome_vis ? 1 : 0,
                   (unsigned)s_last_reply_audio_q8, (unsigned)s_last_reply_chrome_opa);
     }
-    if (s_compose_shift_steps < 6u || s_compose_shift_max_jump > 32 || !s_sub_opa_saw_mid || s_last_sub_opa != 255u) {
-        sim_fatal("回复态精灵下沉或回复卡淡入存在硬跳（steps=%u, max_jump=%d, mid_opa=%d, opa=%u）",
-                  (unsigned)s_compose_shift_steps, (int)s_compose_shift_max_jump,
+    if (!s_sub_opa_saw_mid || s_last_sub_opa != 255u) {
+        sim_fatal("回复卡淡入存在硬跳或未完全显示（mid_opa=%d, opa=%u）",
                   s_sub_opa_saw_mid ? 1 : 0, (unsigned)s_last_sub_opa);
     }
 
-    /* 4B. 回复卡展示期间再次启动语音监听 -> 须双向错峰（回复卡退清前声波不得叠字撞车）且精灵丝滑归位 0 */
+    /* 4B. 回复卡展示期间再次启动语音监听 -> 须双向错峰（回复卡退清前声波不得叠字撞车）且精灵全程零位移 */
     s_compose_shift_steps = 0u;
     s_compose_shift_max_jump = 0;
     s_sub_opa_saw_mid = false;
@@ -2247,26 +2322,25 @@ static void scene_interactive_audit(void) {
     if (arc_collided) {
         sim_fatal("回复卡退场期间声波双胶囊提前抢显产生叠字穿帮");
     }
-    if (s_last_compose_shift_y != 0 || s_last_sub_opa != 0u || s_last_reply_chrome_vis) {
-        sim_fatal("语音启听未平滑收起回复卡或归位精灵（shift=%d, opa=%u, chrome=%d）",
-                  (int)s_last_compose_shift_y, (unsigned)s_last_sub_opa,
-                  s_last_reply_chrome_vis ? 1 : 0);
+    if (s_last_compose_shift_y != 0 || s_compose_shift_steps != 0u || s_last_sub_opa != 0u || s_last_reply_chrome_vis) {
+        sim_fatal("语音启听未平滑收起回复卡或精灵发生偏移（shift=%d, steps=%u, opa=%u, chrome=%d）",
+                  (int)s_last_compose_shift_y, (unsigned)s_compose_shift_steps,
+                  (unsigned)s_last_sub_opa, s_last_reply_chrome_vis ? 1 : 0);
     }
-    if (s_compose_shift_steps < 6u || s_compose_shift_max_jump > 28 || !s_sub_opa_saw_mid) {
-        sim_fatal("回复卡收起归位过程存在单帧硬跳（steps=%u, max_jump=%d, mid_opa=%d）",
-                  (unsigned)s_compose_shift_steps, (int)s_compose_shift_max_jump,
-                  s_sub_opa_saw_mid ? 1 : 0);
+    if (!s_sub_opa_saw_mid) {
+        sim_fatal("回复卡收起淡出过程存在单帧硬跳（mid_opa=%d）", s_sub_opa_saw_mid ? 1 : 0);
     }
     if (s_last_voice_arc_opa < 200u) {
         sim_fatal("回复卡清退后右上角语音声波未能正常淡入（arc_opa=%u）", (unsigned)s_last_voice_arc_opa);
     }
 
-    /* 4C. 刚结束语音监听遇到空录秒回待机（mood: 1 -> 2 仅 90ms -> 0）-> 130ms 防抖保护，精灵全程稳守 0 零上下抽搐 */
+    /* 4C. 刚结束语音监听遇到空录秒回待机（mood: 1 -> 2 仅 90ms -> 0）-> 130ms 防抖保护，精灵全程稳守 0 零抽搐 */
     s_talking = false;
     s_mood_state = 2u;
     sim_advance(90u);
-    if (s_last_compose_shift_y != 0) {
-        sim_fatal("空录秒停 90ms 内误触发思考态上浮抽搐（shift=%d）", (int)s_last_compose_shift_y);
+    if (s_last_compose_shift_y != 0 || s_compose_shift_steps != 0u) {
+        sim_fatal("空录秒停 90ms 内精灵发生非预期移动（shift=%d, steps=%u）",
+                  (int)s_last_compose_shift_y, (unsigned)s_compose_shift_steps);
     }
     s_mood_state = 0u;
     sim_advance(260u);
@@ -2275,21 +2349,22 @@ static void scene_interactive_audit(void) {
                   (int)s_last_compose_shift_y, (unsigned)s_last_sub_opa);
     }
 
-    /* 4D. 正常停录持续思考（mood: 1 -> 2 保持 600ms）-> 声波淡出后平滑上浮 -34 并显现思考短词 */
+    /* 4D. 正常停录持续思考（mood: 1 -> 2 保持 600ms）-> 声波淡出后平滑显现思考短词且精灵稳居原位零位移 */
     s_talking = true;
     s_mood_state = 1u;
     sim_advance(240u);
     s_talking = false;
     s_mood_state = 2u;
     sim_advance(620u);
-    if (s_last_compose_shift_y != -34 || s_last_sub_opa != 255u) {
-        sim_fatal("正常语音停录后未能平滑衔接至思考态（shift=%d, opa=%u）",
-                  (int)s_last_compose_shift_y, (unsigned)s_last_sub_opa);
+    if (s_last_compose_shift_y != 0 || s_compose_shift_steps != 0u || s_last_sub_opa != 255u) {
+        sim_fatal("正常语音停录后思考态精灵移动或思考短词未显现（shift=%d, steps=%u, opa=%u）",
+                  (int)s_last_compose_shift_y, (unsigned)s_compose_shift_steps, (unsigned)s_last_sub_opa);
     }
     s_mood_state = 0u;
     sim_advance(420u);
-    if (s_last_compose_shift_y != 0) {
-        sim_fatal("思考态退回待机后精灵未能平滑归零（shift=%d）", (int)s_last_compose_shift_y);
+    if (s_last_compose_shift_y != 0 || s_compose_shift_steps != 0u || s_last_sub_opa != 0u) {
+        sim_fatal("思考态退回待机后精灵移动或短词未淡出（shift=%d, steps=%u, opa=%u）",
+                  (int)s_last_compose_shift_y, (unsigned)s_compose_shift_steps, (unsigned)s_last_sub_opa);
     }
 
     /* 4E. 快捷控制面板直切录音笔记卡：过渡期间旧面板保底不闪主页，落定后干净切入笔记卡 */
@@ -2445,6 +2520,11 @@ static const sim_scene_t k_scenes[] = {
     {"settings_end", "二级个性化页（琥珀金曲面色轮）", false, false, scene_settings_end, SIM_SETTLE_MS},
     {"settings_personal", "二级个性化页（紫罗兰全联动）", false, false, scene_settings_personal, 500u},
     {"settings_device", "二级纯黑子页：设备与实心重置标", false, false, scene_settings_device, 500u},
+    {"settings_wardrobe", "三级纯黑子页：全身衣橱、AI定制进度与自动穿搭", false, false, scene_settings_wardrobe, 500u},
+    {"wardrobe_transform_weave", "魔法星光变身：双螺旋流光编织与进度弧(64%)", false, false, scene_wardrobe_transform_weave, 420u},
+    {"wardrobe_transform_burst", "魔法星光变身：星芒绽放与法式默剧装亮相", false, false, scene_wardrobe_transform_burst, 240u},
+    {"wardrobe_raincoat_rain", "全身实穿：亮黄连帽小雨衣 + 细雨粒子", false, false, scene_wardrobe_raincoat_rain, 420u},
+    {"wardrobe_pajamas_stars", "全身实穿：雾蓝星空连体睡衣 + 星光粒子", false, false, scene_wardrobe_pajamas_stars, 420u},
     {"bots", "智能体与设备页顶部", false, false, scene_bots, SIM_SETTLE_MS},
     {"bots_end", "智能体与设备页滚动到底部", false, false, scene_bots_end, SIM_SETTLE_MS},
     {"bots_16", "满 16 个智能体滚动到底部", false, false, scene_bots_16, 600u},
@@ -2824,6 +2904,7 @@ int main(int argc, char **argv) {
     s_qspi_mhz = 80u;
     botbod_ui_set_lang_en(lang_en);
     botbod_avatar_init("starling-fluff");
+    botbod_wardrobe_init();
     sim_load_canvas(canvas_path);
     botbod_ui_menu_init(s_canvas_buf, SIM_SCREEN_W, SIM_SCREEN_H);
 
@@ -2836,8 +2917,19 @@ int main(int argc, char **argv) {
     scene->action();
     sim_advance(settle_override >= 0 ? (uint32_t)settle_override : scene->settle_ms);
 
-    /* 5. 强制把最新的对象树状态刷新进帧缓冲，然后检查缺字并写出这一帧 */
+    /* 5. 强制把最新的对象树状态刷新进帧缓冲，然后在主页叠加真机同源 32 行条带实时变装层 */
     lv_refr_now(NULL);
+    if (botbod_ui_menu_is_main_page() && botbod_wardrobe_prepare_frame(0, s_now_ms)) {
+        for (int32_t y0 = 0; y0 < SIM_SCREEN_H; y0 += 32) {
+            int32_t y1 = y0 + 31;
+            if (y1 >= SIM_SCREEN_H) y1 = SIM_SCREEN_H - 1;
+            if (botbod_wardrobe_stripe_needs_overlay(y0, y1)) {
+                botbod_wardrobe_overlay_stripe(
+                    s_framebuf + (size_t)y0 * (size_t)SIM_SCREEN_W,
+                    SIM_SCREEN_W, y0, y1);
+            }
+        }
+    }
     sim_check_glyphs(lv_screen_active());
     sim_check_glyphs(lv_layer_top());
     sim_check_glyphs(lv_layer_sys());

@@ -37,6 +37,13 @@ from botbod_hub.mcp_server.schemas import (
 )
 from botbod_hub.mcp_server.server import build_auth_settings, create_mcp_server
 from botbod_hub.mcp_server.tools import StrictSchemaTool, register_physical_tools
+from botbod_hub.mcp_server.wardrobe import (
+    WARDROBE_MCP_TOOL_SPEC,
+    WARDROBE_TOOL_NAME,
+    McpWardrobeMountHandle,
+    mount_mcp_wardrobe_to_fastapi,
+    register_wardrobe_mcp_tool,
+)
 
 __all__ = [
     "DEFAULT_MCP_EVENT_CATALOG",
@@ -54,8 +61,11 @@ __all__ = [
     "McpMountHandle",
     "McpSecurityMiddleware",
     "McpToolContract",
+    "McpWardrobeMountHandle",
     "StrictSchemaTool",
     "TOOL_REQUIRED_SCOPE",
+    "WARDROBE_MCP_TOOL_SPEC",
+    "WARDROBE_TOOL_NAME",
     "build_auth_settings",
     "build_mcp_error_payload",
     "build_standard_webhook_headers",
@@ -66,8 +76,10 @@ __all__ = [
     "get_or_create_mcp_event_manager",
     "load_mcp_contracts",
     "mount_mcp_to_fastapi",
+    "mount_mcp_wardrobe_to_fastapi",
     "parse_webhook_secret",
     "register_physical_tools",
+    "register_wardrobe_mcp_tool",
     "sign_standard_webhook",
     "validate_tool_input_or_error",
     "validate_tool_output",

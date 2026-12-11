@@ -114,6 +114,41 @@ export interface ConsoleApiClient {
     },
   ) => Promise<Record<string, unknown>>;
   deleteDevice: (nodeId: string) => Promise<Record<string, unknown>>;
+  getWardrobeCatalog: () => Promise<WardrobeCatalogData>;
+  getDeviceWardrobe: (nodeId: string) => Promise<DeviceWardrobeResponse>;
+  updateDeviceWardrobe: (
+    nodeId: string,
+    payload: {
+      outfit_id?: string;
+      custom_prompt?: string;
+      effect?: string;
+      auto_enabled?: boolean;
+      clear_all?: boolean;
+    },
+  ) => Promise<DeviceWardrobeResponse>;
+  submitCustomWardrobe: (payload: {
+    prompt: string;
+    name_zh?: string;
+    name_en?: string;
+    node_id?: string;
+    auto_install?: boolean;
+  }) => Promise<{ ok: boolean; job: WardrobeJobItem; summary: string }>;
+  getWardrobeJobs: () => Promise<{ ok: boolean; jobs: WardrobeJobItem[] }>;
+  deleteCustomWardrobe: (outfitId: string) => Promise<{ ok: boolean; deleted: string }>;
+  getWardrobeAutoRules: () => Promise<{ ok: boolean; auto_rules: WardrobeAutoRulesData }>;
+  updateWardrobeAutoRules: (
+    payload: Partial<WardrobeAutoRulesData> & { apply_now?: boolean },
+  ) => Promise<{
+    ok: boolean;
+    auto_rules: WardrobeAutoRulesData;
+    applied_nodes?: Array<{
+      node_id: string;
+      outfit_id: string;
+      effect: string;
+      reason_code: string;
+      reason_zh: string;
+    }>;
+  }>;
   getSecurityPolicy: () => Promise<SecurityPolicyData>;
   updateSecurityPolicy: (payload: {
     dnd_enabled?: boolean;
@@ -451,6 +486,118 @@ export interface BoardCatalogItem {
   id: string;
   name: string;
   chip?: string;
+}
+
+export interface WardrobeState {
+  outfit_id: string;
+  outfit_name: string;
+  effect: string;
+  auto_enabled: boolean;
+  installing: boolean;
+  progress_pct: number;
+  pack_id?: string;
+}
+
+export interface WardrobeOutfitMeta {
+  id: string;
+  name_zh: string;
+  name_en: string;
+  description_zh: string;
+  accent: string;
+  accent_hex: number;
+  pack_id: string;
+  clip_count: number;
+  frame_count: number;
+  size_bytes: number;
+  size_mb: number;
+  sha256: string;
+  is_builtin: boolean;
+  is_custom: boolean;
+  ready: boolean;
+  has_cover: boolean;
+  cover_url: string | null;
+  default_effect: string;
+  tags: string[];
+  prompt?: string;
+  created_at_ms?: number;
+}
+
+export interface WardrobeEffectMeta {
+  id: string;
+  name_zh: string;
+  name_en: string;
+  accent: string;
+}
+
+export interface WardrobeWeatherOption {
+  id: string;
+  name_zh: string;
+  name_en: string;
+}
+
+export interface WardrobeJobItem {
+  job_id: string;
+  prompt: string;
+  outfit_id: string;
+  name_zh: string;
+  name_en: string;
+  node_id: string | null;
+  auto_install: boolean;
+  status:
+    | "queued"
+    | "generating_cover"
+    | "generating_clips"
+    | "packing_bbdv"
+    | "installing"
+    | "completed"
+    | "failed";
+  progress_pct: number;
+  stage_label_zh: string;
+  stage_label_en: string;
+  detail: string;
+  error: string;
+  result_outfit_id: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface WardrobeAutoRulesData {
+  auto_enabled: boolean;
+  daily_enabled: boolean;
+  day_night_enabled: boolean;
+  weather_enabled: boolean;
+  current_weather: string;
+  night_start_hour: number;
+  night_end_hour: number;
+  day_outfit_id: string;
+  night_outfit_id: string;
+  rain_outfit_id: string;
+  snow_outfit_id: string;
+  daily_pool: string[];
+  updated_at_ms?: number;
+}
+
+export interface WardrobeCatalogData {
+  ok?: boolean;
+  outfits: WardrobeOutfitMeta[];
+  effects: WardrobeEffectMeta[];
+  weather_options?: WardrobeWeatherOption[];
+  auto_rules: WardrobeAutoRulesData;
+  jobs: WardrobeJobItem[];
+}
+
+export interface DeviceWardrobeResponse {
+  ok?: boolean;
+  applied?: boolean;
+  mode?: string;
+  node_id: string;
+  online?: boolean;
+  wardrobe: WardrobeState;
+  job_id?: string | null;
+  job?: WardrobeJobItem;
+  summary: string;
+  source?: string;
+  audit_entry_hash?: string;
 }
 
 export interface MediaCapabilities {
