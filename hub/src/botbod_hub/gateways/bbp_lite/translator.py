@@ -314,9 +314,11 @@ class _LiveVoiceSessionBridge:
                     await task
             setattr(self, task_attr, None)
         if self.barge_tasks:
-            pending_barge = [t for t in list(self.barge_tasks) if not t.done()]
-            for t in pending_barge:
-                t.cancel()
+            pending_barge = [
+                barge_task for barge_task in list(self.barge_tasks) if not barge_task.done()
+            ]
+            for barge_task in pending_barge:
+                barge_task.cancel()
             if pending_barge:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await asyncio.gather(*pending_barge, return_exceptions=True)

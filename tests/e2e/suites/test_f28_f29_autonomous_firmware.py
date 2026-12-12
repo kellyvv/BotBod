@@ -157,21 +157,47 @@ def test_tc_f28_l1_03_web_exported_esp32_firmware_manifest_and_bins_valid(
     builds = manifest.get("builds", [])
     assert len(builds) == 1 and builds[0].get("chipFamily") == "ESP32-S3"
     parts = builds[0]["parts"]
-    expected_files = {
+    expected_core_files = {
         "bootloader.bin",
         "partition-table.bin",
         "ota_data_initial.bin",
         "botbod-esp32.bin",
     }
     actual_files = {p["path"] for p in parts}
-    assert expected_files == actual_files
+    assert expected_core_files <= actual_files, (
+        f"导出固件清单缺少核心分片: {expected_core_files - actual_files}"
+    )
+
+    # 附加媒体分片须为合法 .bbdv 且严格落于 0xC20000 媒体分区且不超 19 MiB 上限
+    extra_parts = [p for p in parts if p["path"] not in expected_core_files]
+    for extra in extra_parts:
+        assert str(extra["path"]).endswith(".bbdv"), f"未知额外固件分片: {extra['path']}"
+        assert int(extra["offset"]) == 0xC20000, f"媒体分片偏移异常: {extra}"
+        assert 0 < int(extra["size"]) <= 19 * 1024 * 1024
 
     for part in parts:
-        bin_path = fw_dir / part["path"]
-        assert bin_path.is_file(), f"缺少导出二进制镜像: {bin_path}"
-        assert bin_path.stat().st_size == int(part["size"]), (
-            f"镜像 {part['path']} 实际字节数与 manifest.json 声明不符"
+        assert int(part["size"]) > 0, f"分片声明大小无效: {part}"
+
+    # 公开仓库按设计通过 GitHub Releases 分发 .bin/.bbdv；
+    # 若本地已拉取或编译全部二进制则逐个核对精确字节数，否则校验发布拉取脚本已全量登记。
+    present_flags = [(fw_dir / part["path"]).is_file() for part in parts]
+    if any(present_flags):
+        for part in parts:
+            bin_path = fw_dir / part["path"]
+            assert bin_path.is_file(), f"缺少导出二进制镜像: {bin_path}"
+            assert bin_path.stat().st_size == int(part["size"]), (
+                f"镜像 {part['path']} 实际字节数与 manifest.json 声明不符"
+            )
+    else:
+        fetch_script_path = repo_root / "scripts" / "fetch_release_assets.sh"
+        assert fetch_script_path.is_file(), (
+            f"缺少导出二进制镜像且无发布拉取脚本: {fetch_script_path}"
         )
+        fetch_script = fetch_script_path.read_text(encoding="utf-8")
+        for part in parts:
+            assert f'"{part["path"]}"' in fetch_script, (
+                f"发布拉取脚本未登记分片资产: {part['path']}"
+            )
 
 
 @pytest.mark.tier1
