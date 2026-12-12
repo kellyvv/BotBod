@@ -38,6 +38,7 @@ DEFAULT_CJK_CANDIDATES = (
 
 SOURCE_GLOBS = (
     ESP32_DIR / "main" / "botbod_ui_menu.c",
+    ESP32_DIR / "main" / "botbod_i18n.c",
     ESP32_DIR / "main" / "botbod_disp.c",
     ESP32_DIR / "main" / "app_main.c",
     ESP32_DIR / "main" / "botbod_net_bbp.c",

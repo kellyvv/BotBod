@@ -37,7 +37,7 @@ type TestTarget = "browser" | "device" | "both";
 interface VoicePreset {
   id: string;
   labelKey: string;
-  shortLabel: string;
+  shortLabelKey: string;
   stt: string;
   tts: string;
   voice?: string;
@@ -48,16 +48,16 @@ const VOICE_PRESETS: readonly VoicePreset[] = [
   {
     id: "recommended",
     labelKey: "voice.preset.recommended",
-    shortLabel: "开源免费推荐",
+    shortLabelKey: "voice.presetShortFree",
     stt: "faster-whisper",
     tts: "edge-tts",
-    voice: "zh-CN-XiaoxiaoNeural",
+    voice: "auto",
     autoTts: true,
   },
   {
     id: "offline",
     labelKey: "voice.preset.offline",
-    shortLabel: "纯离线本地",
+    shortLabelKey: "voice.presetShortOffline",
     stt: "faster-whisper",
     tts: "system-local",
     autoTts: true,
@@ -65,7 +65,7 @@ const VOICE_PRESETS: readonly VoicePreset[] = [
   {
     id: "openai",
     labelKey: "voice.preset.openai",
-    shortLabel: "OpenAI 兼容",
+    shortLabelKey: "voice.presetShortOpenAi",
     stt: "openai-compatible",
     tts: "openai-compatible",
     autoTts: true,
@@ -73,7 +73,7 @@ const VOICE_PRESETS: readonly VoicePreset[] = [
   {
     id: "stub",
     labelKey: "voice.preset.stub",
-    shortLabel: "离线演示测试桩",
+    shortLabelKey: "voice.presetShortStub",
     stt: "deterministic-local",
     tts: "deterministic-local",
     autoTts: true,
@@ -81,26 +81,28 @@ const VOICE_PRESETS: readonly VoicePreset[] = [
 ];
 
 const QUICK_VOICES = [
+  "auto",
   "zh-CN-XiaoxiaoNeural",
   "zh-CN-YunxiNeural",
+  "en-US-AriaNeural",
   "en-US-JennyNeural",
   "ja-JP-NanamiNeural",
 ] as const;
 
-const STT_ENGINE_OPTIONS = [
-  { value: "faster-whisper", label: "faster-whisper（本地开源）" },
-  { value: "openai-compatible", label: "openai-compatible（OpenAI 兼容容器）" },
-  { value: "http-legacy", label: "http-legacy（自定义 HTTP 接口）" },
-  { value: "deterministic-local", label: "deterministic-local（离线演示桩）" },
-];
+const STT_ENGINE_KEYS = [
+  { value: "faster-whisper", labelKey: "voice.sttOptWhisper" },
+  { value: "openai-compatible", labelKey: "voice.sttOptOpenAi" },
+  { value: "http-legacy", labelKey: "voice.sttOptHttp" },
+  { value: "deterministic-local", labelKey: "voice.sttOptStub" },
+] as const;
 
-const TTS_ENGINE_OPTIONS = [
-  { value: "edge-tts", label: "edge-tts（微软神经音色免密钥）" },
-  { value: "system-local", label: "system-local（本机纯离线 / Piper）" },
-  { value: "openai-compatible", label: "openai-compatible（OpenAI 兼容容器）" },
-  { value: "http-legacy", label: "http-legacy（自定义 HTTP 接口）" },
-  { value: "deterministic-local", label: "deterministic-local（离线演示桩）" },
-];
+const TTS_ENGINE_KEYS = [
+  { value: "edge-tts", labelKey: "voice.ttsOptEdge" },
+  { value: "system-local", labelKey: "voice.ttsOptLocal" },
+  { value: "openai-compatible", labelKey: "voice.ttsOptOpenAi" },
+  { value: "http-legacy", labelKey: "voice.ttsOptHttp" },
+  { value: "deterministic-local", labelKey: "voice.ttsOptStub" },
+] as const;
 
 const WHISPER_MODEL_OPTIONS = [
   { value: "tiny", label: "tiny" },
@@ -122,12 +124,12 @@ const WHISPER_COMPUTE_OPTIONS = [
   { value: "float32", label: "float32" },
 ];
 
-const STT_LANG_OPTIONS = [
-  { value: "zh", label: "zh（简体中文）" },
-  { value: "en", label: "en（English）" },
-  { value: "ja", label: "ja（日本語）" },
-  { value: "auto", label: "auto（自动检测）" },
-];
+const STT_LANG_KEYS = [
+  { value: "auto", labelKey: "voice.langOptAuto" },
+  { value: "zh", labelKey: "voice.langOptZh" },
+  { value: "en", labelKey: "voice.langOptEn" },
+  { value: "ja", labelKey: "voice.langOptJa" },
+] as const;
 
 interface ExtendedTestTtsResponse extends TestTtsResponse {
   device_delivery?: {
@@ -145,7 +147,7 @@ export function VoicePage() {
   const [whisperModel, setWhisperModel] = useState("small");
   const [whisperDevice, setWhisperDevice] = useState("auto");
   const [whisperCompute, setWhisperCompute] = useState("int8");
-  const [sttLanguage, setSttLanguage] = useState("zh");
+  const [sttLanguage, setSttLanguage] = useState("auto");
   const [sttApiBase, setSttApiBase] = useState("");
   const [sttModel, setSttModel] = useState("whisper-1");
   const [sttApiKey, setSttApiKey] = useState("");
@@ -154,7 +156,7 @@ export function VoicePage() {
 
   // TTS 配置态
   const [ttsEngine, setTtsEngine] = useState("edge-tts");
-  const [ttsVoice, setTtsVoice] = useState("zh-CN-XiaoxiaoNeural");
+  const [ttsVoice, setTtsVoice] = useState("auto");
   const [piperModelPath, setPiperModelPath] = useState("");
   const [ttsApiBase, setTtsApiBase] = useState("");
   const [ttsModel, setTtsModel] = useState("tts-1");
@@ -190,13 +192,13 @@ export function VoicePage() {
     setWhisperModel(media.whisper_model || "small");
     setWhisperDevice(media.whisper_device || "auto");
     setWhisperCompute(media.whisper_compute_type || "int8");
-    setSttLanguage(media.stt_language || "zh");
+    setSttLanguage(media.stt_language || "auto");
     setSttApiBase(media.stt_api_base || "");
     setSttModel(media.stt_model || "whisper-1");
     setSttLegacyUrl(media.stt_url || "");
 
     setTtsEngine(media.tts_engine || "edge-tts");
-    setTtsVoice(media.tts_voice || media.voice || "zh-CN-XiaoxiaoNeural");
+    setTtsVoice(media.tts_voice || media.voice || "auto");
     setPiperModelPath(media.piper_model_path || "");
     setTtsApiBase(media.tts_api_base || "");
     setTtsModel(media.tts_model || "tts-1");
@@ -217,9 +219,17 @@ export function VoicePage() {
     }
   }, [media]);
 
-  // 默认填入本地化试听文案
+  const lastDefaultSampleRef = useRef("");
+
+  // 默认填入本地化试听文案；若用户未手动改动，切语言时自动跟随新语种刷新
   useEffect(() => {
-    setTestText((prev) => prev || t("wizard.ttsTextDefault"));
+    const nextDefault = t("wizard.ttsTextDefault");
+    setTestText((prev) => {
+      const prevDefault = lastDefaultSampleRef.current;
+      lastDefaultSampleRef.current = nextDefault;
+      if (!prev || prev === prevDefault) return nextDefault;
+      return prev;
+    });
   }, [t]);
 
   // 在线硬件列表变化时自动同步默认选中节点
@@ -244,12 +254,26 @@ export function VoicePage() {
     };
   }, []);
 
+  const sttEngineOptions = useMemo(
+    () => STT_ENGINE_KEYS.map((item) => ({ value: item.value, label: t(item.labelKey) })),
+    [t],
+  );
+
+  const ttsEngineOptions = useMemo(
+    () => TTS_ENGINE_KEYS.map((item) => ({ value: item.value, label: t(item.labelKey) })),
+    [t],
+  );
+
   const sttLangOptions = useMemo(() => {
-    if (!sttLanguage || STT_LANG_OPTIONS.some((o) => o.value === sttLanguage)) {
-      return STT_LANG_OPTIONS;
+    const base = STT_LANG_KEYS.map((item) => ({
+      value: item.value,
+      label: t(item.labelKey),
+    }));
+    if (!sttLanguage || base.some((o) => o.value === sttLanguage)) {
+      return base;
     }
-    return [...STT_LANG_OPTIONS, { value: sttLanguage, label: sttLanguage }];
-  }, [sttLanguage]);
+    return [...base, { value: sttLanguage, label: sttLanguage }];
+  }, [sttLanguage, t]);
 
   const deviceOptions = useMemo(
     () =>
@@ -286,12 +310,12 @@ export function VoicePage() {
       },
       {
         id: "system-local",
-        name: "本机离线合成",
+        name: t("voice.localTtsName"),
         detail: localBackend || "system-local",
         ready: Boolean(caps?.system_tts_available ?? localBackend),
       },
     ];
-  }, [media]);
+  }, [media, t]);
 
   const applyPreset = (preset: VoicePreset) => {
     setSttEngine(preset.stt);
@@ -316,7 +340,7 @@ export function VoicePage() {
       whisper_model: whisperModel,
       whisper_device: whisperDevice,
       whisper_compute_type: whisperCompute,
-      stt_language: sttLanguage.trim() || "zh",
+      stt_language: sttLanguage.trim() || "auto",
       stt_api_base: sttApiBase.trim(),
       stt_model: sttModel.trim() || "whisper-1",
       stt_url: sttEngine === "http-legacy" ? sttLegacyUrl.trim() : "",
@@ -452,7 +476,7 @@ export function VoicePage() {
         <SurfacePanel className="flex flex-col justify-between">
           <SectionHeading
             title={t("voice.presetsTitle")}
-            description="一键回填常用 STT 与 TTS 组合，点击右上角保存即可热生效。"
+            description={t("voice.presetsDesc")}
           />
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             {VOICE_PRESETS.map((preset) => {
@@ -473,7 +497,7 @@ export function VoicePage() {
                   iconPosition="start"
                   onClick={() => applyPreset(preset)}
                 >
-                  <span>{preset.shortLabel}</span>
+                  <span>{t(preset.shortLabelKey)}</span>
                 </GlassButton>
               );
             })}
@@ -483,7 +507,7 @@ export function VoicePage() {
         <SurfacePanel>
           <SectionHeading
             title={t("voice.capsTitle")}
-            description="实时检测当前中枢宿主机本地语音依赖与离线引擎状态。"
+            description={t("voice.capsDesc")}
           />
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             {capabilities.map((cap) => (
@@ -530,7 +554,7 @@ export function VoicePage() {
               className="w-full"
               value={sttEngine}
               onValueChange={(next) => setSttEngine(next ?? "faster-whisper")}
-              options={STT_ENGINE_OPTIONS}
+              options={sttEngineOptions}
             />
 
             {sttEngine === "faster-whisper" ? (
@@ -743,7 +767,7 @@ export function VoicePage() {
 
             {sttEngine === "deterministic-local" ? (
               <div className="rounded-2xl border border-slate-900/[0.07] bg-white/45 px-4 py-3.5 text-sm text-slate-600 dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-slate-400">
-                当前使用离线确定性演示识别桩，无需配置模型路径或外部密钥。
+                {t("voice.stubSttNote")}
               </div>
             ) : null}
           </div>
@@ -764,7 +788,7 @@ export function VoicePage() {
               className="w-full"
               value={ttsEngine}
               onValueChange={(next) => setTtsEngine(next ?? "edge-tts")}
-              options={TTS_ENGINE_OPTIONS}
+              options={ttsEngineOptions}
             />
 
             {/* 音色输入与常用音色快捷填入 */}
@@ -1012,7 +1036,7 @@ export function VoicePage() {
         <div className="mt-6 border-t border-slate-900/[0.07] pt-3 dark:border-white/[0.08]">
           <SettingRow
             label={t("voice.autoTtsLabel")}
-            description="开启后，智能体产生的文字答复会自动经 TTS 合成并推送至对应硬件播报。"
+            description={t("voice.autoTtsDesc")}
           >
             <Switch
               checked={autoTts}
@@ -1127,7 +1151,7 @@ export function VoicePage() {
 
           {!audioBlobUrl && lastBase64Audio ? (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-900/[0.08] bg-white/60 px-4 py-3 dark:border-white/[0.08] dark:bg-white/[0.03]">
-              <StatusDotLabel tone="ok" label="已收到语音音频并在浏览器中播放" />
+              <StatusDotLabel tone="ok" label={t("voice.browserAudioPlayed")} />
               <GlassButton
                 size="sm"
                 material="tinted"
@@ -1138,7 +1162,7 @@ export function VoicePage() {
                   playAudioBase64(lastBase64Audio.data, lastBase64Audio.mimeType)
                 }
               >
-                重播试听音频
+                {t("voice.replayAudioBtn")}
               </GlassButton>
             </div>
           ) : null}

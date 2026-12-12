@@ -376,17 +376,17 @@ export function BotsPage() {
       const ok = Boolean(res.ok);
       const text = ok
         ? res.reply_text
-          ? `回复：「${res.reply_text.slice(0, 60)}」`
-          : res.detail || "已打招呼并播报"
-        : res.detail || "打招呼失败";
+          ? t("bots.greetReply", { text: res.reply_text.slice(0, 60) })
+          : res.detail || t("bots.greetDone")
+        : res.detail || t("bots.greetFailed");
       setTestFeedback((prev) => ({ ...prev, [bot.bot_id]: { ok, text } }));
       if (ok) {
         if (res.tts?.audio_base64) {
           playAudioBase64(res.tts.audio_base64, res.tts.mime_type || "audio/wav");
         }
-        toast.success(`${bot.display_name}：${text}`);
+        toast.success(`${bot.display_name}: ${text}`);
       } else {
-        toast.error(`${bot.display_name}：${text}`);
+        toast.error(`${bot.display_name}: ${text}`);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -517,7 +517,7 @@ export function BotsPage() {
                         </h3>
                         {bot.is_default ? (
                           <span className="shrink-0 rounded-full bg-sky-500/14 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700 dark:bg-sky-400/20 dark:text-sky-300">
-                            主力
+                            {t("bots.primaryBadge")}
                           </span>
                         ) : null}
                       </div>
@@ -546,7 +546,7 @@ export function BotsPage() {
                   </div>
 
                   <p className="line-clamp-2 min-h-[40px] text-[13px] leading-relaxed text-slate-600 dark:text-slate-300">
-                    {bot.description || "开源多端 Bot 适配器"}
+                    {bot.description || t("bots.defaultDesc")}
                   </p>
 
                   <div className="flex items-center justify-between gap-2 pt-0.5">
@@ -557,7 +557,7 @@ export function BotsPage() {
                           ? t("common.disabled")
                           : bot.health?.ok
                             ? t("bots.testOkSimple")
-                            : bot.health?.detail || "待配置"
+                            : bot.health?.detail || t("bots.pendingConfig")
                       }
                     />
                   </div>
@@ -586,7 +586,7 @@ export function BotsPage() {
                     iconPosition="start"
                     onClick={() => openBotEditor(bot)}
                   >
-                    配置
+                    {t("bots.configBtn")}
                   </GlassButton>
 
                   <div className="flex items-center gap-2">
@@ -600,7 +600,7 @@ export function BotsPage() {
                         iconPosition="start"
                         onClick={() => void handleGreetBot(bot)}
                       >
-                        {greetingBotId === bot.bot_id ? "播报中..." : "打招呼"}
+                        {greetingBotId === bot.bot_id ? t("bots.greetingBtn") : t("bots.greetBtn")}
                       </GlassButton>
                     ) : null}
                     <GlassButton
@@ -612,7 +612,7 @@ export function BotsPage() {
                       iconPosition="start"
                       onClick={() => void handleTestBot(bot)}
                     >
-                      {testingBotId === bot.bot_id ? t("bots.testing") : "测试"}
+                      {testingBotId === bot.bot_id ? t("bots.testing") : t("bots.testShortBtn")}
                     </GlassButton>
                     {bot.is_custom ? (
                       <GlassButton
@@ -772,7 +772,7 @@ export function BotsPage() {
                 />
                 {editingBot.auto_endpoints?.mcp_channel_url ? (
                   <CopyableBlock
-                    label="双向 MCP 语音信箱地址（含反向监听工具）"
+                    label={t("bots.mcpInboxUrlLabel")}
                     value={editingBot.auto_endpoints.mcp_channel_url}
                     copyTextLabel={t("common.copy")}
                     copiedLabel={t("common.copied")}
@@ -847,8 +847,8 @@ export function BotsPage() {
                   >
                     <HugeiconsIcon icon={Wrench01Icon} className="size-4" />
                     <span>
-                      {t("bots.advancedSection", { count: advancedCount })}
-                      {showAdvanced ? "（收起）" : "（展开）"}
+                      {t("bots.advancedSection", { count: advancedCount })} (
+                      {showAdvanced ? t("common.collapse") : t("common.expand")})
                     </span>
                   </button>
                   {showAdvanced ? (

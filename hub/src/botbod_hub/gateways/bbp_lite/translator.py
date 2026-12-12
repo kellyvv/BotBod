@@ -35,6 +35,7 @@ from botbod_hub.gateways.bbp_lite.models import (
     build_bbp_error_frame,
     validate_bbp_envelope,
 )
+from botbod_hub.i18n import get_default_lang, normalize_lang, t
 from botbod_hub.media.bbp_audio import encode_bbp_audio_frame, parse_bbp_audio_frame
 from botbod_hub.media.codecs.wav import pack_pcm16_to_wav
 from botbod_hub.media.errors import (
@@ -63,10 +64,10 @@ _UUID4_RE = re.compile(
 )
 _SUPPORTED_BBP_RATES = (8000, 16000, 24000, 48000)
 _DOWNLINK_PACING_ENV = "BOTBOD_BBP_DOWNLINK_PACING_MS"
-_DEFAULT_DOWNLINK_PACING_MS = 36.0
-_DOWNLINK_PREBUFFER_CHUNKS = 6
-_DOWNLINK_MIN_PACED_CHUNKS = 8
-_DOWNLINK_MIN_PACED_DURATION_MS = 400.0
+_DEFAULT_DOWNLINK_PACING_MS = 12.0
+_DOWNLINK_PREBUFFER_CHUNKS = 16
+_DOWNLINK_MIN_PACED_CHUNKS = 18
+_DOWNLINK_MIN_PACED_DURATION_MS = 1000.0
 _MAX_TRACKED_CUE_STREAMS = 128
 
 
@@ -138,11 +139,17 @@ class _PendingTurnBuffer:
         sample_rate_hz: int,
         channels: int,
         offline_replay: bool = False,
+        lang: str | None = None,
     ) -> None:
         if self.audio_total_bytes + len(payload) > MAX_VOICE_BYTES:
             raise BbpProtocolError(
                 "PAYLOAD_TOO_LARGE",
-                f"回合 {self.turn_id} 累计音频超出 {MAX_VOICE_BYTES} 字节上限",
+                t(
+                    "device.error.turn_audio_too_large",
+                    lang=lang,
+                    turn_id=self.turn_id,
+                    max_bytes=MAX_VOICE_BYTES,
+                ),
                 turn_id=self.turn_id,
             )
         self.audio_chunks.append(
@@ -360,6 +367,7 @@ class BbpLiteTranslator:
         self._http_base_url = http_base_url
 
         self.node_id: str | None = None
+        self._device_lang: str = get_default_lang()
         self._preferred_codec: Literal["opus", "lc3", "pcm16le"] = "pcm16le"
         self._preferred_rate_hz: Literal[8000, 16000, 24000, 48000] = 16000
         self._preferred_frame_ms: Literal[10, 20, 40, 60] = 20
@@ -500,7 +508,7 @@ class BbpLiteTranslator:
             else None
         )
         try:
-            env = validate_bbp_envelope(raw_obj)
+            env = validate_bbp_envelope(raw_obj, lang=self._device_lang)
         except BbpProtocolError as exc:
             await self._send_error(exc.code, exc.message, ref_id=ref_id, turn_id=exc.turn_id)
             return
@@ -515,7 +523,7 @@ class BbpLiteTranslator:
         if self.node_id is None:
             await self._send_error(
                 "DEVICE_NOT_REGISTERED",
-                "设备尚未发送 device.manifest 完成注册，拒绝执行控制原语",
+                t("device.error.not_registered_control", lang=self._device_lang),
                 ref_id=ref_id,
             )
             return
@@ -551,7 +559,11 @@ class BbpLiteTranslator:
         else:
             await self._send_error(
                 "UNSUPPORTED_PRIMITIVE",
-                f"服务端不接收上行原语类型: {msg_type}",
+                t(
+                    "device.error.unsupported_primitive",
+                    lang=self._device_lang,
+                    msg_type=msg_type,
+                ),
                 ref_id=ref_id,
             )
 
@@ -560,14 +572,14 @@ class BbpLiteTranslator:
         if self.node_id is None:
             await self._send_error(
                 "DEVICE_NOT_REGISTERED",
-                "设备尚未发送 device.manifest 完成注册，拒收二进制音频帧",
+                t("device.error.not_registered_audio", lang=self._device_lang),
             )
             return
 
         if not raw_bytes:
             await self._send_error(
                 "INVALID_AUDIO_FRAME",
-                "禁止发送 0 字节空二进制音频帧",
+                t("device.error.empty_audio_frame", lang=self._device_lang),
             )
             return
 
@@ -580,7 +592,7 @@ class BbpLiteTranslator:
         if frame.header.payload_len == 0 and not frame.header.flags.end_of_stream:
             await self._send_error(
                 "INVALID_AUDIO_FRAME",
-                "非流尾二进制音频帧载荷长度必须大于 0",
+                t("device.error.empty_non_final_audio", lang=self._device_lang),
             )
             return
 
@@ -601,7 +613,7 @@ class BbpLiteTranslator:
                 return
             await self._send_error(
                 "INVALID_STATE_TRANSITION",
-                "当前无活跃回合，拒收二进制音频帧",
+                t("device.error.no_active_turn_audio", lang=self._device_lang),
             )
             return
 
@@ -619,6 +631,7 @@ class BbpLiteTranslator:
                 sample_rate_hz=frame.header.sample_rate_hz,
                 channels=frame.header.channels,
                 offline_replay=frame.header.flags.offline_replay,
+                lang=self._device_lang,
             )
         except BbpProtocolError as exc:
             await self._send_error(exc.code, exc.message, turn_id=turn_buf.turn_id)
@@ -634,14 +647,24 @@ class BbpLiteTranslator:
         if self._auth_device_id and manifest_node_id != self._auth_device_id:
             await self._send_error(
                 "DEVICE_ID_MISMATCH",
-                f"设备声明标识 {manifest_node_id} 与握手请求头 {self._auth_device_id} 不匹配",
+                t(
+                    "device.error.device_id_mismatch",
+                    lang=self._device_lang,
+                    manifest_node_id=manifest_node_id,
+                    auth_device_id=self._auth_device_id,
+                ),
                 ref_id=ref_id,
             )
             return
         if self.node_id is not None and manifest_node_id != self.node_id:
             await self._send_error(
                 "DEVICE_ID_MISMATCH",
-                f"同会话禁止从 {self.node_id} 切换注册为 {manifest_node_id}",
+                t(
+                    "device.error.session_node_switch_forbidden",
+                    lang=self._device_lang,
+                    current_node_id=self.node_id,
+                    manifest_node_id=manifest_node_id,
+                ),
                 ref_id=ref_id,
             )
             return
@@ -652,7 +675,11 @@ class BbpLiteTranslator:
                 if existing is not None:
                     await self._send_error(
                         "DEVICE_ID_MISMATCH",
-                        f"未绑定设备身份的会话禁止覆写已注册设备 {manifest_node_id}",
+                        t(
+                            "device.error.unbound_overwrite_forbidden",
+                            lang=self._device_lang,
+                            manifest_node_id=manifest_node_id,
+                        ),
                         ref_id=ref_id,
                     )
                     return
@@ -668,6 +695,25 @@ class BbpLiteTranslator:
             return
 
         self.node_id = record.node_id
+        raw_manifest_lang = (
+            payload.get("lang")
+            or payload.get("locale")
+            or (
+                payload.get("metadata").get("lang")
+                if isinstance(payload.get("metadata"), Mapping)
+                else None
+            )
+            or (
+                payload.get("capabilities").get("lang")
+                if isinstance(payload.get("capabilities"), Mapping)
+                else None
+            )
+        )
+        if isinstance(raw_manifest_lang, str) and raw_manifest_lang.strip():
+            self._device_lang = normalize_lang(raw_manifest_lang)
+            set_lang_fn = getattr(self._core, "set_node_lang", None)
+            if callable(set_lang_fn):
+                set_lang_fn(record.node_id, self._device_lang)
         if reg_input.audio is not None:
             if reg_input.audio.codecs:
                 first_codec = str(reg_input.audio.codecs[0]).lower()
@@ -768,7 +814,11 @@ class BbpLiteTranslator:
         if turn_buf is None:
             await self._send_error(
                 "INVALID_STATE_TRANSITION",
-                f"回合 {turn_id} 未开启，拒收 turn.audio",
+                t(
+                    "device.error.turn_audio_not_started",
+                    lang=self._device_lang,
+                    turn_id=turn_id,
+                ),
                 ref_id=ref_id,
                 turn_id=turn_id,
             )
@@ -782,7 +832,7 @@ class BbpLiteTranslator:
         except (binascii.Error, ValueError):
             await self._send_error(
                 "INVALID_AUDIO_PAYLOAD",
-                "turn.audio 中的 Base64 音频数据解码失败",
+                t("device.error.audio_base64_invalid", lang=self._device_lang),
                 ref_id=ref_id,
                 turn_id=turn_id,
             )
@@ -790,7 +840,7 @@ class BbpLiteTranslator:
         if not raw_audio:
             await self._send_error(
                 "INVALID_AUDIO_PAYLOAD",
-                "turn.audio 解码后音频为空",
+                t("device.error.audio_empty", lang=self._device_lang),
                 ref_id=ref_id,
                 turn_id=turn_id,
             )
@@ -813,7 +863,7 @@ class BbpLiteTranslator:
         if turn_buf is None:
             await self._send_error(
                 "INVALID_STATE_TRANSITION",
-                f"回合 {turn_id} 未开启，拒收 turn.text",
+                t("device.error.turn_not_open", lang=self._device_lang, turn_id=turn_id),
                 ref_id=ref_id,
                 turn_id=turn_id,
             )
@@ -897,7 +947,7 @@ class BbpLiteTranslator:
             else:
                 await self._send_error(
                     "INVALID_STATE_TRANSITION",
-                    f"设备处于 idle 态，拒绝孤立 turn.end ({turn_id})",
+                    t("device.error.orphan_turn_end", lang=self._device_lang, turn_id=turn_id),
                     ref_id=ref_id,
                     turn_id=turn_id,
                 )
@@ -926,15 +976,16 @@ class BbpLiteTranslator:
         if modality == TurnModality.TEXT and merged_text is None:
             if turn_buf.received_text_frame:
                 # 客户端显式发送了纯空白 turn.text，属于非法文本回合，禁止按空语音取消吞掉
+                blank_msg = t("device.error.blank_text_turn", lang=self._device_lang)
                 self._core.state_machine.fail_and_recover(
                     self.node_id,
                     turn_buf.bot_id,
-                    error_message="文本回合内容不能为空白",
+                    error_message=blank_msg,
                     turn_id=turn_id,
                 )
                 await self._send_error(
                     "INVALID_TURN_CONTEXT",
-                    "文本回合内容不能为空白",
+                    blank_msg,
                     ref_id=ref_id,
                     turn_id=turn_id,
                 )
@@ -1057,7 +1108,7 @@ class BbpLiteTranslator:
         if direction != "request":
             await self._send_error(
                 "INVALID_ENVELOPE",
-                "设备上行 bot.switch 的 direction 必须为 request",
+                t("device.error.bot_switch_direction_invalid", lang=self._device_lang),
                 ref_id=ref_id,
             )
             return
@@ -1081,6 +1132,12 @@ class BbpLiteTranslator:
 
     async def _handle_ui_state(self, payload: Mapping[str, Any]) -> None:
         assert self.node_id is not None
+        raw_state_lang = payload.get("lang") or payload.get("locale")
+        if isinstance(raw_state_lang, str) and raw_state_lang.strip():
+            self._device_lang = normalize_lang(raw_state_lang)
+            set_lang_fn = getattr(self._core, "set_node_lang", None)
+            if callable(set_lang_fn):
+                set_lang_fn(self.node_id, self._device_lang)
         ledger = getattr(self._core, "ledger", None)
         if ledger is not None:
             append_fn = getattr(ledger, "aappend", None) or getattr(ledger, "append", None)
@@ -1378,7 +1435,10 @@ class BbpLiteTranslator:
                 return
             err_code = str(payload.get("code") or "ADAPTER_ERROR")
             err_msg = sanitize_core_text(
-                str(payload.get("message") or "上游智能体处理异常"),
+                str(
+                    payload.get("message")
+                    or t("device.fallback.adapter_error", lang=self._device_lang)
+                ),
                 max_chars=512,
                 fallback=err_code,
             )
@@ -1404,7 +1464,8 @@ class BbpLiteTranslator:
                     if isinstance(item, Mapping):
                         aid = str(item.get("action_id") or "").strip()[:64]
                         lbl = _clip_utf8_text(
-                            str(item.get("label") or "").strip() or "确认",
+                            str(item.get("label") or "").strip()
+                            or t("device.fallback.confirm_label", lang=self._device_lang),
                             MAX_LABEL_OR_OPTION_UTF8_BYTES,
                         )
                         if aid:
@@ -1416,7 +1477,10 @@ class BbpLiteTranslator:
             ttl = max(5, min(3600, ttl))
             card_payload: dict[str, Any] = {
                 "card_id": str(payload.get("card_id") or f"card-{uuid.uuid4().hex[:10]}")[:64],
-                "title": str(payload.get("title") or "通知")[:128],
+                "title": str(
+                    payload.get("title")
+                    or t("device.fallback.notice_title", lang=self._device_lang)
+                )[:128],
                 "body": str(payload.get("body") or " ")[:2048],
                 "urgency": urgency,
                 "ttl_seconds": ttl,
@@ -1456,8 +1520,14 @@ class BbpLiteTranslator:
                 "nonce_token": nonce_token[:128],
                 "bot_id": bot_id,
                 "action": str(payload.get("action") or "confirm")[:128],
-                "title": str(payload.get("title") or "物理操作确认")[:96],
-                "summary": str(payload.get("summary") or "请确认是否放行当前操作")[:512],
+                "title": str(
+                    payload.get("title")
+                    or t("device.fallback.approval_title", lang=self._device_lang)
+                )[:96],
+                "summary": str(
+                    payload.get("summary")
+                    or t("device.fallback.approval_summary", lang=self._device_lang)
+                )[:512],
                 "risk_level": risk,
                 "ttl_seconds": ttl_sec,
                 "expires_at_ms": max(0, expires_at_ms),
@@ -1806,7 +1876,7 @@ class BbpLiteTranslator:
         if payload.get("direction") != "request":
             await self._send_error(
                 "INVALID_ENVELOPE",
-                "bot.list 上行方向必须为 request",
+                t("device.error.bot_list_direction_invalid", lang=self._device_lang),
                 ref_id=ref_id,
             )
             return
@@ -1851,6 +1921,12 @@ class BbpLiteTranslator:
         """处理物理圆屏上行的全身衣橱交互事件（目录同步请求、点击选套装、开关自动穿搭与变身完成回执）。"""
         del ref_id
         assert self.node_id is not None
+        raw_wd_lang = payload.get("lang") or payload.get("locale")
+        if isinstance(raw_wd_lang, str) and raw_wd_lang.strip():
+            self._device_lang = normalize_lang(raw_wd_lang)
+            set_lang_fn = getattr(self._core, "set_node_lang", None)
+            if callable(set_lang_fn):
+                set_lang_fn(self.node_id, self._device_lang)
         handler = getattr(self._core, "handle_device_wardrobe_event", None)
         if callable(handler):
             await handler(self.node_id, payload, base_url=self._http_base_url)

@@ -22,6 +22,7 @@ from botbod_hub.core.models import (
     TaskDoneFinalState,
     TurnContext,
 )
+from botbod_hub.i18n import t
 from botbod_hub.security.redaction import mask_secrets
 
 _MAX_TRACKED_TASKS = 1024
@@ -35,38 +36,40 @@ def is_loopback_url(url: str) -> bool:
     return host in {"127.0.0.1", "localhost", "::1"} or host.startswith("127.")
 
 
-def validate_http_url(url: str, *, field_name: str = "base_url") -> str:
+def validate_http_url(url: str, *, field_name: str = "base_url", lang: str | None = None) -> str:
     """校验 HTTP/HTTPS 地址合法性并拒绝内嵌账号凭据或控制字符。"""
     cleaned = (url or "").strip().rstrip("/")
     if not cleaned:
         raise AdapterError(
             AdapterErrorCode.PROTOCOL_ERROR,
-            f"缺少必填地址字段 {field_name}",
+            t("northbridge.driver_err.missing_url_field", lang=lang, field_name=field_name),
             retryable=False,
         )
     if any(ch in cleaned for ch in ("\r", "\n", "\t", " ")):
         raise AdapterError(
             AdapterErrorCode.PROTOCOL_ERROR,
-            f"{field_name} 包含非法空白或控制字符",
+            t("northbridge.driver_err.invalid_url_whitespace", lang=lang, field_name=field_name),
             retryable=False,
         )
     parsed = urlsplit(cleaned)
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         raise AdapterError(
             AdapterErrorCode.PROTOCOL_ERROR,
-            f"{field_name} 必须为合法 http:// 或 https:// 地址",
+            t("northbridge.driver_err.invalid_url_scheme", lang=lang, field_name=field_name),
             retryable=False,
         )
     if parsed.username or parsed.password:
         raise AdapterError(
             AdapterErrorCode.PROTOCOL_ERROR,
-            f"{field_name} 禁止内嵌明文账号密码",
+            t("northbridge.driver_err.url_embedded_creds", lang=lang, field_name=field_name),
             retryable=False,
         )
     return cleaned
 
 
-def validate_turn_context(turn_ctx: TurnContext | Mapping[str, Any]) -> TurnContext:
+def validate_turn_context(
+    turn_ctx: TurnContext | Mapping[str, Any], *, lang: str | None = None
+) -> TurnContext:
     """将输入归一化为标准 TurnContext 模型，非法时抛出 INVALID_TURN_CONTEXT。"""
     if isinstance(turn_ctx, TurnContext):
         return turn_ctx
@@ -75,7 +78,7 @@ def validate_turn_context(turn_ctx: TurnContext | Mapping[str, Any]) -> TurnCont
     except Exception as exc:  # noqa: BLE001
         raise AdapterError(
             AdapterErrorCode.INVALID_TURN_CONTEXT,
-            f"对话轮次上下文非法: {exc}",
+            t("northbridge.driver_err.invalid_turn_context", lang=lang, error=exc),
             retryable=False,
             cause=exc,
         ) from exc
@@ -178,7 +181,7 @@ class NorthbridgeDriverBase:
             if entry is None:
                 raise AdapterError(
                     AdapterErrorCode.TASK_NOT_FOUND,
-                    f"未找到任务: {task_id}",
+                    t("northbridge.driver_err.task_not_found", task_id=task_id),
                     retryable=False,
                 )
             if entry.get("status") in _TERMINAL_STATES:
@@ -202,7 +205,7 @@ class NorthbridgeDriverBase:
                 bot_id=self.bot_id,
                 session_id=session_id,
                 final_state=TaskDoneFinalState.CANCELLED,
-                summary_text="任务已取消",
+                summary_text=t("northbridge.driver_err.task_cancelled"),
                 task_id=task_id,
                 node_id=node_id or None,
             )
@@ -228,7 +231,7 @@ class NorthbridgeDriverBase:
         if aid != approval_id:
             raise AdapterError(
                 AdapterErrorCode.PROTOCOL_ERROR,
-                "approval_id 不一致",
+                t("northbridge.driver_err.approval_id_mismatch"),
                 retryable=False,
             )
         return ApprovalAck(accepted=True, approval_id=approval_id)
@@ -237,7 +240,7 @@ class NorthbridgeDriverBase:
         del session
         raise AdapterError(
             AdapterErrorCode.UNSUPPORTED_CAPABILITY,
-            f"北桥驱动 {self.bot_id} 不提供原生实时双工语音流接口",
+            t("northbridge.driver_err.no_voice_stream", bot_id=self.bot_id),
             retryable=False,
         )
 

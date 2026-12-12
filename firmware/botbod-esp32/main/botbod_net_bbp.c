@@ -8,6 +8,7 @@
 #include "board_hal.h"
 #include "botbod_app_shared.h"
 #include "botbod_core.h"
+#include "botbod_i18n.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -50,7 +51,7 @@ static const char *TAG = "botbod.net.bbp";
 
 #define WIFI_CONNECTED_BIT              BIT0
 #define BOTBOD_WS_CLIENT_BUF_SIZE       8192
-#define BOTBOD_WS_CLIENT_TASK_STACK     6144
+#define BOTBOD_WS_CLIENT_TASK_STACK     10240 /* TLS 1.3 + X.509 根证书束校验需 >=10 KB 栈防 WSS 握手溢出 */
 #define BOTBOD_WS_REASM_CAP             32768u
 #define BOTBOD_WS_TX_INLINE_CAP         384u
 #define BOTBOD_WS_SEND_TEXT_TIMEOUT_MS  3000u
@@ -61,9 +62,10 @@ static const char *TAG = "botbod.net.bbp";
 #define BOTBOD_VOICE_TX_BATCH_FRAMES    3u   /* 3x20ms=60ms(1920B>1440B MSS)，击碎 TCP Nagle+Delayed ACK 死锁 */
 #define BOTBOD_VOICE_TX_FRAME_BUF_CAP   4112u
 #define BOTBOD_VOICE_TX_TASK_STACK      5120u
-#define BOTBOD_AUDIO_RX_RING_SAMPLES    65536u /* 128 KB PSRAM = 4.096 秒 @ 16 kHz 单声道防抖播放缓冲 */
-#define BOTBOD_AUDIO_RX_PREBUF_SAMPLES  2560u  /* 160 ms 预缓冲水线，彻底消除 Wi-Fi 抖动导致的断音卡顿 */
-#define BOTBOD_AUDIO_RX_CHUNK_SAMPLES   320u   /* 20 ms 稳态颗粒喂入 I2S 硬件 */
+#define BOTBOD_AUDIO_RX_RING_SAMPLES    196608u /* 384 KB PSRAM = 12.288 秒 @ 16 kHz 单声道跨洋公网防抖大水池 */
+#define BOTBOD_AUDIO_RX_PREBUF_SAMPLES  8960u   /* 560 ms 抗公网/Cloudflare 抖动预缓冲（短句遇 EOS 立即开播） */
+#define BOTBOD_AUDIO_RX_REBUF_SAMPLES   5120u   /* 320 ms 极端抖动欠载后的平滑再蓄水水线 */
+#define BOTBOD_AUDIO_RX_CHUNK_SAMPLES   320u    /* 20 ms 稳态颗粒喂入 I2S 硬件 */
 #define BOTBOD_AUDIO_RX_TASK_STACK      4096u
 
 static EventGroupHandle_t s_wifi_ev = NULL;
@@ -100,7 +102,7 @@ static uint32_t s_turn_counter = 0;
 static uint32_t s_audio_seq = 0;
 static char s_active_turn_id[48] = "";
 static char s_stream_sub_turn_id[64] = "";
-static char s_stream_sub_buf[256] = "";
+static char s_stream_sub_buf[640] = "";
 static uint64_t s_last_tx_err_log_ms = 0ULL;
 
 /* PSRAM 异步语音上行环形队列：把 50Hz 录音采集/物理按键与 TCP 网络发送彻底解耦 */
@@ -482,6 +484,9 @@ static void apply_wifi_impl(const char *ssid, const char *pass) {
         net_copy_cstr((char *)wcfg.sta.password, sizeof(wcfg.sta.password), pass);
     }
     wcfg.sta.threshold.authmode = (pass && pass[0]) ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    /* 多节点 Mesh 环境强制全信道扫描并优先锁定信号最强的主路由，避免粘在 -83 dBm 弱信号副节点 */
+    wcfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    wcfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     esp_wifi_disconnect();
     esp_wifi_set_config(WIFI_IF_STA, &wcfg);
     esp_wifi_connect();
@@ -784,6 +789,7 @@ static bool on_lang_set_impl(const char *lang) {
         return false;
     }
     botbod_ui_menu_sync_settings();
+    botbod_net_report_lang(botbod_i18n_get_bcp47(botbod_i18n_get_lang()));
     return true;
 }
 
@@ -838,16 +844,46 @@ static const botbod_prov_ops_t k_esp32_prov_ops = {
     .on_outfit_id_get = on_outfit_id_get_impl,
 };
 
+void botbod_net_report_lang(const char *bcp47_lang) {
+    const char *lang_code = (bcp47_lang && bcp47_lang[0] != '\0')
+                                ? bcp47_lang
+                                : botbod_i18n_get_bcp47(botbod_i18n_get_lang());
+    ws_detached_tx_t tx = {0};
+    net_tx_lock();
+    if (s_ws && atomic_load(&s_ws_connected) && s_bbp_ctx && s_json_scratch) {
+        uint64_t seq = 0;
+        bbp_client_alloc_seq(s_bbp_ctx, &seq);
+        int n = snprintf(
+            s_json_scratch, 8192u,
+            "{\"version\":\"1.0\",\"type\":\"ui.state\",\"id\":\"lg-%llu\","
+            "\"ts\":%llu,\"seq\":%llu,"
+            "\"payload\":{\"widget_id\":\"sys.lang\",\"state\":\"interacted\",\"lang\":\"%s\"}}",
+            (unsigned long long)seq,
+            (unsigned long long)now_ms(),
+            (unsigned long long)seq,
+            lang_code);
+        if (n > 0 && (size_t)n < 8192u) {
+            ws_tx_prepare_text_locked(&tx, s_json_scratch, (size_t)n);
+        }
+    }
+    net_tx_unlock();
+    ws_tx_commit_text(&tx, BOTBOD_WS_SEND_TEXT_TIMEOUT_MS);
+    ESP_LOGI(TAG, "已向中枢同步设备语言: lang=%s", lang_code);
+}
+
 static void send_device_manifest(void) {
     char active_bot_id[BOTBOD_BOT_ID_MAX + 1] = "";
     /* 在发送短锁之外读取 NVS，避免持锁访问 Flash；仅当明确持久化过用户选定 Bot 时才随清单上报 */
     bool has_persisted_bot =
         botbod_net_nvs_get_str("bb_active_bot", active_bot_id, sizeof(active_bot_id)) &&
         active_bot_id[0] != '\0';
+    botbod_lang_t cur_lang = botbod_i18n_get_lang();
+    const char *cur_bcp47 = botbod_i18n_get_bcp47(cur_lang);
+    bool is_en = (cur_lang == BOTBOD_LANG_EN);
 
     ws_detached_tx_t tx = {0};
     net_tx_lock();
-    if (s_tx_env && s_bbp_ctx) {
+    if (s_tx_env && s_bbp_ctx && s_json_scratch) {
         uint64_t seq = 0;
         bbp_client_alloc_seq(s_bbp_ctx, &seq);
         bbp_envelope_init(s_tx_env, BBP_MSG_DEVICE_MANIFEST);
@@ -858,7 +894,8 @@ static void send_device_manifest(void) {
         bbp_device_manifest_t *m = &s_tx_env->payload.device_manifest;
         net_copy_cstr(m->node_id, sizeof(m->node_id), s_node_id);
         net_copy_cstr(m->model_id, sizeof(m->model_id), botbod_board_info()->board_id);
-        net_copy_cstr(m->display_name, sizeof(m->display_name), "BotBod 微雪 1.75C 圆屏终端");
+        net_copy_cstr(m->display_name, sizeof(m->display_name),
+                      is_en ? "BotBod Waveshare 1.75C Round" : "BotBod 微雪 1.75C 圆屏终端");
         net_copy_cstr(m->firmware_version, sizeof(m->firmware_version), s_fw_version);
         if (has_persisted_bot) {
             m->has_active_bot_id = true;
@@ -892,14 +929,34 @@ static void send_device_manifest(void) {
 
         m->has_guide = true;
         net_copy_cstr(m->guide, sizeof(m->guide),
-                      "BotBod 纯自主 ESP32-S3 微雪 1.75C 原生终端（BBP-Lite/1.0）");
+                      is_en ? "BotBod ESP32-S3 Waveshare 1.75C Native Terminal (BBP-Lite/1.0)"
+                            : "BotBod 纯自主 ESP32-S3 微雪 1.75C 原生终端（BBP-Lite/1.0）");
 
-        ws_tx_prepare_envelope_locked(&tx, s_tx_env);
+        /* 先经标准 libbbp_lite 编码，再在 payload 附加标准 BCP-47 lang 字段供中枢同步 */
+        size_t out_len = 0u;
+        if (bbp_envelope_encode(s_tx_env, s_json_scratch, 8192u, &out_len) == BBP_OK) {
+            bool prepared_enriched = false;
+            cJSON *root = cJSON_ParseWithLength(s_json_scratch, out_len);
+            if (root) {
+                cJSON *pl = cJSON_GetObjectItemCaseSensitive(root, "payload");
+                if (cJSON_IsObject(pl)) {
+                    cJSON_AddStringToObject(pl, "lang", cur_bcp47);
+                    if (cJSON_PrintPreallocated(root, s_json_scratch, 8192, false)) {
+                        ws_tx_prepare_text_locked(&tx, s_json_scratch, strlen(s_json_scratch));
+                        prepared_enriched = true;
+                    }
+                }
+                cJSON_Delete(root);
+            }
+            if (!prepared_enriched) {
+                ws_tx_prepare_text_locked(&tx, s_json_scratch, out_len);
+            }
+        }
     }
     net_tx_unlock();
     ws_tx_commit_text(&tx, BOTBOD_WS_SEND_TEXT_TIMEOUT_MS);
-    ESP_LOGI(TAG, "已发送 BBP-Lite/1.0 device.manifest (node=%s, bot=%s)",
-             s_node_id, active_bot_id);
+    ESP_LOGI(TAG, "已发送 BBP-Lite/1.0 device.manifest (node=%s, bot=%s, lang=%s)",
+             s_node_id, active_bot_id, cur_bcp47);
 }
 
 /* 向中枢发送 BBP-Lite/1.0 扩展原语 bot.list 请求，实时同步用户真实启用的智能体清单 */
@@ -933,11 +990,13 @@ static void send_wardrobe_catalog_request(void) {
         int n = snprintf(
             s_json_scratch, 8192u,
             "{\"version\":\"1.0\",\"type\":\"wardrobe.event\",\"id\":\"wc-%llu\","
-            "\"ts\":%llu,\"seq\":%llu,\"payload\":{\"action\":\"catalog_req\",\"outfit_id\":\"%s\"}}",
+            "\"ts\":%llu,\"seq\":%llu,"
+            "\"payload\":{\"action\":\"catalog_req\",\"outfit_id\":\"%s\",\"lang\":\"%s\"}}",
             (unsigned long long)seq,
             (unsigned long long)now_ms(),
             (unsigned long long)seq,
-            botbod_wardrobe_get_outfit_id());
+            botbod_wardrobe_get_outfit_id(),
+            botbod_i18n_get_bcp47(botbod_i18n_get_lang()));
         if (n > 0 && (size_t)n < 8192u) {
             ws_tx_prepare_text_locked(&tx, s_json_scratch, (size_t)n);
         }
@@ -975,6 +1034,7 @@ void botbod_net_notify_outfit_install_done(const char *outfit_id, bool ok,
                 cJSON_AddBoolToObject(pl, "ok", ok);
                 cJSON_AddStringToObject(pl, "pack_id", pack_id ? pack_id : "");
                 cJSON_AddNumberToObject(pl, "elapsed_ms", (double)elapsed_ms);
+                cJSON_AddStringToObject(pl, "lang", botbod_i18n_get_bcp47(botbod_i18n_get_lang()));
                 if (err_msg && err_msg[0]) {
                     cJSON_AddStringToObject(pl, "error", err_msg);
                 }
@@ -999,11 +1059,13 @@ void botbod_net_request_outfit_select(const char *outfit_id) {
         int n = snprintf(
             s_json_scratch, 8192u,
             "{\"version\":\"1.0\",\"type\":\"wardrobe.event\",\"id\":\"ws-%llu\","
-            "\"ts\":%llu,\"seq\":%llu,\"payload\":{\"action\":\"select_outfit\",\"outfit_id\":\"%s\"}}",
+            "\"ts\":%llu,\"seq\":%llu,"
+            "\"payload\":{\"action\":\"select_outfit\",\"outfit_id\":\"%s\",\"lang\":\"%s\"}}",
             (unsigned long long)seq,
             (unsigned long long)now_ms(),
             (unsigned long long)seq,
-            outfit_id);
+            outfit_id,
+            botbod_i18n_get_bcp47(botbod_i18n_get_lang()));
         if (n > 0 && (size_t)n < 8192u) {
             ws_tx_prepare_text_locked(&tx, s_json_scratch, (size_t)n);
         }
@@ -1555,6 +1617,11 @@ static void audio_play_task(void *arg) {
     static int16_t play_buf[BOTBOD_AUDIO_RX_CHUNK_SAMPLES];
     static const int16_t k_silence[BOTBOD_AUDIO_RX_CHUNK_SAMPLES] = {0};
     bool stream_started = false;
+    bool rebuffering = false;
+    uint32_t consec_underruns = 0u;
+    uint32_t stream_played_samples = 0u;
+    uint32_t stream_peak_samples = 0u;
+    uint32_t stream_underruns = 0u;
 
     while (1) {
         size_t avail = 0u;
@@ -1565,6 +1632,9 @@ static void audio_play_task(void *arg) {
             avail = s_arx_count;
             eos = s_arx_eos_seen;
             last_push = s_arx_last_push_ms;
+            if (avail > stream_peak_samples) {
+                stream_peak_samples = (uint32_t)avail;
+            }
             xSemaphoreGive(s_arx_mutex);
         }
 
@@ -1574,13 +1644,17 @@ static void audio_play_task(void *arg) {
                 (void)xSemaphoreTake(s_arx_sem, pdMS_TO_TICKS(80));
                 continue;
             }
-            /* 等待攒满 160 ms 预缓冲水线（或短语音已提前收到流尾 / 超时 220 ms）再开播，彻底消除开头抖动 */
+            /* 等待攒满跨洋公网抗抖动预缓冲水线（560 ms，再蓄水 320 ms；短句收到 EOS 立即开播，单包后超时 750 ms 兜底放行） */
+            size_t target_prebuf = rebuffering ? BOTBOD_AUDIO_RX_REBUF_SAMPLES
+                                               : BOTBOD_AUDIO_RX_PREBUF_SAMPLES;
             uint64_t age_ms = (last_push > 0ULL && now_ms() >= last_push) ? (now_ms() - last_push) : 0ULL;
-            if (avail < BOTBOD_AUDIO_RX_PREBUF_SAMPLES && !eos && age_ms < 220ULL) {
+            if (avail < target_prebuf && !eos && age_ms < 750ULL) {
                 (void)xSemaphoreTake(s_arx_sem, pdMS_TO_TICKS(15));
                 continue;
             }
             stream_started = true;
+            rebuffering = false;
+            consec_underruns = 0u;
             atomic_store_explicit(&s_arx_playing, true, memory_order_release);
             if (!botbod_ui_has_approval() && botbod_app_get_mood() != 4u) {
                 botbod_app_set_mood(3u);
@@ -1591,6 +1665,9 @@ static void audio_play_task(void *arg) {
         bool finished = false;
         if (s_arx_mutex && xSemaphoreTake(s_arx_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
             if (s_arx_count > 0u) {
+                if (s_arx_count > stream_peak_samples) {
+                    stream_peak_samples = (uint32_t)s_arx_count;
+                }
                 take = (s_arx_count < BOTBOD_AUDIO_RX_CHUNK_SAMPLES)
                            ? s_arx_count
                            : BOTBOD_AUDIO_RX_CHUNK_SAMPLES;
@@ -1613,7 +1690,7 @@ static void audio_play_task(void *arg) {
                 eos = s_arx_eos_seen;
                 last_push = s_arx_last_push_ms;
                 uint64_t idle_ms = (last_push > 0ULL && now_ms() >= last_push) ? (now_ms() - last_push) : 0ULL;
-                if (eos || idle_ms >= 1800ULL) {
+                if (eos || idle_ms >= 2400ULL) {
                     s_arx_eos_seen = false;
                     s_arx_last_push_ms = 0ULL;
                     finished = true;
@@ -1623,6 +1700,8 @@ static void audio_play_task(void *arg) {
         }
 
         if (take > 0u) {
+            consec_underruns = 0u;
+            stream_played_samples += (uint32_t)take;
             (void)botbod_board_audio_write(play_buf, BOTBOD_AUDIO_RX_CHUNK_SAMPLES);
             continue;
         }
@@ -1631,7 +1710,16 @@ static void audio_play_task(void *arg) {
             /* 播报完全结束：补写 40 ms 静音冲刷 I2S DMA 尾音，消除收尾咔哒声后再退出说话态 */
             (void)botbod_board_audio_write(k_silence, BOTBOD_AUDIO_RX_CHUNK_SAMPLES);
             (void)botbod_board_audio_write(k_silence, BOTBOD_AUDIO_RX_CHUNK_SAMPLES);
+            ESP_LOGI(TAG, "下行播报结束: played=%lums, peak_buf=%lums, underruns=%lu",
+                     (unsigned long)(stream_played_samples / 16u),
+                     (unsigned long)(stream_peak_samples / 16u),
+                     (unsigned long)stream_underruns);
             stream_started = false;
+            rebuffering = false;
+            consec_underruns = 0u;
+            stream_played_samples = 0u;
+            stream_peak_samples = 0u;
+            stream_underruns = 0u;
             atomic_store_explicit(&s_arx_playing, false, memory_order_release);
             if (!botbod_ui_has_approval() && botbod_app_get_mood() == 3u) {
                 botbod_app_set_mood(0u);
@@ -1639,8 +1727,17 @@ static void audio_play_task(void *arg) {
             continue;
         }
 
-        /* 瞬时欠载：短暂让步 10 ms 等后续 Wi-Fi 分片，若仍为空再补静音帧保持 I2S 时钟平稳 */
+        /* 瞬时欠载：短暂让步 10 ms 等后续分片；若连续欠载 3 次且未见流尾，平滑再蓄水 320 ms 防电报机式卡顿 */
         atomic_fetch_add(&s_arx_underruns, 1u);
+        stream_underruns++;
+        consec_underruns++;
+        if (consec_underruns >= 3u && !eos) {
+            (void)botbod_board_audio_write(k_silence, BOTBOD_AUDIO_RX_CHUNK_SAMPLES);
+            stream_started = false;
+            rebuffering = true;
+            consec_underruns = 0u;
+            continue;
+        }
         if (xSemaphoreTake(s_arx_sem, pdMS_TO_TICKS(10)) != pdTRUE) {
             (void)botbod_board_audio_write(k_silence, BOTBOD_AUDIO_RX_CHUNK_SAMPLES);
         }
@@ -1730,18 +1827,21 @@ static void handle_device_invoke(const bbp_device_invoke_t *inv) {
             if (cJSON_IsNumber(j_mg)) botbod_app_apply_setting_mic_gain((int)j_mg->valuedouble);
             if (cJSON_IsBool(j_dnd)) botbod_app_apply_setting_dnd(cJSON_IsTrue(j_dnd));
             bool settings_ok = true;
+            bool dev_is_en = (botbod_i18n_get_lang() == BOTBOD_LANG_EN);
             if (cJSON_IsString(j_av) && j_av->valuestring) {
                 if (!botbod_app_apply_setting_avatar(j_av->valuestring)) {
                     settings_ok = false;
                     err_code = "AVATAR_PACK_UNAVAILABLE";
-                    err_msg = "目标形象外观包不可用或未就绪";
+                    err_msg = dev_is_en ? "Target avatar pack is unavailable or not ready"
+                                        : "目标形象外观包不可用或未就绪";
                 }
             }
             if (cJSON_IsString(j_lang) && j_lang->valuestring) {
                 if (!botbod_app_apply_setting_lang(j_lang->valuestring)) {
                     settings_ok = false;
                     err_code = "INVALID_LANGUAGE";
-                    err_msg = "不支持的界面语言参数";
+                    err_msg = dev_is_en ? "Unsupported UI language code"
+                                        : "不支持的界面语言参数";
                 }
             }
             snprintf(res_json, sizeof(res_json),
@@ -2004,13 +2104,12 @@ static void show_hub_error_to_user(const char *code, const char *msg) {
 
     const char *display = safe_msg;
     if (!display) {
-        bool is_en = (strcmp(botbod_app_get_lang(), "en") == 0);
         if (strcmp(safe_code, "BOT_NOT_FOUND") == 0) {
-            display = is_en ? "Bot unavailable, check console" : "当前智能体未启用，请检查控制台";
+            display = bb_tr(BB_STR_ERR_BOT_UNAVAILABLE);
         } else if (strcmp(safe_code, "MEDIA_PIPELINE_ERROR") == 0) {
-            display = is_en ? "Voice STT failed, check API key" : "语音识别失败，请检查语音配置";
+            display = bb_tr(BB_STR_ERR_VOICE_STT);
         } else {
-            display = is_en ? "Hub error, check console" : "中枢处理失败，请查看控制台";
+            display = bb_tr(BB_STR_ERR_HUB_GENERIC);
         }
     }
     char short_buf[160];
@@ -2610,8 +2709,8 @@ void botbod_net_bbp_init(void) {
         botbod_softap_portal_start();
     }
 
-    /* 自激活与令牌刷新任务直接执行 NVS 落盘写 Flash，任务栈必须位于内部 DRAM */
-    BaseType_t net_ok = xTaskCreate(activate_and_connect_task, "bb_net_bbp", 6144, NULL, 4, NULL);
+    /* 自激活与令牌刷新任务直接执行 HTTPS TLS 1.3 握手与 NVS 落盘写 Flash，须位于内部 DRAM 且留足 10 KB 栈 */
+    BaseType_t net_ok = xTaskCreate(activate_and_connect_task, "bb_net_bbp", 10240, NULL, 4, NULL);
     if (net_ok != pdPASS) {
         ESP_LOGE(TAG, "创建 bb_net_bbp 内部栈任务失败！");
     }

@@ -250,7 +250,7 @@ export function WizardPage() {
   const botOptions =
     activeBundleBotId && !baseBotOptions.some((o) => o.value === activeBundleBotId)
       ? [
-          { value: activeBundleBotId, label: `${activeBundleBotId}（当前模板默认）` },
+          { value: activeBundleBotId, label: t("wizard.botDefaultSuffix", { botId: activeBundleBotId }) },
           ...baseBotOptions,
         ]
       : baseBotOptions;
@@ -315,7 +315,7 @@ export function WizardPage() {
               onClick={() => setPage("bots")}
               className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-sky-700 hover:underline dark:text-sky-300"
             >
-              <span>管理</span>
+              <span>{t("wizard.actionManage")}</span>
               <HugeiconsIcon icon={ArrowRight01Icon} className="size-3.5" />
             </button>
           </div>
@@ -339,7 +339,7 @@ export function WizardPage() {
               onClick={() => setPage("devices")}
               className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-sky-700 hover:underline dark:text-sky-300"
             >
-              <span>配网</span>
+              <span>{t("wizard.actionProvision")}</span>
               <HugeiconsIcon icon={ArrowRight01Icon} className="size-3.5" />
             </button>
           </div>
@@ -348,7 +348,7 @@ export function WizardPage() {
         <GlassCard className="flex flex-col justify-between gap-3 p-5" blur={6}>
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-medium text-slate-600 dark:text-slate-300">
-              公网与发现
+              {t("wizard.actionNetwork")}
             </span>
             <HugeiconsIcon icon={CloudIcon} className="size-4 text-indigo-600 dark:text-indigo-400" />
           </div>
@@ -359,7 +359,7 @@ export function WizardPage() {
               onClick={() => setPage("stream")}
               className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-sky-700 hover:underline dark:text-sky-300"
             >
-              <span>体检</span>
+              <span>{t("wizard.actionDiagnose")}</span>
               <HugeiconsIcon icon={ArrowRight01Icon} className="size-3.5" />
             </button>
           </div>
@@ -496,8 +496,8 @@ export function WizardPage() {
         </div>
 
         <SettingRow
-          label="允许通过公网隧道远程访问控制台"
-          description="默认关闭以保护局域网管理安全；仅在需要外出远程管理中枢时开启。"
+          label={t("wizard.remoteConsoleLabel")}
+          description={t("wizard.remoteConsoleDesc")}
           className="pt-2"
         >
           <Switch
@@ -514,7 +514,7 @@ export function WizardPage() {
       <SurfacePanel className="space-y-5">
         <SectionHeading
           title={t("tunnel.onboardTitle")}
-          description="自动填入当前有效公网 /mcp 地址与认证令牌，粘贴给云端或本地 AI 智能体即可立即唤醒实体硬件能力。"
+          description={t("wizard.mcpOnboardingDesc")}
           trailing={
             <div className="flex flex-wrap items-center gap-2">
               {tokenMode === "static" ? (
@@ -560,8 +560,8 @@ export function WizardPage() {
               { value: "grok", label: t("tunnel.target.grok") },
               { value: "openclaw", label: t("tunnel.target.openclaw") },
               { value: "claude", label: t("tunnel.target.claude") },
-              { value: "claude_channel", label: "Claude 反向信道" },
-              { value: "chatgpt", label: "ChatGPT 双向信箱" },
+              { value: "claude_channel", label: t("wizard.targetClaudeChannel") },
+              { value: "chatgpt", label: t("wizard.targetChatgptInbox") },
               { value: "openai_dots", label: "OpenAI Dots (MCP 2.0)" },
               { value: "generic_mcp", label: t("tunnel.target.generic_mcp") },
             ]}
@@ -570,7 +570,7 @@ export function WizardPage() {
 
         <div className="grid grid-cols-1 items-end gap-4 md:grid-cols-2">
           <GlassSelect
-            label="凭据类型"
+            label={t("wizard.tokenModeLabel")}
             className="w-full"
             value={tokenMode}
             onValueChange={(val) => {
@@ -617,14 +617,14 @@ export function WizardPage() {
               />
               {target === "openai_dots" ? (
                 <CopyableBlock
-                  label="MCP 2.0 原生事件端点（/mcp）"
+                  label={t("wizard.mcpEventsEndpointLabel")}
                   value={bundle.mcp_url}
                   copyTextLabel={t("common.copy")}
                   copiedLabel={t("common.copied")}
                 />
               ) : bundle.channel_mcp_url ? (
                 <CopyableBlock
-                  label="双向 MCP 信道地址（含语音信箱监听）"
+                  label={t("wizard.mcpChannelEndpointLabel")}
                   value={bundle.channel_mcp_url}
                   copyTextLabel={t("common.copy")}
                   copiedLabel={t("common.copied")}

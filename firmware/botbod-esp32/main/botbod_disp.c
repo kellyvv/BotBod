@@ -1862,12 +1862,17 @@ static int32_t s_sub_sparse_w = 0;
 static int32_t s_sub_sparse_h = 0;
 static bool s_sub_sparse_valid = false;
 static uint32_t s_theme_accent_hex = 0xF4C430u;
-static uint8_t s_home_sub_mode = 1u; /* 0 = 无框纯白思考短词，1 = 浅冰白 r=28 实心大圆角回复卡 */
+static uint8_t s_home_sub_mode = 1u; /* 0 = 无框纯白思考短词，1 = 柔冷白 r=34 实心大圆角回复卡 */
 static uint8_t s_home_sub_opa = 255u; /* 0..255 字幕/回复卡透明度，255 走原 128 位矢量极速直出 */
+static int32_t s_home_sub_dy = 0; /* 回复卡入场/退场垂直滑移偏移（零重拍快照） */
 static int32_t s_home_compose_shift_y = 0; /* 硬件直出精灵垂直构图偏移（支持 60 FPS 平滑插值） */
+static uint16_t s_home_avatar_scale_q8 = 256u; /* 主页精灵微缩比例 Q8（256=100%原大快路径，113≈44%底部托底） */
+static int32_t s_home_avatar_cy = 233; /* 主页微缩精灵垂直视觉中心（常态 233，回复态底部托底 358） */
 static bool s_home_reply_chrome_vis = false;
 static uint8_t s_home_reply_audio_q8 = 0u;
 static uint8_t s_home_reply_chrome_opa = 255u;
+static uint8_t s_home_reply_page_idx = 0u;
+static uint8_t s_home_reply_page_count = 1u;
 
 void botbod_disp_set_theme_accent(uint32_t hex_rgb) {
     s_theme_accent_hex = hex_rgb & 0xFFFFFFu;
@@ -1881,10 +1886,25 @@ void botbod_disp_set_home_sub_opa(uint8_t opa) {
     s_home_sub_opa = opa;
 }
 
+void botbod_disp_set_home_sub_dy(int32_t dy) {
+    if (dy < -48) dy = -48;
+    if (dy > 48) dy = 48;
+    s_home_sub_dy = dy;
+}
+
 void botbod_disp_set_home_compose_shift(int32_t shift_y) {
     if (shift_y < -96) shift_y = -96;
     if (shift_y > 180) shift_y = 180;
     s_home_compose_shift_y = shift_y;
+}
+
+void botbod_disp_set_home_avatar_mini(uint16_t scale_q8, int32_t center_y) {
+    if (scale_q8 < 64u) scale_q8 = 64u;
+    if (scale_q8 > 256u) scale_q8 = 256u;
+    if (center_y < 120) center_y = 120;
+    if (center_y > 420) center_y = 420;
+    s_home_avatar_scale_q8 = scale_q8;
+    s_home_avatar_cy = center_y;
 }
 
 void botbod_disp_set_home_reply_chrome(bool visible, uint8_t audio_lvl_q8) {
@@ -1894,6 +1914,14 @@ void botbod_disp_set_home_reply_chrome(bool visible, uint8_t audio_lvl_q8) {
 
 void botbod_disp_set_home_reply_chrome_opa(uint8_t opa) {
     s_home_reply_chrome_opa = opa;
+}
+
+void botbod_disp_set_home_reply_pages(uint8_t page_idx, uint8_t page_count) {
+    if (page_count < 1u) page_count = 1u;
+    if (page_count > 4u) page_count = 4u;
+    if (page_idx >= page_count) page_idx = (uint8_t)(page_count - 1u);
+    s_home_reply_page_idx = page_idx;
+    s_home_reply_page_count = page_count;
 }
 
 void botbod_disp_set_compositor(botbod_disp_compositor_fn fn) {
@@ -2097,73 +2125,187 @@ static void draw_page_dots_in_stripe(uint16_t *stripe, int32_t stripe_x0,
     }
 }
 
-/* 在内部 SRAM 条带中直接绘制回复态顶部主题微光条（随实时语音电平柔和律动）与 3 枚分页小圆点（< 3us, 0 额外 RAM） */
-static void draw_reply_chrome_in_stripe(uint16_t *stripe, int32_t stripe_w,
-                                        int32_t stripe_y0, int32_t stripe_y1) {
-    uint8_t opa = s_home_reply_chrome_opa;
-    if (!s_home_reply_chrome_vis || opa == 0u || stripe_y1 < 22 || stripe_y0 > 40) {
+static uint16_t s_reply_glow_lut[256];
+static uint32_t s_reply_glow_lut_hex = 0xFFFFFFFFu;
+
+static void ensure_reply_glow_lut(uint32_t accent_hex) {
+    if (s_reply_glow_lut_hex == accent_hex) {
         return;
     }
-    const uint16_t col_act = rgb888_to_rgb565_le(s_theme_accent_hex);
-    const uint16_t col_glow = lerp_rgb565_q8(0x000000u, s_theme_accent_hex, 214);
-    const uint16_t col_dim = rgb888_to_rgb565_le(0x484B56u);
-    const uint32_t glow_x = ((uint32_t)col_glow | ((uint32_t)col_glow << 16)) & 0x07E0F81Fu;
+    const uint32_t base_r = (accent_hex >> 16) & 0xFFu;
+    const uint32_t base_g = (accent_hex >> 8) & 0xFFu;
+    const uint32_t base_b = accent_hex & 0xFFu;
+    s_reply_glow_lut[0] = 0u;
+    for (uint32_t w_q8 = 1u; w_q8 < 256u; ++w_q8) {
+        uint32_t hi = (w_q8 > 148u) ? ((w_q8 - 148u) * 118u) >> 8 : 0u;
+        uint32_t r8 = ((base_r * w_q8) >> 8) + hi;
+        uint32_t g8 = ((base_g * w_q8) >> 8) + hi;
+        uint32_t b8 = ((base_b * w_q8) >> 8) + hi;
+        if (r8 > 255u) r8 = 255u;
+        if (g8 > 255u) g8 = 255u;
+        if (b8 > 255u) b8 = 255u;
+        s_reply_glow_lut[w_q8] = (uint16_t)(((r8 >> 3) << 11) | ((g8 >> 2) << 5) | (b8 >> 3));
+    }
+    s_reply_glow_lut_hex = accent_hex;
+}
 
-    /* 1. 顶部主题微光条：y=22..25，宽 96..152 px 随语音实时电平优雅伸缩 */
-    int32_t bar_w = 96 + ((56 * (int32_t)s_home_reply_audio_q8) >> 8);
-    int32_t bx0 = (stripe_w - bar_w) / 2;
-    int32_t bx1 = bx0 + bar_w - 1;
-    int32_t by0 = (stripe_y0 > 22) ? stripe_y0 : 22;
-    int32_t by1 = (stripe_y1 < 25) ? stripe_y1 : 25;
-    for (int32_t y = by0; y <= by1; ++y) {
-        int32_t trim = (y == 22 || y == 25) ? 1 : 0;
-        int32_t x0 = bx0 + trim;
-        int32_t x1 = bx1 - trim;
-        if (x0 < 0) x0 = 0;
-        if (x1 >= stripe_w) x1 = stripe_w - 1;
+static inline uint16_t IRAM_ATTR add_sat_rgb565_px(uint16_t dst, uint16_t add_px) {
+    uint32_t dr = ((uint32_t)(dst >> 11) & 31u) + ((uint32_t)(add_px >> 11) & 31u);
+    uint32_t dg = ((uint32_t)(dst >> 5) & 63u) + ((uint32_t)(add_px >> 5) & 63u);
+    uint32_t db = ((uint32_t)dst & 31u) + ((uint32_t)add_px & 31u);
+    if (dr > 31u) dr = 31u;
+    if (dg > 63u) dg = 63u;
+    if (db > 31u) db = 31u;
+    return (uint16_t)((dr << 11) | (dg << 5) | db);
+}
+
+/* 在内部 SRAM 条带中直接绘制 Muse Charm 原版顶部弧形呼吸柔光晕（IRAM 零乘法查表镜像绘制 < 140us）与真实分页圆点 */
+static void IRAM_ATTR draw_reply_chrome_in_stripe(uint16_t *stripe, int32_t stripe_w,
+                                                  int32_t stripe_y0, int32_t stripe_y1) {
+    /* y = 10..65（共 56 行）：上区柔和极光雾晕，亮脊聚焦于 y=44..47 呼应下方气泡顶弧，向下 y=48..60 柔顺融黑 */
+    static const uint8_t k_glow_vy[56] = {
+          0,   2,   5,   8,  11,  15,  19,  23,  27,  32,  37,  42,  47,  52,  58,  64,
+         70,  76,  83,  90,  97, 105, 113, 122, 132, 143, 155, 168, 182, 196, 210, 224,
+        236, 246, 253, 255, 248, 232, 208, 178, 146, 114,  86,  62,  42,  27,  16,   8,
+          3,   1,   0,   0,   0,   0,   0,   0,
+    };
+    static const uint8_t k_glow_max_rx[56] = {
+         42,  47,  51,  56,  59,  63,  66,  69,  72,  75,  78,  81,  83,  86,  88,  91,
+         93,  95,  97,  99, 101, 103, 105, 107, 109, 111, 113, 114, 116, 118, 119, 121,
+        122, 124, 126, 127, 128, 130, 131, 133, 134, 135, 137, 138, 139, 141, 142, 143,
+        144, 146, 147, 148, 149, 150, 151, 152,
+    };
+    static const uint8_t k_hermite_q8[257] = {
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254, 254, 254, 253, 253,
+        253, 252, 252, 251, 251, 251, 250, 250, 249, 249, 248, 248, 247, 246, 246, 245,
+        245, 244, 243, 242, 242, 241, 240, 239, 239, 238, 237, 236, 235, 235, 234, 233,
+        232, 231, 230, 229, 228, 227, 226, 225, 224, 223, 222, 221, 220, 219, 218, 217,
+        216, 214, 213, 212, 211, 210, 209, 207, 206, 205, 204, 202, 201, 200, 199, 197,
+        196, 195, 194, 192, 191, 190, 188, 187, 186, 184, 183, 181, 180, 179, 177, 176,
+        175, 173, 172, 170, 169, 167, 166, 165, 163, 162, 160, 159, 157, 156, 154, 153,
+        151, 150, 148, 147, 145, 144, 142, 141, 139, 138, 136, 135, 133, 132, 130, 129,
+        128, 126, 125, 123, 122, 120, 119, 117, 116, 114, 113, 111, 110, 108, 107, 105,
+        104, 102, 101,  99,  98,  96,  95,  93,  92,  90,  89,  88,  86,  85,  83,  82,
+         81,  79,  78,  76,  75,  74,  72,  71,  69,  68,  67,  65,  64,  63,  61,  60,
+         59,  58,  56,  55,  54,  53,  51,  50,  49,  48,  46,  45,  44,  43,  42,  41,
+         40,  38,  37,  36,  35,  34,  33,  32,  31,  30,  29,  28,  27,  26,  25,  24,
+         23,  22,  21,  20,  20,  19,  18,  17,  16,  16,  15,  14,  13,  13,  12,  11,
+         11,  10,   9,   9,   8,   7,   7,   6,   6,   5,   5,   4,   4,   4,   3,   3,
+          2,   2,   2,   1,   1,   1,   1,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+          0,
+    };
+    uint8_t opa = s_home_reply_chrome_opa;
+    if (!s_home_reply_chrome_vis || opa == 0u || stripe_y1 < 10 || stripe_y0 > 65) {
+        return;
+    }
+    ensure_reply_glow_lut(s_theme_accent_hex);
+
+    const int32_t cx = stripe_w / 2;
+    const uint32_t audio_q8 = (uint32_t)s_home_reply_audio_q8;
+    const int32_t target_rx = 112 + (int32_t)((42u * audio_q8) >> 8);
+    const uint32_t breath_q8 = 214u + ((32u * audio_q8) >> 8);
+    const uint32_t master_q8 = (breath_q8 * (uint32_t)opa) >> 8;
+    const uint16_t *lut = s_reply_glow_lut;
+
+    /* 1. 顶部弧形极光呼吸柔光晕：左右镜像半程循环 + 256 级预计算 RGB565 LUT，零通道乘法 */
+    int32_t gy0 = (stripe_y0 > 10) ? stripe_y0 : 10;
+    int32_t gy1 = (stripe_y1 < 65) ? stripe_y1 : 65;
+    for (int32_t y = gy0; y <= gy1; ++y) {
+        uint32_t vy = (uint32_t)k_glow_vy[y - 10];
+        if (vy == 0u) {
+            continue;
+        }
+        uint32_t row_gain = (vy * master_q8) >> 8;
+        if (row_gain < 3u) {
+            continue;
+        }
+        int32_t row_rx = (int32_t)k_glow_max_rx[y - 10];
+        if (target_rx < row_rx) {
+            row_rx = target_rx;
+        }
+        if (row_rx < 12) {
+            continue;
+        }
+        if (row_rx > cx) {
+            row_rx = cx;
+        }
         uint16_t *row = stripe + (size_t)(y - stripe_y0) * (size_t)stripe_w;
-        if (opa >= 250u) {
-            for (int32_t x = x0; x <= x1; ++x) {
-                row[x] = col_glow;
+        const uint32_t inv_rx_q16 = (256u << 16) / (uint32_t)row_rx;
+        /* 中心点 dx = 0 */
+        {
+            uint16_t px0 = lut[row_gain];
+            if (px0 != 0u) {
+                uint16_t d = row[cx];
+                row[cx] = (d == 0u) ? px0 : add_sat_rgb565_px(d, px0);
             }
-        } else {
-            for (int32_t x = x0; x <= x1; ++x) {
-                row[x] = mix_rgb565_swar(glow_x, row[x], opa);
+        }
+        uint32_t step_q16 = inv_rx_q16;
+        for (int32_t dx = 1; dx <= row_rx; ++dx) {
+            uint32_t step = step_q16 >> 16;
+            step_q16 += inv_rx_q16;
+            if (step >= 256u) {
+                break;
             }
+            uint32_t w_q8 = (row_gain * (uint32_t)k_hermite_q8[step]) >> 8;
+            if (w_q8 < 3u) {
+                break;
+            }
+            uint16_t px = lut[w_q8];
+            if (px == 0u) {
+                continue;
+            }
+            uint16_t dl = row[cx - dx];
+            uint16_t dr = row[cx + dx];
+            row[cx - dx] = (dl == 0u) ? px : add_sat_rgb565_px(dl, px);
+            row[cx + dx] = (dr == 0u) ? px : add_sat_rgb565_px(dr, px);
         }
     }
 
-    /* 2. 顶部 3 枚极简圆点（首枚 7px 主题色，后两枚 5px 暗灰，中心对齐 y=36，间距 7px） */
-    const int32_t sizes[3] = {7, 5, 5};
-    const uint16_t cols[3] = {col_act, col_dim, col_dim};
-    const int32_t total_w = 7 + 5 + 5 + 14;
-    int32_t cx = (stripe_w - total_w) / 2;
-    for (int i = 0; i < 3; ++i) {
-        int32_t sz = sizes[i];
-        int32_t dy0 = 36 - (sz / 2);
-        int32_t dy1 = dy0 + sz - 1;
-        int32_t ry0 = (stripe_y0 > dy0) ? stripe_y0 : dy0;
-        int32_t ry1 = (stripe_y1 < dy1) ? stripe_y1 : dy1;
-        uint32_t col_x = ((uint32_t)cols[i] | ((uint32_t)cols[i] << 16)) & 0x07E0F81Fu;
-        for (int32_t y = ry0; y <= ry1; ++y) {
-            int32_t ly = y - dy0;
-            int32_t trim = (ly == 0 || ly == sz - 1) ? 1 : 0;
-            int32_t x0 = cx + trim;
-            int32_t x1 = cx + sz - 1 - trim;
-            if (x0 < 0) x0 = 0;
-            if (x1 >= stripe_w) x1 = stripe_w - 1;
-            uint16_t *row = stripe + (size_t)(y - stripe_y0) * (size_t)stripe_w;
-            if (opa >= 250u) {
-                for (int32_t x = x0; x <= x1; ++x) {
-                    row[x] = cols[i];
-                }
-            } else {
-                for (int32_t x = x0; x <= x1; ++x) {
-                    row[x] = mix_rgb565_swar(col_x, row[x], opa);
+    /* 2. 顶部真实分页指示点：仅多页（page_count > 1）时在柔光晕上方 y=22..28 精致显现，单页零假点 */
+    uint8_t page_cnt = s_home_reply_page_count;
+    if (page_cnt > 1u && stripe_y1 >= 22 && stripe_y0 <= 28) {
+        if (page_cnt > 4u) page_cnt = 4u;
+        uint8_t cur_pg = s_home_reply_page_idx;
+        if (cur_pg >= page_cnt) cur_pg = (uint8_t)(page_cnt - 1u);
+        const uint16_t col_act = rgb888_to_rgb565_le(0xF6F9FFu);
+        const uint16_t col_dim = rgb888_to_rgb565_le(0x7D8A9Eu);
+        const uint32_t act_x = ((uint32_t)col_act | ((uint32_t)col_act << 16)) & 0x07E0F81Fu;
+        const uint32_t dim_x = ((uint32_t)col_dim | ((uint32_t)col_dim << 16)) & 0x07E0F81Fu;
+        const int32_t gap = 7;
+        int32_t total_w = 0;
+        for (uint8_t i = 0u; i < page_cnt; ++i) {
+            total_w += (i == cur_pg) ? 15 : 7;
+            if (i + 1u < page_cnt) total_w += gap;
+        }
+        int32_t px = (stripe_w - total_w) / 2;
+        int32_t ry0 = (stripe_y0 > 22) ? stripe_y0 : 22;
+        int32_t ry1 = (stripe_y1 < 28) ? stripe_y1 : 28;
+        for (uint8_t i = 0u; i < page_cnt; ++i) {
+            bool is_cur = (i == cur_pg);
+            int32_t dw = is_cur ? 15 : 7;
+            uint16_t col = is_cur ? col_act : col_dim;
+            uint32_t col_x = is_cur ? act_x : dim_x;
+            for (int32_t y = ry0; y <= ry1; ++y) {
+                int32_t ly = y - 22;
+                int32_t trim = (ly == 0 || ly == 6) ? 2 : ((ly == 1 || ly == 5) ? 1 : 0);
+                int32_t x0 = px + trim;
+                int32_t x1 = px + dw - 1 - trim;
+                if (x0 < 0) x0 = 0;
+                if (x1 >= stripe_w) x1 = stripe_w - 1;
+                uint16_t *row = stripe + (size_t)(y - stripe_y0) * (size_t)stripe_w;
+                if (opa >= 250u && is_cur) {
+                    for (int32_t x = x0; x <= x1; ++x) {
+                        row[x] = col;
+                    }
+                } else {
+                    uint8_t dot_opa = is_cur ? opa : (uint8_t)(((uint32_t)opa * 196u) >> 8);
+                    for (int32_t x = x0; x <= x1; ++x) {
+                        row[x] = mix_rgb565_swar(col_x, row[x], dot_opa);
+                    }
                 }
             }
+            px += dw + gap;
         }
-        cx += sz + 7;
     }
 }
 
@@ -2504,9 +2646,7 @@ static const uint8_t k_modal_r34_trim[34] = {
 /* 1 行全零只读边界行 + 466P 圆屏可视弦宽静态查表（全部驻留 Flash .rodata，0 B 内部 DRAM 占用）
  * 以及 2 行 16B 对齐内部 SRAM PIE 滚转行缓冲（1,920 B，支撑 128 位硬件 8 像素并发 32 级混色） */
 static const uint16_t __attribute__((aligned(16))) s_zero_row[BOTBOD_DISP_HOR_RES] = {0};
-#if CONFIG_IDF_TARGET_ESP32S3
 static uint16_t __attribute__((aligned(16))) s_pie_row[2][480];
-#endif
 static const uint8_t k_circle_xpad[BOTBOD_DISP_VER_RES] = {
     200, 200, 192, 188, 180, 176, 172, 168, 164, 160, 156, 152, 152, 148, 144, 140,
     140, 136, 136, 132, 128, 128, 124, 124, 120, 120, 116, 116, 112, 112, 108, 108,
@@ -3227,8 +3367,144 @@ static inline void IRAM_ATTR blend_row_sram_w32_fast(uint16_t *dst, const uint16
     }
 }
 
+/* 无乘法无进位溢出 RGB565 双像素精确均值，供底部小精灵 2x2 盒滤高清微缩使用 */
+static inline uint16_t IRAM_ATTR avg2_rgb565(uint16_t a, uint16_t b) {
+    return (uint16_t)((a & b) + (((a ^ b) & 0xF7DEu) >> 1));
+}
+
+/* 60 FPS 双条带底部小精灵等比高清微缩合成（IRAM 纯 32 位定点数 + 活跃行跳过 + 单行水平 2 点抗锯齿，< 550us/条带）：
+ * - scale_q8 < 256 时启用，支持无缝过渡到 44% 底部居中托底；
+ * - 跳过精灵上下纯黑非活跃行，只做单行 16B 对齐内部 SRAM 突发 + 水平 2 点精确抗锯齿，稳守 80 MHz 60 FPS 零撕裂；
+ * - 双槽叠化期间先在内部 SRAM 完成 32 级叠化再水平 2 点平均，保持说话动作无缝衔接。 */
+static void IRAM_ATTR render_mini_avatar_stripe(uint16_t *dst_stripe, int32_t w, int32_t h,
+                                                int32_t y0, int32_t sh,
+                                                const uint16_t *avatar_buf, int32_t cur_delta,
+                                                const uint16_t *blend_buf, int32_t old_delta,
+                                                uint8_t blend_w32, bool has_xfade,
+                                                uint16_t scale_q8, int32_t dst_cy,
+                                                int32_t act_y0, int32_t act_y1) {
+    const size_t row_bytes = (size_t)w * sizeof(uint16_t);
+    const int32_t dst_cx = w / 2;
+    const int32_t src_cx = w / 2;
+    const int32_t src_cy = h / 2;
+    const uint32_t inv_q16 = (256u << 16) / (uint32_t)scale_q8;
+    const int32_t half_w = ((w / 2) * (int32_t)scale_q8) >> 8;
+    const int32_t half_h = ((h / 2) * (int32_t)scale_q8) >> 8;
+    int32_t dst_x0 = dst_cx - half_w;
+    int32_t dst_x1 = dst_cx + half_w - 1;
+    if (dst_x0 < 0) dst_x0 = 0;
+    if (dst_x1 >= w) dst_x1 = w - 1;
+    const int32_t dst_y0 = dst_cy - half_h;
+    const int32_t dst_y1 = dst_cy + half_h - 1;
+    const bool use_havg = (scale_q8 <= 216u);
+    const int32_t w_last = w - 2;
+
+    /* 预计算水平 32 位定点数起点与源列突发范围（全在 [0, w-1] 安全界内，消灭内层像素越界判断） */
+    int32_t init_sx_q16 = (src_cx << 16) + (dst_x0 - dst_cx) * (int32_t)inv_q16;
+    while (dst_x0 <= dst_x1 && init_sx_q16 < 0) {
+        dst_x0++;
+        init_sx_q16 += (int32_t)inv_q16;
+    }
+    while (dst_x1 >= dst_x0) {
+        int32_t end_sx = (src_cx << 16) + (dst_x1 - dst_cx) * (int32_t)inv_q16;
+        if ((end_sx >> 16) < w) {
+            break;
+        }
+        dst_x1--;
+    }
+    const uint32_t start_sx_q16 = (uint32_t)init_sx_q16;
+
+    /* 整条带都不在微缩精灵范围内时一步清零直返 */
+    if (y0 + sh - 1 < dst_y0 || y0 > dst_y1 || dst_x0 > dst_x1) {
+        memset(dst_stripe, 0, (size_t)sh * row_bytes);
+        return;
+    }
+
+    /* 源行水平裁剪突发：按圆屏弦宽剔除左右纯黑边，同时对齐 16B，大幅缩减 PSRAM 读带宽 */
+    const int32_t src_copy_x0 = (int32_t)(start_sx_q16 >> 16) & ~7;
+    int32_t max_sx = (int32_t)(((uint32_t)(dst_x1 - dst_x0) * inv_q16 + start_sx_q16) >> 16) + 2;
+    if (max_sx > w) max_sx = w;
+    const int32_t src_copy_x1 = (max_sx + 7) & ~7;
+    const int32_t clamped_x1 = (src_copy_x1 > w) ? w : src_copy_x1;
+    const size_t copy_bytes = (size_t)(clamped_x1 - src_copy_x0) * sizeof(uint16_t);
+
+    for (int32_t ly = 0; ly < sh; ++ly) {
+        int32_t sy = y0 + ly;
+        uint16_t *drow = dst_stripe + (size_t)ly * (size_t)w;
+        if (sy < dst_y0 || sy > dst_y1) {
+            memset(drow, 0, row_bytes);
+            continue;
+        }
+        int32_t src_y_cur = src_cy + (((sy - dst_cy) * (int32_t)inv_q16) >> 16) + cur_delta;
+        if (src_y_cur < act_y0 || src_y_cur > act_y1 || src_y_cur < 0 || src_y_cur >= h) {
+            memset(drow, 0, row_bytes);
+            continue;
+        }
+
+        if (dst_x0 > 0) {
+            memset(drow, 0, (size_t)dst_x0 * sizeof(uint16_t));
+        }
+        if (dst_x1 + 1 < w) {
+            memset(drow + dst_x1 + 1, 0, (size_t)(w - 1 - dst_x1) * sizeof(uint16_t));
+        }
+
+        /* 根据本源行圆屏可视弦宽再收紧 PSRAM 拷贝长度，避开纯黑圆角 */
+        int32_t pad = (w == (int32_t)BOTBOD_DISP_HOR_RES && h == (int32_t)BOTBOD_DISP_VER_RES)
+                          ? ((int32_t)k_circle_xpad[src_y_cur] & ~7)
+                          : 0;
+        int32_t rx0 = (pad > src_copy_x0) ? pad : src_copy_x0;
+        int32_t rx1 = ((w - pad) < clamped_x1) ? (w - pad) : clamped_x1;
+        if (rx0 >= rx1) {
+            memset(drow + dst_x0, 0, (size_t)(dst_x1 - dst_x0 + 1) * sizeof(uint16_t));
+            continue;
+        }
+        size_t rbytes = (size_t)(rx1 - rx0) * sizeof(uint16_t);
+        if (rx0 > src_copy_x0) {
+            memset(s_pie_row[0] + src_copy_x0, 0, (size_t)(rx0 - src_copy_x0) * sizeof(uint16_t));
+        }
+        if (rx1 < clamped_x1) {
+            memset(s_pie_row[0] + rx1, 0, (size_t)(clamped_x1 - rx1) * sizeof(uint16_t));
+        }
+        pie_copy_bytes_fast((uint8_t *)(s_pie_row[0] + rx0),
+                            (const uint8_t *)(avatar_buf + (size_t)src_y_cur * (size_t)w + (size_t)rx0),
+                            rbytes);
+
+        const uint16_t *srow = s_pie_row[0];
+        if (has_xfade) {
+            int32_t src_y_old = src_cy + (((sy - dst_cy) * (int32_t)inv_q16) >> 16) + old_delta;
+            if (src_y_old >= 0 && src_y_old < h) {
+                pie_copy_bytes_fast((uint8_t *)(s_pie_row[1] + src_copy_x0),
+                                    (const uint8_t *)(blend_buf + (size_t)src_y_old * (size_t)w + (size_t)src_copy_x0),
+                                    copy_bytes);
+            } else {
+                memset(s_pie_row[1] + src_copy_x0, 0, copy_bytes);
+            }
+            blend_inplace_rgb565_w32(s_pie_row[1] + src_copy_x0, s_pie_row[0] + src_copy_x0,
+                                     (size_t)(clamped_x1 - src_copy_x0), blend_w32);
+            srow = s_pie_row[1];
+        }
+
+        uint32_t sx_q16 = start_sx_q16;
+        if (use_havg) {
+            for (int32_t x = dst_x0; x <= dst_x1; ++x) {
+                int32_t sx = (int32_t)(sx_q16 >> 16);
+                sx_q16 += inv_q16;
+                uint16_t p0 = srow[sx];
+                uint16_t p1 = (sx <= w_last) ? srow[sx + 1] : p0;
+                drow[x] = ((p0 | p1) == 0u) ? 0u : avg2_rgb565(p0, p1);
+            }
+        } else {
+            for (int32_t x = dst_x0; x <= dst_x1; ++x) {
+                uint32_t sx = sx_q16 >> 16;
+                sx_q16 += inv_q16;
+                drow[x] = srow[sx];
+            }
+        }
+    }
+}
+
 /* 主页字幕/回复卡统一行叠加：
- * - mode == 1（浅冰白 r=28 大圆角回复卡）：按 k_card_r28_trim 裁剪外角并跳过纯黑外角像素，全不透明走 128 位矢量极速直出，过渡期走内部 SRAM 突发 + SWAR 极速混色；
+ * - mode == 1（柔冷白 r=34 大圆角回复卡）：按 k_modal_r34_trim 裁剪外角并保留 LVGL 离屏抗锯齿像素，全不透明走 128 位矢量极速直出，过渡期走内部 SRAM 突发 + SWAR 极速混色；
  * - mode == 0（思考态无框纯白短词）：不绘制黑底框，直接将透明底抗锯齿纯白字按 s_home_sub_opa 丝滑叠于精灵下方。 */
 static inline void IRAM_ATTR overlay_home_sub_row_fast(uint16_t *drow, int32_t w, int32_t sy,
                                                        const uint16_t *sub_buf,
@@ -3241,10 +3517,22 @@ static inline void IRAM_ATTR overlay_home_sub_row_fast(uint16_t *drow, int32_t w
     int32_t by = sy - sub_y;
     if (s_home_sub_mode != 0u) {
         int32_t trim = 0;
-        if (by < 28) {
-            trim = k_card_r28_trim[by];
-        } else if (sub_h - 1 - by < 28) {
-            trim = k_card_r28_trim[sub_h - 1 - by];
+        if (sub_h >= 68) {
+            if (by < 34) {
+                trim = (int32_t)k_modal_r34_trim[by];
+            } else if (sub_h - 1 - by < 34) {
+                trim = (int32_t)k_modal_r34_trim[sub_h - 1 - by];
+            }
+        } else if (sub_h >= 56) {
+            if (by < 28) {
+                trim = (int32_t)k_card_r28_trim[by];
+            } else if (sub_h - 1 - by < 28) {
+                trim = (int32_t)k_card_r28_trim[sub_h - 1 - by];
+            }
+        }
+        /* 向外放宽 1px 以保留 LVGL 离屏圆角抗锯齿灰阶，再跳过外侧纯黑像素，实现圆角零锯齿 */
+        if (trim > 0) {
+            trim -= 1;
         }
         int32_t x_start = sub_x + trim;
         int32_t x_end = sub_x + sub_w - trim;
@@ -3254,7 +3542,7 @@ static inline void IRAM_ATTR overlay_home_sub_row_fast(uint16_t *drow, int32_t w
             return;
         }
         const uint16_t *crow = sub_buf + (size_t)by * (size_t)sub_w;
-        if (trim > 0) {
+        if (trim > 0 || by < 34 || (sub_h - 1 - by) < 34) {
             while (x_start < x_end && crow[x_start - sub_x] == 0u) {
                 x_start++;
             }
@@ -3473,12 +3761,25 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
     const bool has_sub_ov = (sub_buf && sub_w > 0 && sub_h > 0 && s_home_sub_opa > 0u);
     const bool has_sub_fade = has_sub_ov && (s_home_sub_opa < 250u);
     const bool has_chrome_ov = (s_home_reply_chrome_vis && s_home_reply_chrome_opa > 0u);
+    const uint16_t mini_scale_q8 = s_home_avatar_scale_q8;
+    const int32_t mini_cy = s_home_avatar_cy;
+    const bool mini_active = (mini_scale_q8 < 256u);
+    int32_t mini_act_y0 = 0, mini_act_y1 = h - 1;
+    if (mini_active) {
+        if (!botbod_avatar_get_active_y_bounds(&mini_act_y0, &mini_act_y1)) {
+            mini_act_y0 = 0;
+            mini_act_y1 = h - 1;
+        }
+    }
+    const int32_t sub_draw_y = sub_y + ((s_home_sub_mode != 0u) ? s_home_sub_dy : 0);
     int16_t tap_fx_x = 0, tap_fx_y = 0;
     uint32_t tap_fx_age = 0u;
     uint8_t tap_fx_combo = 0u;
     bool tap_fx_active = botbod_avatar_get_tap_fx_state(&tap_fx_x, &tap_fx_y, &tap_fx_age, &tap_fx_combo);
     uint64_t est_tx_us = ((uint64_t)total_bytes * 2440000ULL) / (uint64_t)qhz;
-    if (has_xfade) {
+    if (mini_active) {
+        est_tx_us += has_xfade ? 1100ULL : 550ULL;
+    } else if (has_xfade) {
         /* 双槽 1D 融合大端 PIE 混色留足 +2000us 墙钟裕量（仍远小于 80 MHz 60 Hz 门限），含叠层时 +2400us 稳保 0.00% 撕裂 */
         est_tx_us += (has_voice_arc || has_sub_ov || has_chrome_ov || tap_fx_active) ? 2400ULL : 2000ULL;
     }
@@ -3488,10 +3789,10 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
     }
     if (has_sub_ov) {
         /* 128 位 PIE 8 像素并发混色 + 稀疏点内部 SRAM 突发后，卡片淡入淡出额外耗时已降至 < 500us */
-        est_tx_us += has_sub_fade ? 500ULL : 320ULL;
+        est_tx_us += has_sub_fade ? 550ULL : 350ULL;
     }
     if (has_chrome_ov) {
-        est_tx_us += 100ULL;
+        est_tx_us += 180ULL;
     }
     if (tap_fx_active) {
         est_tx_us += 280ULL;
@@ -3576,7 +3877,7 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
      * 避免思考态/回复态回退整帧互斥锁导致 Core 0 与 Core 1 串行腰斩为 30 FPS */
     const int32_t chase_delta = has_xfade ? xfade_cur_delta : base_delta;
     bool beam_chase = need_frame_lock &&
-                      (has_xfade || (w32 == 0u)) &&
+                      (mini_active || has_xfade || (w32 == 0u)) &&
                       botbod_avatar_is_beam_chase_active();
     bool frame_locked = false;
     if (need_frame_lock && !beam_chase) {
@@ -3597,7 +3898,7 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
         botbod_avatar_mark_display_read(blend_buf, true);
     }
     if (beam_chase) {
-        int32_t init_safe_y = req_y0 + chase_delta;
+        int32_t init_safe_y = mini_active ? 0 : (req_y0 + chase_delta);
         if (init_safe_y < 0) init_safe_y = 0;
         if (init_safe_y > h) init_safe_y = h;
         botbod_avatar_update_display_read_y(avatar_buf, (uint32_t)init_safe_y);
@@ -3626,8 +3927,8 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
         int32_t sh = y1 - y0 + 1;
         uint16_t *dst_stripe = (uint16_t *)s_stripe_buf[cur_buf];
 
-        /* 首条带与尾 4 条窄圆弧条带裕量充裕开放给 Core 0 连续冲刺；双槽叠化期间全程保护核心读带防 PSRAM 争抢 */
-        const bool protect_bus = has_xfade || (w32 == 0u) || (y0 >= 32 && y0 < 352);
+        /* 首条带与尾 4 条窄圆弧条带裕量充裕开放给 Core 0 连续冲刺；双槽叠化与微缩托底期间保护读带防 PSRAM 争抢 */
+        const bool protect_bus = has_xfade || mini_active || (w32 == 0u) || (y0 >= 32 && y0 < 352);
         if (protect_bus) {
             atomic_store_explicit(&s_psram_busy, true, memory_order_release);
         }
@@ -3657,7 +3958,55 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
 #endif
 
         bool stripe_swapped = false;
-        if (has_xfade) {
+        if (mini_active) {
+            /* 回复态底部小精灵高清微缩合成（2x2 盒滤降采样 + 可选双槽叠化，完整露脸托底零盖头） */
+            const bool wardrobe_hit =
+                wardrobe_active && botbod_wardrobe_stripe_needs_overlay(y0, y1);
+            const bool tap_hit =
+                tap_fx_active && (y1 >= (int32_t)tap_fx_y - 68) && (y0 <= (int32_t)tap_fx_y + 68);
+            const bool pill_hit =
+                (pill_buf && pill_w > 0 && pill_h > 0 && y1 >= pill_y && y0 < pill_y + pill_h);
+            const bool arc_hit =
+                (s_home_arc_buf && s_home_arc_opa > 0u && s_home_arc_w > 0 && s_home_arc_h > 0 &&
+                 y1 >= s_home_arc_y && y0 < s_home_arc_y + s_home_arc_h);
+            const bool sub_hit =
+                (has_sub_ov && y1 >= sub_draw_y && y0 < sub_draw_y + sub_h);
+            const bool chrome_hit = (has_chrome_ov && y1 >= 10 && y0 <= 65);
+            const bool has_overlays = wardrobe_hit || tap_hit || pill_hit || arc_hit || sub_hit || chrome_hit;
+
+            render_mini_avatar_stripe(dst_stripe, w, h, y0, sh,
+                                      avatar_buf, has_xfade ? xfade_cur_delta : base_delta,
+                                      blend_buf, xfade_old_delta, blend_w32, has_xfade,
+                                      mini_scale_q8, mini_cy, mini_act_y0, mini_act_y1);
+            if (has_overlays) {
+                if (wardrobe_hit) {
+                    botbod_wardrobe_overlay_stripe(dst_stripe, w, y0, y1);
+                }
+                if (tap_hit || pill_hit || arc_hit || sub_hit) {
+                    for (int32_t ly = 0; ly < sh; ++ly) {
+                        int32_t sy = y0 + ly;
+                        uint16_t *drow = dst_stripe + (size_t)ly * (size_t)w;
+                        if (tap_hit) {
+                            overlay_tap_fx_row_fast(drow, w, sy, tap_fx_x, tap_fx_y, tap_fx_age, tap_fx_combo);
+                        }
+                        if (pill_hit) {
+                            overlay_pill_row_fast(drow, 0, w, sy, pill_buf, pill_x, pill_y, pill_w, pill_h);
+                        }
+                        if (arc_hit) {
+                            overlay_voice_arc_row_fast(drow, w, sy, s_home_arc_buf, s_home_arc_x, s_home_arc_y,
+                                                       s_home_arc_w, s_home_arc_h, s_home_arc_opa,
+                                                       s_home_arc_row_x0, s_home_arc_row_x1);
+                        }
+                        if (sub_hit) {
+                            overlay_home_sub_row_fast(drow, w, sy, sub_buf, sub_x, sub_draw_y, sub_w, sub_h);
+                        }
+                    }
+                }
+                if (chrome_hit) {
+                    draw_reply_chrome_in_stripe(dst_stripe, w, y0, y1);
+                }
+            }
+        } else if (has_xfade) {
             /* 两趟 1D 整条带零跳页大突发 + 128 位 PIE 硬件原地 32 级混色（0 额外 RAM）：
              * - 无叠层时直接调用 pie_blend32_swap_aligned16 一步直出大端 RGB565_BE，彻底免除条带二次字节序翻转；
              * - 存在指尖涟漪/顶栏胶囊/字幕叠层时调用 pie_blend32_aligned16，叠加后再统一翻转为大端字节序。 */
@@ -3673,8 +4022,8 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
                 (s_home_arc_buf && s_home_arc_opa > 0u && s_home_arc_w > 0 && s_home_arc_h > 0 &&
                  y1 >= s_home_arc_y && y0 < s_home_arc_y + s_home_arc_h);
             const bool sub_hit =
-                (has_sub_ov && y1 >= sub_y && y0 < sub_y + sub_h);
-            const bool chrome_hit = (has_chrome_ov && y1 >= 22 && y0 <= 40);
+                (has_sub_ov && y1 >= sub_draw_y && y0 < sub_draw_y + sub_h);
+            const bool chrome_hit = (has_chrome_ov && y1 >= 10 && y0 <= 65);
             const bool has_overlays = wardrobe_hit || tap_hit || pill_hit || arc_hit || sub_hit || chrome_hit;
             const size_t stripe_bytes = (size_t)sh * row_bytes;
             const size_t total_px = (size_t)sh * (size_t)w;
@@ -3750,7 +4099,7 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
                                                    s_home_arc_w, s_home_arc_h, s_home_arc_opa,
                                                    s_home_arc_row_x0, s_home_arc_row_x1);
                         if (sub_hit) {
-                            overlay_home_sub_row_fast(drow, w, sy, sub_buf, sub_x, sub_y, sub_w, sub_h);
+                            overlay_home_sub_row_fast(drow, w, sy, sub_buf, sub_x, sub_draw_y, sub_w, sub_h);
                         }
                     }
                 }
@@ -3770,8 +4119,8 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
                 (s_home_arc_buf && s_home_arc_opa > 0u && s_home_arc_w > 0 && s_home_arc_h > 0 &&
                  y1 >= s_home_arc_y && y0 < s_home_arc_y + s_home_arc_h);
             const bool sub_hit =
-                (has_sub_ov && y1 >= sub_y && y0 < sub_y + sub_h);
-            const bool chrome_hit = (has_chrome_ov && y1 >= 22 && y0 <= 40);
+                (has_sub_ov && y1 >= sub_draw_y && y0 < sub_draw_y + sub_h);
+            const bool chrome_hit = (has_chrome_ov && y1 >= 10 && y0 <= 65);
             const bool has_overlays = wardrobe_hit || tap_hit || pill_hit || arc_hit || sub_hit || chrome_hit;
 
             if (w32 == 0u && (y0 + base_delta >= 0) && (y1 + base_delta < h)) {
@@ -3861,9 +4210,9 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
                                                        s_home_arc_w, s_home_arc_h, s_home_arc_opa,
                                                        s_home_arc_row_x0, s_home_arc_row_x1);
                         }
-                        /* 底部思考短词（无框纯白）或浅冰白 r=28 大圆角回复卡叠加 */
+                        /* 底部思考短词（无框纯白）或柔冷白 r=34 大圆角回复卡叠加 */
                         if (sub_hit) {
-                            overlay_home_sub_row_fast(drow, w, sy, sub_buf, sub_x, sub_y, sub_w, sub_h);
+                            overlay_home_sub_row_fast(drow, w, sy, sub_buf, sub_x, sub_draw_y, sub_w, sub_h);
                         }
                     }
                 }
@@ -3878,7 +4227,16 @@ bool botbod_disp_present_home_blend_q8(const uint16_t *avatar_buf, int32_t offse
         atomic_store_explicit(&s_psram_busy, false, memory_order_release);
         bool tail_flash_pending = (y1 >= req_y1);
         if (beam_chase) {
-            int32_t next_safe_y = tail_flash_pending ? h : (y1 + 1 + chase_delta);
+            int32_t next_safe_y;
+            if (tail_flash_pending) {
+                next_safe_y = h;
+            } else if (mini_active) {
+                uint32_t inv_q16 = (256u << 16) / (uint32_t)mini_scale_q8;
+                int32_t mapped = (h / 2) + (int32_t)(((int64_t)(y1 + 1 - mini_cy) * (int64_t)inv_q16) >> 16) + chase_delta - 4;
+                next_safe_y = (mapped > 0) ? mapped : 0;
+            } else {
+                next_safe_y = y1 + 1 + chase_delta;
+            }
             if (next_safe_y < 0) next_safe_y = 0;
             if (next_safe_y > h) next_safe_y = h;
             botbod_avatar_update_display_read_y(avatar_buf, (uint32_t)next_safe_y);
@@ -4040,32 +4398,41 @@ bool botbod_disp_present_home(const uint16_t *avatar_buf, int32_t offset_y,
                                        sub_buf, sub_x, sub_y, sub_w, sub_h);
 }
 
-/* 非主页纯净背景 + 顶部胶囊 60 FPS 直出：严格屏蔽主页构图偏移、声波双胶囊与顶栏微光条，彻底杜绝跨页泄漏 */
+/* 非主页纯净背景 + 顶部胶囊 60 FPS 直出：严格屏蔽主页构图偏移、微缩托底、声波双胶囊与顶栏柔光晕，彻底杜绝跨页泄漏 */
 bool botbod_disp_present_bg_pill(const uint16_t *bg_buf,
                                  int32_t req_y0, int32_t req_y1,
                                  const uint16_t *pill_buf, int32_t pill_x, int32_t pill_y,
                                  int32_t pill_w, int32_t pill_h) {
     int32_t saved_shift = s_home_compose_shift_y;
+    uint16_t saved_mini_scale = s_home_avatar_scale_q8;
+    int32_t saved_mini_cy = s_home_avatar_cy;
     uint8_t saved_arc_opa = s_home_arc_opa;
     bool saved_chrome_vis = s_home_reply_chrome_vis;
     uint8_t saved_chrome_opa = s_home_reply_chrome_opa;
     uint8_t saved_sub_opa = s_home_sub_opa;
+    int32_t saved_sub_dy = s_home_sub_dy;
     bool saved_wd_sup = s_suppress_home_wardrobe;
     s_home_compose_shift_y = 0;
+    s_home_avatar_scale_q8 = 256u;
+    s_home_avatar_cy = 233;
     s_home_arc_opa = 0u;
     s_home_reply_chrome_vis = false;
     s_home_reply_chrome_opa = 0u;
     s_home_sub_opa = 0u;
+    s_home_sub_dy = 0;
     s_suppress_home_wardrobe = true;
     bool ok = botbod_disp_present_home_blend_q8(bg_buf, 0, NULL, 0, 32u,
                                                 req_y0, req_y1,
                                                 pill_buf, pill_x, pill_y, pill_w, pill_h,
                                                 NULL, 0, 0, 0, 0);
     s_home_compose_shift_y = saved_shift;
+    s_home_avatar_scale_q8 = saved_mini_scale;
+    s_home_avatar_cy = saved_mini_cy;
     s_home_arc_opa = saved_arc_opa;
     s_home_reply_chrome_vis = saved_chrome_vis;
     s_home_reply_chrome_opa = saved_chrome_opa;
     s_home_sub_opa = saved_sub_opa;
+    s_home_sub_dy = saved_sub_dy;
     s_suppress_home_wardrobe = saved_wd_sup;
     return ok;
 }

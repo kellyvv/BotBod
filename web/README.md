@@ -30,7 +30,7 @@
 ### 5. 日志脱敏、防跨站脚本与三语支持
 - `flasher-core.js` 的 `redactText(text)` 保持 `<redacted: <len> chars, sha256 <8hex>>` 指纹格式，脱敏 `bbsdk_`、`bbrt_`、`bbdt_`、`bbvm_` 令牌、`Bearer` 授权头、`>botbod_token=` / `>device_token=` / `>token=` / `>wifi.pass=` 串口命令及敏感 JSON 字段；下载日志文件命名为 `botbod-web-flasher-<board>-<YYYYMMDD-HHMMSS>.txt`。
 - 全站所有文件严禁使用 `innerHTML`、`insertAdjacentHTML`、`outerHTML`、`document.write`、`eval(`、`new Function(`，所有动态内容全部经由 `.textContent`、`document.createTextNode()` 与白名单 `renderRich()` 纯文本渲染。
-- `i18n.js` 完整支持 `zh-CN`（简体中文）、`en`（英文）、`ja`（日文）三语并保持键集、占位符与格式化标记 100% 对等，语言偏好保存于 `botbod-flasher-language`。
+- `i18n-core.js` 统一为刷机台（`i18n.js`）、控制台（`console-i18n.js`）与角色画廊（`avatars-i18n.js`）提供 `zh-CN` / `en` / `ja` 三语归一化、URL `?lang=` 覆盖与跨页面共享存储键 `botbod.ui.lang`（自动平滑迁移历史旧键），并通过 `X-BotBod-Lang` 请求头与后端保持语言同步。
 
 ## 本地运行与离线测试
 

@@ -166,8 +166,8 @@ export function AppShell({ children }: { children: ReactNode }) {
         })}
       </nav>
 
-      {/* 侧栏底部安静的工具区：刷机台入口与中枢运行态 */}
-      <div className="space-y-2.5 border-t border-slate-900/[0.07] pt-3.5 dark:border-white/[0.08]">
+      {/* 侧栏底部安静的工具区：刷机台与 60 FPS 角色画廊入口及中枢运行态 */}
+      <div className="space-y-2 border-t border-slate-900/[0.07] pt-3.5 dark:border-white/[0.08]">
         <a
           href="./flasher"
           className="flex items-center justify-between gap-2 rounded-2xl border border-slate-900/[0.07] bg-white/55 px-3.5 py-2.5 text-[13px] font-medium text-slate-700 transition-colors hover:bg-white/85 hover:text-slate-950 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-slate-200 dark:hover:bg-white/[0.08]"
@@ -175,6 +175,17 @@ export function AppShell({ children }: { children: ReactNode }) {
           <span className="flex items-center gap-2.5">
             <HugeiconsIcon icon={FlashIcon} className="size-4 text-sky-600 dark:text-sky-400" />
             <span>{t("app.flasherLink")}</span>
+          </span>
+          <HugeiconsIcon icon={ArrowUpRight01Icon} className="size-3.5 opacity-60" />
+        </a>
+
+        <a
+          href="./avatars.html"
+          className="flex items-center justify-between gap-2 rounded-2xl border border-slate-900/[0.07] bg-white/55 px-3.5 py-2.5 text-[13px] font-medium text-slate-700 transition-colors hover:bg-white/85 hover:text-slate-950 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-slate-200 dark:hover:bg-white/[0.08]"
+        >
+          <span className="flex items-center gap-2.5">
+            <HugeiconsIcon icon={SparklesIcon} className="size-4 text-amber-500 dark:text-amber-400" />
+            <span>{t("app.avatarGalleryLink")}</span>
           </span>
           <HugeiconsIcon icon={ArrowUpRight01Icon} className="size-3.5 opacity-60" />
         </a>
@@ -234,7 +245,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             />
           </div>
 
-          <GlassButtonGroup size="md" material="clear" aria-label="中枢快捷操作">
+          <GlassButtonGroup size="md" material="clear" aria-label={t("top.quickActions")}>
             <GlassButtonGroupItem
               aria-label={dndEnabled ? t("top.dnd.on") : t("top.dnd.off")}
               reveal={dndEnabled ? t("top.dnd.on") : t("top.dnd.off")}
@@ -255,7 +266,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               />
             </GlassButtonGroupItem>
             <GlassButtonGroupItem
-              aria-label={theme === "dark" ? "切换浅色主题" : "切换深色主题"}
+              aria-label={theme === "dark" ? t("top.themeLight") : t("top.themeDark")}
               onClick={toggleTheme}
             >
               <HugeiconsIcon icon={theme === "dark" ? Sun03Icon : Moon02Icon} />

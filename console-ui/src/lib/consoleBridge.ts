@@ -503,6 +503,7 @@ export interface WardrobeOutfitMeta {
   name_zh: string;
   name_en: string;
   description_zh: string;
+  description_en?: string;
   accent: string;
   accent_hex: number;
   pack_id: string;
@@ -552,10 +553,15 @@ export interface WardrobeJobItem {
     | "completed"
     | "failed";
   progress_pct: number;
+  stage_label?: string;
   stage_label_zh: string;
   stage_label_en: string;
   detail: string;
+  detail_zh?: string;
+  detail_en?: string;
   error: string;
+  error_zh?: string;
+  error_en?: string;
   result_outfit_id: string | null;
   created_at_ms: number;
   updated_at_ms: number;
@@ -718,13 +724,20 @@ export function createConsoleApi(opts: {
 }
 
 export function createConsoleStream(opts: {
+  getLanguage?: () => ConsoleLang;
   onEvent?: (ev: StreamEventItem) => void;
   onStatus?: (st: { state: string; attempt: number; delayMs?: number }) => void;
-}): { connect: () => void; disconnect: () => void; getState: () => string } {
+}): {
+  connect: () => void;
+  disconnect: () => void;
+  setLang: (lang: ConsoleLang) => boolean;
+  getState: () => string;
+} {
   return (
     rawApi.createConsoleStream as unknown as (o: typeof opts) => {
       connect: () => void;
       disconnect: () => void;
+      setLang: (lang: ConsoleLang) => boolean;
       getState: () => string;
     }
   )(opts);
@@ -734,13 +747,19 @@ export const i18n = {
   init: (): ConsoleLang =>
     (rawI18n.initLanguage as unknown as (o: Record<string, unknown>) => ConsoleLang)({
       storage: typeof window !== "undefined" ? window.localStorage : undefined,
-      languages: typeof navigator !== "undefined" ? [...(navigator.languages || [])] : ["zh-CN"],
+      languages:
+        typeof navigator !== "undefined"
+          ? [...(navigator.languages || (navigator.language ? [navigator.language] : []))]
+          : [],
+      search: typeof window !== "undefined" ? window.location.search : "",
     }),
   set: (lang: ConsoleLang): ConsoleLang =>
     (rawI18n.setLanguage as unknown as (l: string, o: Record<string, unknown>) => ConsoleLang)(
       lang,
       {
         storage: typeof window !== "undefined" ? window.localStorage : undefined,
+        history: typeof window !== "undefined" ? window.history : undefined,
+        location: typeof window !== "undefined" ? window.location : undefined,
       },
     ),
   current: (): ConsoleLang => rawI18n.language() as ConsoleLang,

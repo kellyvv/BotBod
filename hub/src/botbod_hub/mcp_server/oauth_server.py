@@ -29,6 +29,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from botbod_hub.console.auth import extract_client_ip, verify_admin_password
 from botbod_hub.console.bootstrap import resolve_data_root
+from botbod_hub.i18n import normalize_lang, resolve_request_lang, t
 from botbod_hub.mcp_server.auth import JwtTokenVerifier
 from botbod_hub.security.redaction import redact_value
 
@@ -161,6 +162,56 @@ def resolve_public_origin(request: Request, runtime: Any | None = None) -> str:
     return str(request.base_url).rstrip("/")
 
 
+_BUILTIN_BOT_EN_LABELS: dict[str, str] = {
+    "bytedance-xiaodou": "ByteDance Xiaodou",
+    "coze": "Coze Bot",
+    "grok-bot": "xAI Grok Bot",
+    "generic-webhook": "Generic Webhook Bot",
+    "im-socket": "Zero-Tunnel IM Bot",
+    "local-companion": "Local Companion",
+    "muse-gadget": "Muse Gadget",
+    "openai-dots": "OpenAI Dots",
+}
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+_SCOPE_DESC_KEYS: dict[str, str] = {
+    "botbod:physical": "oauth.scope.botbod_physical",
+    "mcp:tools": "oauth.scope.mcp_tools",
+    "physical:read": "oauth.scope.physical_read",
+    "physical:speak": "oauth.scope.physical_speak",
+    "physical:ui": "oauth.scope.physical_ui",
+    "physical:approve": "oauth.scope.physical_approve",
+    "physical:camera": "oauth.scope.physical_camera",
+}
+
+
+def _build_oauth_lang_switch_urls(query_params: Mapping[str, str]) -> dict[str, str]:
+    """构建保留全部当前 OAuth 查询参数且仅切换 lang 参数的授权页链接。"""
+    base_items = [(str(k), str(v)) for k, v in query_params.items() if str(k) != "lang"]
+    return {
+        "en": f"/oauth/authorize?{urlencode([*base_items, ('lang', 'en')])}",
+        "zh-CN": f"/oauth/authorize?{urlencode([*base_items, ('lang', 'zh-CN')])}",
+    }
+
+
+def _describe_scope_items(scope_display: str, lang: str) -> list[tuple[str, str]]:
+    """将空格分隔的 OAuth 权限串展开为去重保序的 (scope, 本地化说明) 列表。"""
+    seen: set[str] = set()
+    items: list[tuple[str, str]] = []
+    for raw_token in (scope_display or _FULL_SCOPE_STR).split():
+        tok = raw_token.strip()
+        if not tok or tok in seen:
+            continue
+        seen.add(tok)
+        key = _SCOPE_DESC_KEYS.get(tok)
+        if key:
+            desc = t(key, lang=lang)
+        else:
+            desc = t("oauth.scope.unknown", lang=lang, scope=tok)
+        items.append((tok, desc))
+    return items
+
+
 def _render_authorize_html(
     *,
     client_name: str,
@@ -171,7 +222,10 @@ def _render_authorize_html(
     csrf_token: str,
     hidden_fields: Mapping[str, str],
     error_message: str = "",
+    lang: str = "zh-CN",
+    lang_switch_urls: Mapping[str, str] | None = None,
 ) -> str:
+    resolved_lang = normalize_lang(lang, default="zh-CN")
     esc_client = html.escape(client_name)
     esc_host = html.escape(redirect_host)
     esc_scope = html.escape(scope_display)
@@ -183,35 +237,103 @@ def _render_authorize_html(
         esc_bid = html.escape(bid)
         esc_lbl = html.escape(label)
         options_html.append(f'<option value="{esc_bid}"{sel}>{esc_lbl} ({esc_bid})</option>')
+
+    merged_hidden = dict(hidden_fields)
+    merged_hidden["lang"] = resolved_lang
     hidden_html = "\n".join(
         f'<input type="hidden" name="{html.escape(k)}" value="{html.escape(v)}" />'
-        for k, v in hidden_fields.items()
+        for k, v in merged_hidden.items()
     )
     err_block = f'<div class="err">{esc_err}</div>' if error_message else ""
 
+    switch_urls = (
+        dict(lang_switch_urls)
+        if lang_switch_urls is not None
+        else _build_oauth_lang_switch_urls(
+            {
+                "response_type": "code",
+                **{k: v for k, v in hidden_fields.items() if k != "lang"},
+            }
+        )
+    )
+    en_href = html.escape(switch_urls.get("en", "/oauth/authorize?lang=en"))
+    zh_href = html.escape(switch_urls.get("zh-CN", "/oauth/authorize?lang=zh-CN"))
+    en_item = (
+        '<span class="lang-active">English</span>'
+        if resolved_lang == "en"
+        else f'<a href="{en_href}">English</a>'
+    )
+    zh_item = (
+        '<span class="lang-active">简体中文</span>'
+        if resolved_lang == "zh-CN"
+        else f'<a href="{zh_href}">简体中文</a>'
+    )
+
+    perm_items_html = "\n".join(
+        f"<li><code>{html.escape(tok)}</code><span>{html.escape(desc)}</span></li>"
+        for tok, desc in _describe_scope_items(scope_display, resolved_lang)
+    )
+
+    page_title = html.escape(t("oauth.page.title", lang=resolved_lang))
+    heading = html.escape(t("oauth.page.heading", lang=resolved_lang))
+    subtitle = html.escape(t("oauth.page.subtitle", lang=resolved_lang))
+    lang_aria = html.escape(t("oauth.page.lang_switch_aria", lang=resolved_lang))
+    client_label = html.escape(t("oauth.page.client_label", lang=resolved_lang))
+    redirect_label = html.escape(t("oauth.page.redirect_label", lang=resolved_lang))
+    scope_label = html.escape(t("oauth.page.scope_label", lang=resolved_lang))
+    perms_title = html.escape(t("oauth.page.permissions_title", lang=resolved_lang))
+    bot_label = html.escape(t("oauth.page.bot_label", lang=resolved_lang))
+    pwd_label = html.escape(t("oauth.page.password_label", lang=resolved_lang))
+    pwd_placeholder = html.escape(t("oauth.page.password_placeholder", lang=resolved_lang))
+    approve_btn = html.escape(t("oauth.page.approve_btn", lang=resolved_lang))
+    deny_btn = html.escape(t("oauth.page.deny_btn", lang=resolved_lang))
+    footer_note = html.escape(t("oauth.page.footer_note", lang=resolved_lang))
+
     return f"""<!doctype html>
-<html lang="zh-CN">
+<html lang="{html.escape(resolved_lang)}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>BotBod 物理终端 OAuth 授权确认</title>
+  <title>{page_title}</title>
   <style>
     body {{
       margin:0; background:#0b0f17; color:#e6edf7; display:flex;
       min-height:100vh; align-items:center; justify-content:center; padding:16px;
-      font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;
+      font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;
     }}
     .card {{
-      width:100%; max-width:440px; background:#141b29; border:1px solid #263248;
+      width:100%; max-width:460px; background:#141b29; border:1px solid #263248;
       border-radius:16px; padding:24px; box-shadow:0 16px 40px rgba(0,0,0,.45);
     }}
+    .topbar {{
+      display:flex; justify-content:space-between; align-items:center;
+      margin-bottom:14px; font-size:12px; color:#8ca3c4;
+    }}
+    .brand {{ font-weight:700; letter-spacing:.04em; color:#7cc4ff; }}
+    .lang-switch {{ display:inline-flex; align-items:center; gap:6px; }}
+    .lang-switch a {{ color:#9bb0cf; text-decoration:none; }}
+    .lang-switch a:hover {{ color:#fff; text-decoration:underline; }}
+    .lang-switch .lang-active {{ color:#fff; font-weight:600; }}
+    .lang-switch .sep {{ color:#465978; }}
     h1 {{ margin:0 0 8px; font-size:20px; color:#fff; }}
     p.sub {{ margin:0 0 16px; font-size:13px; color:#9bb0cf; line-height:1.6; }}
     .box {{
       background:#0e1420; border:1px solid #222e44; border-radius:10px;
-      padding:12px 14px; margin-bottom:16px; font-size:13px; line-height:1.7;
+      padding:12px 14px; margin-bottom:14px; font-size:13px; line-height:1.7;
     }}
-    .box b {{ color:#7cc4ff; }}
+    .box b {{ color:#7cc4ff; word-break:break-word; }}
+    .perms-title {{ font-size:12px; color:#8ca3c4; margin:8px 0 6px; font-weight:600; }}
+    ul.perms {{
+      list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:6px;
+    }}
+    ul.perms li {{
+      display:flex; gap:8px; align-items:flex-start; font-size:12px;
+      color:#b8c7de; line-height:1.45;
+    }}
+    ul.perms code {{
+      flex:0 0 auto; font-size:11px; color:#7cc4ff; background:#152033;
+      border:1px solid #253652; border-radius:6px; padding:1px 6px;
+    }}
     label {{ display:block; font-size:13px; margin:12px 0 6px; color:#c8d6eb; }}
     input[type=password], select {{
       width:100%; box-sizing:border-box; padding:10px 12px; border-radius:10px;
@@ -228,39 +350,50 @@ def _render_authorize_html(
     }}
     .btn-ok {{ background:#2f81f7; color:#fff; }}
     .btn-deny {{ background:#243047; color:#cbd7eb; }}
+    .footer-note {{
+      margin:14px 0 0; font-size:11.5px; color:#768aa8; line-height:1.5; text-align:center;
+    }}
   </style>
 </head>
 <body>
   <form class="card" method="post" action="/oauth/authorize">
-    <h1>授权连接 BotBod 物理硬件</h1>
-    <p class="sub">
-      云端智能体正通过标准 MCP OAuth 2.1 协议申请访问你的 BotBod 中枢。
-      高危操作仍将强制经实体硬件按键审批并写入防篡改审计账本。
-    </p>
+    <div class="topbar">
+      <span class="brand">BotBod OAuth 2.1</span>
+      <nav class="lang-switch" aria-label="{lang_aria}">
+        {en_item}<span class="sep">|</span>{zh_item}
+      </nav>
+    </div>
+    <h1>{heading}</h1>
+    <p class="sub">{subtitle}</p>
     {err_block}
     <div class="box">
-      <div>请求应用：<b>{esc_client}</b></div>
-      <div>回调域名：<b>{esc_host}</b></div>
-      <div>授权权限：<b>{esc_scope}</b></div>
+      <div>{client_label}<b>{esc_client}</b></div>
+      <div>{redirect_label}<b>{esc_host}</b></div>
+      <div>{scope_label}<b>{esc_scope}</b></div>
+      <div class="perms-title">{perms_title}</div>
+      <ul class="perms">
+        {perm_items_html}
+      </ul>
     </div>
     {hidden_html}
     <input type="hidden" name="csrf_token" value="{html.escape(csrf_token)}" />
-    <label for="bot_id">绑定智能体身份</label>
+    <label for="bot_id">{bot_label}</label>
     <select id="bot_id" name="bot_id">
       {"".join(options_html)}
     </select>
-    <label for="admin_password">输入本机中枢管理员口令以确认授权</label>
+    <label for="admin_password">{pwd_label}</label>
     <input
       id="admin_password"
       name="admin_password"
       type="password"
       autocomplete="current-password"
-      placeholder="请输入 BotBod 中枢管理员口令"
+      placeholder="{pwd_placeholder}"
     />
     <div class="actions">
-      <button type="submit" name="decision" value="approve" class="btn-ok">确认授权</button>
-      <button type="submit" name="decision" value="deny" class="btn-deny">拒绝</button>
+      <button type="submit" name="decision" value="approve" class="btn-ok">{approve_btn}</button>
+      <button type="submit" name="decision" value="deny" class="btn-deny">{deny_btn}</button>
     </div>
+    <p class="footer-note">{footer_note}</p>
   </form>
   <script>
     (function () {{
@@ -380,25 +513,29 @@ class McpOAuthServer:
         except Exception:  # noqa: BLE001
             pass
 
-    def register_client(self, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+    def register_client(
+        self, payload: Mapping[str, Any], *, lang: str = "zh-CN"
+    ) -> tuple[int, dict[str, Any]]:
         raw_uris = payload.get("redirect_uris")
         if not isinstance(raw_uris, list) or not raw_uris:
             return 400, {
                 "error": "invalid_redirect_uri",
-                "error_description": "redirect_uris 必须为非空数组",
+                "error_description": t("oauth.error.redirect_uris_empty", lang=lang),
             }
         clean_uris: list[str] = []
         for raw_u in raw_uris:
             if not isinstance(raw_u, str) or not _is_allowed_redirect_uri(raw_u):
                 return 400, {
                     "error": "invalid_redirect_uri",
-                    "error_description": "仅允许 https:// 或本机回环 http:// 回调地址",
+                    "error_description": t("oauth.error.redirect_uri_not_allowed", lang=lang),
                 }
             if raw_u.strip() not in clean_uris:
                 clean_uris.append(raw_u.strip())
 
+        default_client_name = t("oauth.default_client_name", lang=lang)
         client_name = (
-            str(payload.get("client_name") or "MCP 云端智能体").strip()[:96] or "MCP 云端智能体"
+            str(payload.get("client_name") or default_client_name).strip()[:96]
+            or default_client_name
         )
         auth_method = str(payload.get("token_endpoint_auth_method") or "none").strip()
         if auth_method not in {"none", "client_secret_post", "client_secret_basic"}:
@@ -468,15 +605,16 @@ class McpOAuthServer:
             exp = self._csrf_tokens.pop(token, None)
             return exp is not None and exp >= now
 
-    def list_bot_options(self) -> tuple[list[tuple[str, str]], str]:
+    def list_bot_options(self, *, lang: str = "zh-CN") -> tuple[list[tuple[str, str]], str]:
         """收集当前中枢已加载 Bot 列表，并自动推选最匹配的默认绑定身份。"""
+        resolved_lang = normalize_lang(lang, default="zh-CN")
         options: list[tuple[str, str]] = []
         seen: set[str] = set()
         default_bot = ""
         c_handle = getattr(self._runtime, "console_handle", None)
         if c_handle is not None:
             try:
-                cards = c_handle.orchestrator.list_bot_cards()
+                cards = c_handle.orchestrator.list_bot_cards(lang=resolved_lang)
                 default_bot = str(cards.get("default_bot_id") or "")
                 for item in cards.get("bots") or []:
                     bid = str(item.get("bot_id") or "").strip()
@@ -484,7 +622,10 @@ class McpOAuthServer:
                         continue
                     if item.get("enabled"):
                         seen.add(bid)
-                        options.append((bid, str(item.get("display_name") or bid)))
+                        label = str(item.get("display_name") or bid)
+                        if resolved_lang == "en" and _CJK_CHAR_RE.search(label):
+                            label = _BUILTIN_BOT_EN_LABELS.get(bid, bid)
+                        options.append((bid, label))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -500,17 +641,19 @@ class McpOAuthServer:
                 default_bot = options[0][0]
         return options, default_bot
 
-    def verify_console_admin(self, password: str, client_ip: str) -> tuple[bool, str]:
+    def verify_console_admin(
+        self, password: str, client_ip: str, *, lang: str = "zh-CN"
+    ) -> tuple[bool, str]:
         c_handle = getattr(self._runtime, "console_handle", None)
         if c_handle is None or not c_handle.store.is_initialized():
-            return False, "中枢控制台尚未初始化，请先在 http://127.0.0.1:8080 完成首次初始化"
+            return False, t("oauth.error.console_not_initialized", lang=lang)
         try:
-            c_handle.auth.check_rate_limit(client_ip)
+            c_handle.auth.check_rate_limit(client_ip, lang=lang)
         except Exception as exc:  # noqa: BLE001
             return False, str(exc)
         if not verify_admin_password(password, c_handle.store.get_admin_password_hash()):
             c_handle.auth.record_login_failure(client_ip)
-            return False, "管理员口令不正确，请重新输入"
+            return False, t("oauth.error.invalid_password", lang=lang)
         c_handle.auth.reset_login_failures(client_ip)
         return True, ""
 
@@ -551,17 +694,18 @@ class McpOAuthServer:
         *,
         client_id: str,
         client_secret: str,
+        lang: str = "zh-CN",
     ) -> tuple[dict[str, Any] | None, str | None]:
         client = self.get_client(client_id)
         if client is None:
-            return None, "未知的 OAuth client_id"
+            return None, t("oauth.error.unknown_client_id", lang=lang)
         method = str(client.get("token_endpoint_auth_method") or "none")
         if method != "none":
             expected_hash = str(client.get("client_secret_hash") or "")
             if not client_secret or not hmac.compare_digest(
                 _sha256_hex(client_secret), expected_hash
             ):
-                return None, "客户端密钥校验失败"
+                return None, t("oauth.error.invalid_client_secret", lang=lang)
         return client, None
 
     def _mint_token_pair_locked(
@@ -620,16 +764,18 @@ class McpOAuthServer:
         redirect_uri: str = "",
         code_verifier: str = "",
         refresh_token: str = "",
+        lang: str = "zh-CN",
     ) -> tuple[int, dict[str, Any]]:
         if grant_type == "authorization_code":
             if not code or not client_id or not code_verifier:
                 return 400, {
                     "error": "invalid_request",
-                    "error_description": "缺少 code、client_id 或 PKCE code_verifier",
+                    "error_description": t("oauth.error.missing_code_params", lang=lang),
                 }
             _client, auth_err = self._authenticate_token_client(
                 client_id=client_id,
                 client_secret=client_secret,
+                lang=lang,
             )
             if auth_err is not None:
                 return 401, {"error": "invalid_client", "error_description": auth_err}
@@ -639,19 +785,31 @@ class McpOAuthServer:
             if code_rec is None or code_rec["expires_at"] < time.time():
                 return 400, {
                     "error": "invalid_grant",
-                    "error_description": "授权码无效、已过期或已被消费",
+                    "error_description": t("oauth.error.invalid_auth_code", lang=lang),
                 }
             if code_rec["client_id"] != client_id:
-                return 400, {"error": "invalid_grant", "error_description": "client_id 不匹配"}
+                return 400, {
+                    "error": "invalid_grant",
+                    "error_description": t("oauth.error.client_id_mismatch", lang=lang),
+                }
             if redirect_uri and code_rec["redirect_uri"] != redirect_uri:
-                return 400, {"error": "invalid_grant", "error_description": "redirect_uri 不匹配"}
+                return 400, {
+                    "error": "invalid_grant",
+                    "error_description": t("oauth.error.redirect_uri_mismatch", lang=lang),
+                }
 
             try:
                 computed = _pkce_s256_challenge(code_verifier)
             except UnicodeEncodeError:
-                return 400, {"error": "invalid_grant", "error_description": "PKCE 校验器格式非法"}
+                return 400, {
+                    "error": "invalid_grant",
+                    "error_description": t("oauth.error.invalid_pkce_format", lang=lang),
+                }
             if not hmac.compare_digest(computed, str(code_rec["code_challenge"])):
-                return 400, {"error": "invalid_grant", "error_description": "PKCE S256 校验失败"}
+                return 400, {
+                    "error": "invalid_grant",
+                    "error_description": t("oauth.error.pkce_verify_failed", lang=lang),
+                }
 
             with self._lock:
                 tok_resp = self._mint_token_pair_locked(
@@ -674,11 +832,12 @@ class McpOAuthServer:
             if not refresh_token or not client_id:
                 return 400, {
                     "error": "invalid_request",
-                    "error_description": "缺少 refresh_token 或 client_id",
+                    "error_description": t("oauth.error.missing_refresh_params", lang=lang),
                 }
             _client, auth_err = self._authenticate_token_client(
                 client_id=client_id,
                 client_secret=client_secret,
+                lang=lang,
             )
             if auth_err is not None:
                 return 401, {"error": "invalid_client", "error_description": auth_err}
@@ -689,7 +848,7 @@ class McpOAuthServer:
                 if old_access is None:
                     return 400, {
                         "error": "invalid_grant",
-                        "error_description": "刷新令牌无效或已轮转",
+                        "error_description": t("oauth.error.invalid_refresh_token", lang=lang),
                     }
                 old_rec = self._tokens.pop(old_access, None)
                 self._verifier.revoke_opaque_token(old_access)
@@ -699,7 +858,10 @@ class McpOAuthServer:
                     or int(old_rec.get("refresh_expires_at") or 0) < int(time.time())
                 ):
                     self._persist_locked()
-                    return 400, {"error": "invalid_grant", "error_description": "刷新令牌已失效"}
+                    return 400, {
+                        "error": "invalid_grant",
+                        "error_description": t("oauth.error.expired_refresh_token", lang=lang),
+                    }
                 tok_resp = self._mint_token_pair_locked(
                     client_id=client_id,
                     bot_id=str(old_rec.get("bot_id") or "openai-dots-mcp"),
@@ -718,7 +880,11 @@ class McpOAuthServer:
 
         return 400, {
             "error": "unsupported_grant_type",
-            "error_description": f"不支持的授权类型：{grant_type}",
+            "error_description": t(
+                "oauth.error.unsupported_grant_type",
+                lang=lang,
+                grant_type=grant_type,
+            ),
         }
 
 
@@ -819,6 +985,7 @@ def mount_mcp_oauth_to_fastapi(
 
     @app.post("/oauth/register", include_in_schema=False)
     async def post_oauth_register(request: Request) -> JSONResponse:
+        lang = resolve_request_lang(request)
         try:
             body = await request.json()
         except Exception:  # noqa: BLE001
@@ -826,7 +993,7 @@ def mount_mcp_oauth_to_fastapi(
                 status_code=400,
                 content={
                     "error": "invalid_client_metadata",
-                    "error_description": "请求体必须为合法 JSON",
+                    "error_description": t("oauth.error.invalid_json", lang=lang),
                 },
             )
         if not isinstance(body, Mapping):
@@ -834,14 +1001,15 @@ def mount_mcp_oauth_to_fastapi(
                 status_code=400,
                 content={
                     "error": "invalid_client_metadata",
-                    "error_description": "请求体必须为 JSON 对象",
+                    "error_description": t("oauth.error.invalid_json_object", lang=lang),
                 },
             )
-        status_code, resp = oauth.register_client(body)
+        status_code, resp = oauth.register_client(body, lang=lang)
         return JSONResponse(status_code=status_code, content=resp)
 
     @app.get("/oauth/authorize", include_in_schema=False)
     async def get_oauth_authorize(request: Request) -> Response:
+        lang = resolve_request_lang(request)
         qp = request.query_params
         response_type = (qp.get("response_type") or "").strip()
         client_id = (qp.get("client_id") or "").strip()
@@ -857,7 +1025,7 @@ def mount_mcp_oauth_to_fastapi(
                 status_code=400,
                 content={
                     "error": "invalid_request",
-                    "error_description": "未知 client_id 或未注册的 redirect_uri",
+                    "error_description": t("oauth.error.unknown_client_or_redirect", lang=lang),
                 },
             )
         if response_type != "code":
@@ -876,7 +1044,7 @@ def mount_mcp_oauth_to_fastapi(
             )
             return RedirectResponse(url=err_url, status_code=302)
 
-        bot_options, default_bot = oauth.list_bot_options()
+        bot_options, default_bot = oauth.list_bot_options(lang=lang)
         csrf_tok = oauth.issue_csrf()
         page = _render_authorize_html(
             client_name=str(client["client_name"]),
@@ -893,6 +1061,8 @@ def mount_mcp_oauth_to_fastapi(
                 "code_challenge": code_challenge,
                 "code_challenge_method": code_challenge_method,
             },
+            lang=lang,
+            lang_switch_urls=_build_oauth_lang_switch_urls(qp),
         )
         return HTMLResponse(
             content=page,
@@ -908,6 +1078,7 @@ def mount_mcp_oauth_to_fastapi(
     async def post_oauth_authorize(request: Request) -> Response:
         raw_body = (await request.body()).decode("utf-8", errors="ignore")
         form = dict(parse_qsl(raw_body, keep_blank_values=True))
+        lang = resolve_request_lang(request, explicit_lang=form.get("lang"))
         client_id = form.get("client_id", "").strip()
         redirect_uri = form.get("redirect_uri", "").strip()
         state = form.get("state", "")
@@ -923,14 +1094,17 @@ def mount_mcp_oauth_to_fastapi(
         if client is None or redirect_uri not in client["redirect_uris"]:
             return JSONResponse(
                 status_code=400,
-                content={"error": "invalid_request", "error_description": "非法的客户端或回调地址"},
+                content={
+                    "error": "invalid_request",
+                    "error_description": t("oauth.error.invalid_client_or_redirect", lang=lang),
+                },
             )
         if not oauth.consume_csrf(csrf_token):
             return JSONResponse(
                 status_code=403,
                 content={
                     "error": "invalid_request",
-                    "error_description": "授权页 CSRF 令牌已失效，请刷新重试",
+                    "error_description": t("oauth.error.csrf_invalid", lang=lang),
                 },
             )
         if decision != "approve":
@@ -944,11 +1118,13 @@ def mount_mcp_oauth_to_fastapi(
                 status_code=302,
             )
 
-        bot_options, default_bot = oauth.list_bot_options()
+        bot_options, default_bot = oauth.list_bot_options(lang=lang)
         if not _SAFE_BOT_ID_RE.match(bot_id):
             bot_id = default_bot
 
-        ok, err_msg = oauth.verify_console_admin(admin_password, extract_client_ip(request))
+        ok, err_msg = oauth.verify_console_admin(
+            admin_password, extract_client_ip(request), lang=lang
+        )
         if not ok:
             logger.warning(
                 "OAuth 授权页口令校验未通过 (client_id=%s, bot_id=%s)",
@@ -956,6 +1132,15 @@ def mount_mcp_oauth_to_fastapi(
                 bot_id,
             )
             new_csrf = oauth.issue_csrf()
+            switch_params = {
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "state": state,
+                "scope": scope,
+                "code_challenge": code_challenge,
+                "code_challenge_method": code_challenge_method,
+            }
             page = _render_authorize_html(
                 client_name=str(client["client_name"]),
                 redirect_host=urlparse(redirect_uri).netloc or redirect_uri,
@@ -972,9 +1157,17 @@ def mount_mcp_oauth_to_fastapi(
                     "code_challenge_method": code_challenge_method,
                 },
                 error_message=err_msg,
+                lang=lang,
+                lang_switch_urls=_build_oauth_lang_switch_urls(switch_params),
             )
             return HTMLResponse(
-                content=page, status_code=401, headers={"Cache-Control": "no-store"}
+                content=page,
+                status_code=401,
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Frame-Options": "DENY",
+                    "X-Content-Type-Options": "nosniff",
+                },
             )
 
         code = oauth.create_authorization_code(
@@ -996,6 +1189,7 @@ def mount_mcp_oauth_to_fastapi(
 
     @app.post("/oauth/token", include_in_schema=False)
     async def post_oauth_token(request: Request) -> JSONResponse:
+        lang = resolve_request_lang(request)
         ctype = (request.headers.get("content-type") or "").lower()
         params: dict[str, str] = {}
         if "application/json" in ctype:
@@ -1008,7 +1202,9 @@ def mount_mcp_oauth_to_fastapi(
                     status_code=400,
                     content={
                         "error": "invalid_request",
-                        "error_description": "JSON 令牌请求格式非法",
+                        "error_description": t(
+                            "oauth.error.invalid_json_token_request", lang=lang
+                        ),
                     },
                 )
         else:
@@ -1027,6 +1223,7 @@ def mount_mcp_oauth_to_fastapi(
             redirect_uri=(params.get("redirect_uri") or "").strip(),
             code_verifier=(params.get("code_verifier") or "").strip(),
             refresh_token=(params.get("refresh_token") or "").strip(),
+            lang=lang,
         )
         return JSONResponse(
             status_code=status_code,

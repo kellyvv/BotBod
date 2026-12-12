@@ -4,6 +4,18 @@
 // 脚本内部通过 t(key, params) 或 LocalizedError 延迟渲染。
 // 所有文本一律作为纯文本写入 DOM，严禁当作 HTML 解析执行。
 
+import {
+  DEFAULT_LEGACY_LANG_KEYS,
+  SUPPORTED_LANGS,
+  UI_LANG_STORAGE_KEY,
+  applyDocumentTranslations,
+  createTranslator,
+  detectInitialLang,
+  persistLang,
+  syncLangToUrl,
+  tryNormalizeLang,
+} from "./i18n-core.js";
+
 export const STRINGS = Object.freeze({
   "zh-CN": Object.freeze({
     "page.title": "BotBod 网页烧录与配置台",
@@ -220,10 +232,10 @@ export const STRINGS = Object.freeze({
     "install.holdsPort": "Device settings below is connected to a device. Disconnect it there before installing.",
     "install.written": "Written. Checking the version on the device…",
     "install.checking": "Checking the version on the device…",
-    "install.noVersion": "The firmware is written, but the device didn't report its version, so this can't confirm the update. Unplug the device, plug it back in, then use Check version under “Already installed?”.",
+    "install.noVersion": "The firmware is written, but the device didn't report its version, so this can't confirm the update. Unplug the device, plug it back in, then use Check version under \"Already installed?\".",
     "install.wrongVersion": "The update didn't take: the device reports {version}, not {expected}. Install again.",
     "install.wrongVersionUnknown": "The update didn't take: the device reports {version}, not this page's version. Install again.",
-    "install.needToken": "Installed and checked: the device runs {version}. Enter your device token in step 1, then send it under “Already installed?”.",
+    "install.needToken": "Installed and checked: the device runs {version}. Enter your device token in step 1, then send it under \"Already installed?\".",
     "install.sendingToken": "The device runs {version}. Sending configuration and token…",
     "install.tokenFailed": "{version} is installed and checked, but provisioning failed: {error}",
     "install.done": "Done. The device runs {version} and restarts with your BotBod configuration.",
@@ -525,8 +537,9 @@ export const STRINGS = Object.freeze({
   }),
 });
 
-export const LANGUAGES = Object.freeze(Object.keys(STRINGS));
-export const STORAGE_KEY = "botbod-flasher-language";
+export const LANGUAGES = SUPPORTED_LANGS;
+export const STORAGE_KEY = UI_LANG_STORAGE_KEY;
+export const LEGACY_STORAGE_KEYS = DEFAULT_LEGACY_LANG_KEYS;
 
 let current = "en";
 export const language = () => current;
@@ -545,10 +558,13 @@ export function render(value) {
   return value == null ? "" : String(value);
 }
 
+const translateImpl = createTranslator(STRINGS, "en", {
+  getLang: () => current,
+  formatParam: (value) => render(value),
+});
+
 export function t(key, params = {}) {
-  const table = STRINGS[current];
-  const text = Object.hasOwn(table, key) ? table[key] : hasString(key) ? STRINGS.en[key] : key;
-  return text.replace(/\{(\w+)\}/g, (all, name) => (Object.hasOwn(params, name) ? render(params[name]) : all));
+  return translateImpl(key, params);
 }
 
 // 随页面切换语言动态更新信息的错误类。
@@ -563,39 +579,36 @@ export class LocalizedError extends Error {
   }
 }
 
-// 优先读取本地已保存语言；若无则依据浏览器首选语言映射，默认回落英文。
-export function initLanguage({ storage, languages = [] } = {}) {
-  let saved = null;
-  try {
-    saved = storage?.getItem(STORAGE_KEY) ?? null;
-  } catch {}
-  if (LANGUAGES.includes(saved)) {
-    current = saved;
-    return current;
-  }
-  const first = String(languages[0] ?? "").trim();
-  if (/^zh\b/i.test(first)) current = "zh-CN";
-  else if (/^ja\b/i.test(first)) current = "ja";
-  else current = "en";
+// 按统一全栈语言契约探测初始语言：URL ?lang -> 共享存储 -> 旧键平滑迁移 -> 浏览器语言 -> 国际兜底 en。
+export function initLanguage({ storage, languages, search } = {}) {
+  current = detectInitialLang(DEFAULT_LEGACY_LANG_KEYS, {
+    storage: storage === undefined ? null : storage,
+    languages: languages === undefined ? [] : languages,
+    search: search === undefined ? "" : search,
+    defaultLang: "en",
+  });
   return current;
 }
 
-export function setLanguage(lang, { storage } = {}) {
-  if (!LANGUAGES.includes(lang)) return current;
-  current = lang;
-  try {
-    storage?.setItem(STORAGE_KEY, lang);
-  } catch {}
+export function setLanguage(lang, { storage, history, location } = {}) {
+  const normalized = tryNormalizeLang(lang);
+  if (!normalized) return current;
+  current = normalized;
+  if (storage !== undefined) {
+    persistLang(normalized, { storage });
+  }
+  syncLangToUrl(normalized, { history, location });
   return current;
 }
 
 // 同步更新页面 lang、标题及所有标记元素的纯文本和无障碍属性。
 export function translatePage(doc) {
-  doc.documentElement.lang = current;
-  doc.title = t("page.title");
-  for (const el of doc.querySelectorAll("[data-i18n]")) el.textContent = t(el.dataset.i18n);
-  for (const el of doc.querySelectorAll("[data-i18n-label]")) el.setAttribute("aria-label", t(el.dataset.i18nLabel));
-  for (const el of doc.querySelectorAll("[data-lang]")) el.setAttribute("aria-pressed", String(el.dataset.lang === current));
+  applyDocumentTranslations(doc, t, {
+    prefix: "i18n",
+    lang: current,
+    titleKey: "page.title",
+    langButtonAttr: "data-lang",
+  });
 }
 
 // 安全渲染带 **加粗** 与 `代码` 标记的板卡说明，禁止解析 HTML 标签。

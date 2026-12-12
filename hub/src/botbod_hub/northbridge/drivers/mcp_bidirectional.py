@@ -20,6 +20,7 @@ from botbod_hub.core.models import (
     TurnContext,
     TurnModality,
 )
+from botbod_hub.i18n import detect_text_lang, t
 from botbod_hub.northbridge.drivers.base import (
     NorthbridgeDriverBase,
     validate_turn_context,
@@ -100,31 +101,34 @@ class McpBidirectionalDriver(NorthbridgeDriverBase):
                 bot_id=self.bot_id,
                 session_id=msg.session_id,
                 final_state=TaskDoneFinalState.COMPLETED,
-                summary_text=clean[:256] or "已通过双向 MCP 信道完成回复",
+                summary_text=clean[:256] or t("northbridge.driver_err.mcp_replied"),
                 task_id=msg.task_id,
                 node_id=msg.node_id,
             )
         )
 
-    async def health_check(self) -> HealthStatus:
+    async def health_check(self, *, lang: str | None = None) -> HealthStatus:
         unread = self._inbox.list_messages(bot_id=self.bot_id, unread_only=True, limit=50)
         return HealthStatus(
             healthy=True,
             status=HealthState.OK,
             latency_ms=0.2,
-            detail=(
-                f"双向 MCP 语音信箱已就绪（模式：{self._client_kind}，"
-                f"当前待读硬件消息 {len(unread)} 条）"
+            detail=t(
+                "northbridge.driver_err.mcp_inbox_ready",
+                lang=lang,
+                client_kind=self._client_kind,
+                count=len(unread),
             ),
         )
 
     async def dispatch_turn(self, turn_ctx: TurnContext | Mapping[str, Any]) -> DispatchAck:
         ctx = validate_turn_context(turn_ctx)
         user_text = (ctx.text or "").strip()
+        turn_lang = detect_text_lang(user_text) if user_text else None
         if ctx.modality == TurnModality.TEXT and not user_text:
             raise AdapterError(
                 AdapterErrorCode.INVALID_TURN_CONTEXT,
-                "文本轮次内容不能为空",
+                t("northbridge.driver_err.blank_text_turn", lang=turn_lang),
                 retryable=False,
             )
 
@@ -150,20 +154,28 @@ class McpBidirectionalDriver(NorthbridgeDriverBase):
                     bot_id=self.bot_id,
                     session_id=ctx.session_id,
                     state=TerminalState.THINKING,
-                    detail="硬件语音已写入双向 MCP 信箱，等待智能体监听并回复",
+                    detail=t("northbridge.driver_err.mcp_queued_waiting", lang=turn_lang),
                     task_id=task_id,
                     node_id=ctx.node_id,
                 )
             )
         else:
             channel_label = _friendly_channel_label(self.bot_id, self._client_kind)
-            notice_text = f"已记下，但 {channel_label} 通道暂未连线，请在控制台检查隧道并重连"
+            notice_text = t(
+                "northbridge.driver_err.mcp_offline_body",
+                lang=turn_lang,
+                channel_label=channel_label,
+            )
             await self._emit(
                 OutboundEvent.assistant_card(
                     bot_id=self.bot_id,
                     session_id=ctx.session_id,
                     card_id=f"mcp-offline-{task_id}",
-                    title=f"{channel_label} 暂未连线",
+                    title=t(
+                        "northbridge.driver_err.mcp_offline_title",
+                        lang=turn_lang,
+                        channel_label=channel_label,
+                    ),
                     body=notice_text,
                     urgency="normal",
                     ttl_seconds=20,

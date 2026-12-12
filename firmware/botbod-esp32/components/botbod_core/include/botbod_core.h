@@ -272,12 +272,20 @@ typedef struct {
 size_t botbod_portal_render_html(const char *node_id, const char *ap_ssid,
                                  const char *current_hub,
                                  char *out_buf, size_t cap);
+size_t botbod_portal_render_html_lang(const char *node_id, const char *ap_ssid,
+                                      const char *current_hub, bool is_en,
+                                      char *out_buf, size_t cap);
 bool botbod_portal_parse_urlencoded(const char *body, size_t len,
                                     botbod_portal_form_t *out,
                                     char *err_buf, size_t err_cap);
+bool botbod_portal_parse_urlencoded_lang(const char *body, size_t len, bool is_en,
+                                         botbod_portal_form_t *out,
+                                         char *err_buf, size_t err_cap);
 void botbod_portal_wipe_form(botbod_portal_form_t *form);
 bool botbod_portal_apply_form(const botbod_portal_form_t *form,
                               char *err_buf, size_t err_cap);
+bool botbod_portal_apply_form_lang(const botbod_portal_form_t *form, bool is_en,
+                                   char *err_buf, size_t err_cap);
 
 #ifdef __cplusplus
 }

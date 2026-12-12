@@ -335,3 +335,55 @@ test("1.0 开源体验拼图新增控制面接口（隧道、话术、自定义 
   assert.equal(calls[14].init.headers[CSRF_HEADER_NAME], "tok_1_0_csrf");
   assert.deepEqual(JSON.parse(calls[14].init.body), { head: "santa", effect: "snow" });
 });
+
+test("buildStreamWsUrl 与 createConsoleStream 支持 lang 查询参数及无断连在线切语 set_lang", () => {
+  assert.equal(
+    buildStreamWsUrl({ baseUrl: "https://hub.botbod.invalid", lang: "en" }),
+    "wss://hub.botbod.invalid/api/console/stream?lang=en",
+  );
+  assert.equal(
+    buildStreamWsUrl({ baseUrl: "http://127.0.0.1:8080", lang: "zh-CN" }),
+    "ws://127.0.0.1:8080/api/console/stream?lang=zh-CN",
+  );
+
+  const sockets = [];
+  class FakeLangSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.sent = [];
+      this.listeners = new Map();
+      sockets.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, ev = {}) {
+      for (const fn of this.listeners.get(type) ?? []) fn(ev);
+    }
+    send(payload) {
+      this.sent.push(JSON.parse(payload));
+    }
+    close() {}
+  }
+
+  let activeLang = "zh-CN";
+  const stream = createConsoleStream({
+    baseUrl: "http://127.0.0.1:8080",
+    WebSocketImpl: FakeLangSocket,
+    getLanguage: () => activeLang,
+  });
+
+  stream.connect();
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].url, "ws://127.0.0.1:8080/api/console/stream?lang=zh-CN");
+  sockets[0].emit("open");
+  assert.deepEqual(sockets[0].sent, [{ type: "set_lang", lang: "zh-CN" }]);
+
+  activeLang = "en";
+  assert.equal(stream.setLang("en"), true);
+  assert.equal(sockets.length, 1, "切语不得断开重建 WebSocket");
+  assert.deepEqual(sockets[0].sent[1], { type: "set_lang", lang: "en" });
+  stream.disconnect();
+});

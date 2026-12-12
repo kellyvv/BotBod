@@ -164,6 +164,37 @@ test("实盘校验 catalog.json 全部 10 套 60 FPS 角色资产、预览图与
     assert.ok(ids.has(id), `catalog missing required 60 FPS avatar ${id}`);
   }
 
+  // 校验磁盘存在的二进制文件体积与清单 100% 匹配；在 CI 洁净检出无忽略大二进制时跳过 stat，改验清单间互洽
+  async function tryStatSize(url) {
+    try {
+      return (await stat(url)).size;
+    } catch (err) {
+      if (err && err.code === "ENOENT") return null;
+      throw err;
+    }
+  }
+
+  // 校验板卡基础 manifest.json 版本与源码 version.txt 一致，且所有分片体积与磁盘字节 100% 匹配
+  const fwVersionTxt = (
+    await readFile(new URL("../firmware/botbod-esp32/version.txt", webDir), "utf8")
+  ).trim();
+  const baseManifest = JSON.parse(await readFile(new URL("manifest.json", boardDir), "utf8"));
+  assert.equal(baseManifest.version, fwVersionTxt, "基础 manifest.json 版本须与固件 version.txt 一致");
+  assert.equal(catalog.firmware_version, baseManifest.version, "catalog.json 固件版本须与基础 manifest.json 一致");
+  const basePartSizes = new Map();
+  for (const part of baseManifest.builds[0].parts) {
+    assert.ok(Number.isInteger(part.size) && part.size > 0, `基础清单分片 ${part.path} 须声明正整数 size`);
+    basePartSizes.set(`${part.offset}:${part.path}`, part.size);
+    const actualSize = await tryStatSize(new URL(part.path, boardDir));
+    if (actualSize !== null) {
+      assert.equal(
+        part.size,
+        actualSize,
+        `基础清单分片 ${part.path} 声明字节 (${part.size}) 与磁盘实际 (${actualSize}) 不一致`,
+      );
+    }
+  }
+
   for (const avatar of catalog.avatars) {
     assert.equal(avatar.width, 466, avatar.pack_id);
     assert.equal(avatar.height, 466, avatar.pack_id);
@@ -172,33 +203,60 @@ test("实盘校验 catalog.json 全部 10 套 60 FPS 角色资产、预览图与
     assert.ok(avatar.size_bytes > 1024 * 1024 && avatar.size_bytes <= 19 * 1024 * 1024, avatar.pack_id);
     assert.ok(avatar.mmu_hit_frames >= 120, `${avatar.pack_id} MMU hot intro frames`);
 
-    // 验证封面图与 7 态连拍图落盘存在；若本地已拉取 Release 二进制 .bbdv 包则一并严格校验字节数
-    try {
-      const bbdvStat = await stat(new URL(avatar.bbdv_file, boardDir));
-      assert.equal(bbdvStat.size, avatar.size_bytes, avatar.pack_id);
-    } catch (err) {
-      if (err?.code !== "ENOENT") throw err;
+    // 封面图与 7 态连拍图必须随仓库落盘；大体积 .bbdv 仅在磁盘存在时校验精确字节
+    const bbdvSize = await tryStatSize(new URL(avatar.bbdv_file, boardDir));
+    if (bbdvSize !== null) {
+      assert.equal(bbdvSize, avatar.size_bytes, avatar.pack_id);
     }
     assert.ok((await stat(new URL(avatar.thumb, boardDir))).size > 1000, avatar.pack_id);
     assert.ok((await stat(new URL(avatar.sheet, boardDir))).size > 5000, avatar.pack_id);
 
-    // 验证热刷清单与完整五分片清单双双通过 NVS 防护门控
-    const mediaManifest = JSON.parse(await readFile(new URL(avatar.media_manifest, boardDir), "utf8"));
+    // 验证热刷清单与完整五分片清单双双通过 NVS 防护门控、版本同步及分片字节一致性校验
+    const mediaManifestUrl = new URL(avatar.media_manifest, boardDir);
+    const mediaManifest = JSON.parse(await readFile(mediaManifestUrl, "utf8"));
     assert.equal(validateAvatarManifestPayload(mediaManifest, catalog, MEDIA_ONLY_MODE), true);
+    assert.equal(mediaManifest.version, baseManifest.version, `${avatar.pack_id} media manifest version`);
+    for (const part of mediaManifest.builds[0].parts) {
+      assert.equal(part.size, avatar.size_bytes, `${avatar.pack_id} media part size vs catalog`);
+      const actualSize = await tryStatSize(new URL(part.path, mediaManifestUrl));
+      if (actualSize !== null) {
+        assert.equal(part.size, actualSize, `${avatar.pack_id} media part ${part.path} size mismatch`);
+      }
+    }
 
-    const fullManifest = JSON.parse(await readFile(new URL(avatar.full_manifest, boardDir), "utf8"));
+    const fullManifestUrl = new URL(avatar.full_manifest, boardDir);
+    const fullManifest = JSON.parse(await readFile(fullManifestUrl, "utf8"));
     assert.equal(validateAvatarManifestPayload(fullManifest, catalog, FULL_INSTALL_MODE), true);
     assert.equal(fullManifest.builds[0].parts.length, 5, avatar.pack_id);
+    assert.equal(fullManifest.version, baseManifest.version, `${avatar.pack_id} full manifest version`);
+    for (const part of fullManifest.builds[0].parts) {
+      if (part.path.endsWith(".bbdv")) {
+        assert.equal(part.size, avatar.size_bytes, `${avatar.pack_id} full bbdv size vs catalog`);
+      } else {
+        const baseName = part.path.replace(/^\.\.\//, "");
+        assert.equal(
+          part.size,
+          basePartSizes.get(`${part.offset}:${baseName}`),
+          `${avatar.pack_id} full firmware part ${part.path} size vs base manifest`,
+        );
+      }
+      const actualSize = await tryStatSize(new URL(part.path, fullManifestUrl));
+      if (actualSize !== null) {
+        assert.equal(part.size, actualSize, `${avatar.pack_id} full part ${part.path} size mismatch`);
+      }
+    }
   }
 
-  // 验证 avatars.html 存在、引用 avatars-gallery.js 且无过时失实耗时文案
+  // 验证 avatars.html 存在、引用 avatars-gallery.js、无过时失实耗时文案且不暴露私有脚本
   const html = await readFile(new URL("avatars.html", webDir), "utf8");
   assert.ok(html.includes('src="./avatars-gallery.js"'));
   assert.ok(html.includes('id="avatar-grid"'));
   assert.doesNotMatch(html, /7~18|7–18/);
+  assert.doesNotMatch(html, /var\/flash_and_bench\.py/);
 
   const js = await readFile(new URL("avatars-gallery.js", webDir), "utf8");
   assert.doesNotMatch(js, /7~18|7–18/);
+  assert.doesNotMatch(js, /var\/flash_and_bench\.py/);
 });
 
 test("bootAvatarGallery 在解锁按钮前强制预检全部角色清单，拦截非法清单不暴露 manifest 属性", async () => {
@@ -354,7 +412,7 @@ test("bootAvatarGallery 在解锁按钮前强制预检全部角色清单，拦�
 
   await bootAvatarGallery({
     doc,
-    win: {},
+    win: { navigator: { languages: ["zh-CN"] } },
     fetchImpl,
     catalogPath: "cat.json",
     boardPrefix: "p/",
@@ -372,4 +430,15 @@ test("bootAvatarGallery 在解锁按钮前强制预检全部角色清单，拦�
   assert.equal(status.hidden, false);
   assert.match(status.className, /error/);
   assert.match(status.textContent, /恶意篡改包/);
+
+  // 默认英文国际兜底下启动时，界面和阻断告警零中文泄露
+  await bootAvatarGallery({
+    doc,
+    win: {},
+    fetchImpl,
+    catalogPath: "cat.json",
+    boardPrefix: "p/",
+  });
+  assert.match(status.textContent, /Evil/);
+  assert.doesNotMatch(status.textContent, /[\u4e00-\u9fff]/);
 });

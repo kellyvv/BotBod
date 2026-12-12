@@ -3,7 +3,7 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import { Copy01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { GlassButton } from "@/components/liquid-glass";
 import { toast } from "@/components/liquid-glass/glass-toast";
-import { copyToClipboard } from "@/lib/consoleBridge";
+import { copyToClipboard, i18n } from "@/lib/consoleBridge";
 import { cn } from "@/lib/utils";
 
 /** 遵循 Liquid Glass 整屏规则：页面大区块使用克制素雅平面面板，将玻璃质感聚焦于交互控件 */
@@ -141,8 +141,8 @@ export function CopyableBlock({
   label,
   value,
   multiline = false,
-  copyTextLabel = "复制",
-  copiedLabel = "已复制",
+  copyTextLabel,
+  copiedLabel,
 }: {
   label?: string;
   value: string;
@@ -151,12 +151,14 @@ export function CopyableBlock({
   copiedLabel?: string;
 }) {
   const [copied, setCopied] = useState(false);
+  const resolvedCopyLabel = copyTextLabel ?? i18n.tr("common.copy");
+  const resolvedCopiedLabel = copiedLabel ?? i18n.tr("common.copied");
 
   const handleCopy = async () => {
     const ok = await copyToClipboard(value);
     if (ok) {
       setCopied(true);
-      toast.success(copiedLabel);
+      toast.success(resolvedCopiedLabel);
       setTimeout(() => setCopied(false), 1800);
     }
   };
@@ -176,7 +178,7 @@ export function CopyableBlock({
             iconPosition="start"
             onClick={handleCopy}
           >
-            {copied ? copiedLabel : copyTextLabel}
+            {copied ? resolvedCopiedLabel : resolvedCopyLabel}
           </GlassButton>
         </div>
       ) : null}
@@ -195,7 +197,7 @@ export function CopyableBlock({
                 size="sm"
                 material="tinted"
                 className="w-8 shrink-0 !px-0 bg-slate-900/5 text-slate-800 dark:bg-white/10 dark:text-slate-100"
-                aria-label={copyTextLabel}
+                aria-label={resolvedCopyLabel}
                 icon={<HugeiconsIcon icon={copied ? Tick02Icon : Copy01Icon} />}
                 onClick={handleCopy}
               />

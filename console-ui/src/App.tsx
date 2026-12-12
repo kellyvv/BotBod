@@ -73,16 +73,23 @@ function ConsoleRouter() {
   );
 }
 
+function ConsoleToaster() {
+  const { t } = useConsoleStore();
+  return (
+    <GlassToaster
+      side="top"
+      align="end"
+      gather={false}
+      labels={{ less: t("common.collapse"), clear: t("common.clear") }}
+    />
+  );
+}
+
 export function App() {
   return (
     <ConsoleProvider>
       <ConsoleRouter />
-      <GlassToaster
-        side="top"
-        align="end"
-        gather={false}
-        labels={{ less: "收起", clear: "清空" }}
-      />
+      <ConsoleToaster />
     </ConsoleProvider>
   );
 }

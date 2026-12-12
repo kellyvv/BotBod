@@ -70,7 +70,7 @@ export function NorthbridgeAddBotDialog({
   catalog,
   legacyTemplates,
 }: NorthbridgeAddBotDialogProps) {
-  const { api, refreshAll, t } = useConsoleStore();
+  const { api, lang, refreshAll, t } = useConsoleStore();
   const existingSet = useMemo(() => new Set(existingBotIds), [existingBotIds]);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   // 同步互斥锁：阻断同一事件循环或 React 重渲染前的极速双击与交替点击并发提交
@@ -127,8 +127,8 @@ export function NorthbridgeAddBotDialog({
     submittingRef.current = false;
     setShowAdvanced(false);
 
-    // 若外部未附带配方目录，主动拉取
-    if (!catalog && !localCatalog) {
+    // 若外部未附带配方目录，或语言切换后重新打开，主动按当前语言拉取最新配方目录
+    if (!catalog) {
       void api
         .getNorthbridgeRecipes()
         .then((res) => setLocalCatalog(res))
@@ -143,7 +143,7 @@ export function NorthbridgeAddBotDialog({
       .catch(() => setDiscovered([]))
       .finally(() => setDiscovering(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, lang]);
 
   // 弹窗打开期间暂停跨按钮液态融桥，防止窄屏下弹窗底部按钮与背后被遮罩覆盖的页面卡片按钮重叠时发生融桥破形；关闭或卸载时原样恢复
   useEffect(() => {
@@ -222,10 +222,10 @@ export function NorthbridgeAddBotDialog({
       const res = await api.discoverLocalBots();
       setDiscovered(res.candidates || []);
       toast.success(
-        res.count > 0 ? `检测到 ${res.count} 个本机可用 Bot` : "暂未发现本机运行中的 CLI 或本地服务",
+        res.count > 0 ? t("nb.discoverFoundToast", { count: res.count }) : t("nb.discoverNoneToast"),
       );
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "自动发现失败");
+      toast.error(err instanceof Error ? err.message : t("nb.discoverFailedToast"));
     } finally {
       setDiscovering(false);
     }
@@ -234,7 +234,7 @@ export function NorthbridgeAddBotDialog({
   const handleSniffUrl = async () => {
     const cleaned = sniffUrl.trim();
     if (!/^https?:\/\//i.test(cleaned)) {
-      toast.error("请输入以 http:// 或 https:// 开头的地址");
+      toast.error(t("nb.sniffInvalidUrl"));
       return;
     }
     setSniffing(true);
@@ -246,7 +246,7 @@ export function NorthbridgeAddBotDialog({
       setSniffResult(res);
       const matched = recipes.find((r) => r.id === res.recipe_id);
       if (matched) {
-        toast.success(res.summary || `已识别：${matched.name}`);
+        toast.success(res.summary || t("nb.sniffMatchedToast", { name: matched.name }));
         selectRecipeForConfig(matched, {
           displayName: res.display_name || matched.name,
           suggestedId: res.suggested_bot_id || matched.suggested_bot_id,
@@ -255,10 +255,10 @@ export function NorthbridgeAddBotDialog({
           description: res.agent_card?.description || matched.description,
         });
       } else {
-        toast.info(res.summary || "已完成地址嗅探，请在下方挑选配方");
+        toast.info(res.summary || t("nb.sniffFallbackToast"));
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "地址嗅探失败");
+      toast.error(err instanceof Error ? err.message : t("nb.sniffFailedToast"));
     } finally {
       setSniffing(false);
     }
@@ -267,7 +267,7 @@ export function NorthbridgeAddBotDialog({
   const handleSelectDiscovered = (cand: DiscoveredBotCandidateItem) => {
     const matched = recipes.find((r) => r.id === cand.recipe_id);
     if (!matched) {
-      toast.error(`未找到对应配方：${cand.recipe_id}`);
+      toast.error(t("nb.recipeMissingToast", { id: cand.recipe_id }));
       return;
     }
     selectRecipeForConfig(matched, {
@@ -283,7 +283,7 @@ export function NorthbridgeAddBotDialog({
     if (!selectedRecipe) return;
     const cleanId = botId.trim().toLowerCase();
     if (!/^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/.test(cleanId)) {
-      toast.error("Bot 标识须为 3～64 位小写字母、数字或连字符，且首尾不能为连字符");
+      toast.error(t("nb.botIdInvalid"));
       throw new Error("invalid bot_id");
     }
 
@@ -293,7 +293,7 @@ export function NorthbridgeAddBotDialog({
       if (createdBotId && field.secret) continue;
       const val = formValues[field.key];
       if (val === undefined || val === null || String(val).trim() === "") {
-        toast.error(`请填写必填项：${field.label}`);
+        toast.error(t("nb.requiredMissing", { label: field.label }));
         throw new Error(`missing required field: ${field.key}`);
       }
     }
@@ -322,7 +322,7 @@ export function NorthbridgeAddBotDialog({
       setCreatedBotId(cleanId);
       await refreshAll(true);
       if (created && created.ok === false) {
-        const errMsg = created.error || "Bot 已保存但热加载失败，请检查必填项或目标服务状态";
+        const errMsg = created.error || t("nb.reloadFailed");
         setBotReady(false);
         toast.error(errMsg);
         if (runGreet) {
@@ -345,7 +345,7 @@ export function NorthbridgeAddBotDialog({
       })) as { ok?: boolean; error?: string | null };
       await refreshAll(true);
       if (updated && updated.ok === false) {
-        const errMsg = updated.error || "更新配置后热加载失败，请核对必填项";
+        const errMsg = updated.error || t("nb.updateReloadFailed");
         setBotReady(false);
         toast.error(errMsg);
         if (runGreet) {
@@ -363,7 +363,7 @@ export function NorthbridgeAddBotDialog({
     }
 
     if (!runGreet) {
-      toast.success(`已接入「${displayName.trim() || selectedRecipe.name}」并立即热生效`);
+      toast.success(t("nb.connectedToast", { name: displayName.trim() || selectedRecipe.name }));
       onOpenChange(false);
       return;
     }
@@ -375,9 +375,9 @@ export function NorthbridgeAddBotDialog({
       if (res.tts?.audio_base64) {
         playAudioBase64(res.tts.audio_base64, res.tts.mime_type || "audio/wav");
       }
-      toast.success(res.detail || "智能体已打招呼并完成语音验收");
+      toast.success(res.detail || t("nb.greetSuccessToast"));
     } else {
-      toast.error(res.detail || "已创建 Bot，但打招呼测试未收到回复");
+      toast.error(res.detail || t("nb.greetNoReplyToast"));
       throw new Error("bot_greet_failed");
     }
   };
@@ -395,7 +395,7 @@ export function NorthbridgeAddBotDialog({
         !msg.startsWith("missing required field:") &&
         msg !== "bot_reload_failed"
       ) {
-        toast.error(msg || "保存连接失败，请重试");
+        toast.error(msg || t("nb.saveFailedToast"));
       }
     } finally {
       submittingRef.current = false;
@@ -420,7 +420,7 @@ export function NorthbridgeAddBotDialog({
         msg !== "bot_greet_failed" &&
         msg !== "submission_in_progress"
       ) {
-        toast.error(msg || "连接或打招呼失败，请重试");
+        toast.error(msg || t("nb.connectFailedToast"));
       }
       throw err;
     } finally {
@@ -513,7 +513,7 @@ export function NorthbridgeAddBotDialog({
             {field.required ? <span className="ml-1 text-rose-500">*</span> : null}
           </span>
           {field.secret ? (
-            <span className="text-[11px] text-slate-400">安全加密存储，绝不回显</span>
+            <span className="text-[11px] text-slate-400">{t("nb.secretEncryptedHint")}</span>
           ) : null}
         </div>
         <GlassInput
@@ -587,18 +587,18 @@ export function NorthbridgeAddBotDialog({
               />
               <span className="min-w-0">
                 {step === "browse"
-                  ? "智能嗅探与一键接入 Bot"
+                  ? t("nb.titleBrowse")
                   : step === "configure" && selectedRecipe
-                    ? `接入 ${selectedRecipe.name}`
-                    : "使用传统底层模板新增 Bot"}
+                    ? t("nb.titleConfigure", { name: selectedRecipe.name })
+                    : t("nb.titleLegacy")}
               </span>
             </GlassDialogTitle>
             <GlassDialogDescription className="mt-0! text-left text-[13.5px] leading-relaxed sm:text-sm">
               {step === "browse"
-                ? "自动发现本机代理、粘贴任意 URL 识别协议，或从精选配方市场 10 秒接通任意真实 AI Bot。"
+                ? t("nb.descBrowse")
                 : step === "configure" && selectedRecipe
                   ? selectedRecipe.description
-                  : "兼容旧版通用 Webhook 与磁盘适配器模板。"}
+                  : t("nb.descLegacy")}
             </GlassDialogDescription>
           </div>
 
@@ -624,9 +624,11 @@ export function NorthbridgeAddBotDialog({
                           icon={CpuIcon}
                           className="size-4 shrink-0 text-sky-600 dark:text-sky-400"
                         />
-                        <span>本机现成 Bot 自动发现</span>
+                        <span>{t("nb.discoverTitle")}</span>
                         <span className="shrink-0 whitespace-nowrap rounded-full bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300">
-                          {discovering ? "扫描中..." : `${discovered.length} 项就绪`}
+                          {discovering
+                            ? t("nb.discoverScanning")
+                            : t("nb.discoverReadyCount", { count: discovered.length })}
                         </span>
                       </div>
                       <GlassButton
@@ -638,15 +640,13 @@ export function NorthbridgeAddBotDialog({
                         iconPosition="start"
                         onClick={() => void handleRunDiscover()}
                       >
-                        重新扫描
+                        {t("nb.discoverRescan")}
                       </GlassButton>
                     </div>
 
                     {discovered.length === 0 ? (
                       <p className="text-xs text-slate-600 dark:text-slate-400">
-                        {discovering
-                          ? "正在静默检测本机 Claude Code / Codex / Gemini / OpenClaw 及常见本地端口..."
-                          : "当前未检测到本机运行的 CLI 代理或本地端口服务，可直接粘贴地址或从下方配方市场挑选。"}
+                        {discovering ? t("nb.discoverScanningHint") : t("nb.discoverEmptyHint")}
                       </p>
                     ) : (
                       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -671,7 +671,7 @@ export function NorthbridgeAddBotDialog({
                               </div>
                             </div>
                             <span className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-sky-700 group-hover:translate-x-0.5 dark:text-sky-300">
-                              接管
+                              {t("nb.discoverAdopt")}
                               <HugeiconsIcon icon={ArrowRight01Icon} className="size-3.5" />
                             </span>
                           </button>
@@ -693,7 +693,7 @@ export function NorthbridgeAddBotDialog({
                         icon={Link01Icon}
                         className="size-4 shrink-0 text-indigo-600 dark:text-indigo-400"
                       />
-                      <span>贴任意地址自动识别协议（Paste Anything）</span>
+                      <span>{t("nb.sniffTitle")}</span>
                     </div>
                     <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[minmax(0,1fr)_180px_auto]">
                       <GlassInput
@@ -702,7 +702,7 @@ export function NorthbridgeAddBotDialog({
                         className="w-full min-w-0"
                         value={sniffUrl}
                         onValueChange={setSniffUrl}
-                        placeholder="https://... 或 http://127.0.0.1:18789（支持 A2A / OpenClaw / Ollama / Dify / OpenAI / Satori）"
+                        placeholder={t("nb.sniffUrlPlaceholder")}
                         clearLabel={t("common.clear")}
                       />
                       <GlassInput
@@ -712,7 +712,7 @@ export function NorthbridgeAddBotDialog({
                         className="w-full min-w-0"
                         value={sniffApiKey}
                         onValueChange={setSniffApiKey}
-                        placeholder="可选 API Key / Token"
+                        placeholder={t("nb.sniffKeyPlaceholder")}
                         clearLabel={t("common.clear")}
                       />
                       <GlassButton
@@ -722,7 +722,7 @@ export function NorthbridgeAddBotDialog({
                         disabled={sniffing || !sniffUrl.trim()}
                         onClick={() => void handleSniffUrl()}
                       >
-                        {sniffing ? "嗅探中..." : "自动识别"}
+                        {sniffing ? t("nb.sniffRunning") : t("nb.sniffBtn")}
                       </GlassButton>
                     </div>
                     {sniffResult ? (
@@ -735,7 +735,7 @@ export function NorthbridgeAddBotDialog({
                 <div className="min-w-0 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-[13px] font-semibold text-slate-900 dark:text-white">
-                      精选北桥配方市场（{recipes.length} 份官方即用配方）
+                      {t("nb.marketTitle", { count: recipes.length })}
                     </div>
                     <button
                       type="button"
@@ -748,7 +748,7 @@ export function NorthbridgeAddBotDialog({
                       }}
                       className="cursor-pointer text-xs font-medium text-slate-500 hover:text-sky-700 hover:underline dark:text-slate-400 dark:hover:text-sky-300"
                     >
-                      改用传统底层模板 →
+                      {t("nb.useLegacyLink")}
                     </button>
                   </div>
 
@@ -763,7 +763,7 @@ export function NorthbridgeAddBotDialog({
                           : "bg-slate-900/[0.06] text-slate-700 hover:bg-slate-900/[0.1] dark:bg-white/10 dark:text-slate-300",
                       )}
                     >
-                      全部 ({recipes.length})
+                      {t("nb.categoryAll", { count: recipes.length })}
                     </button>
                     {categories.map((cat) => (
                       <button
@@ -850,7 +850,7 @@ export function NorthbridgeAddBotDialog({
                     }}
                     className="shrink-0 cursor-pointer text-xs font-medium text-sky-700 hover:underline disabled:cursor-not-allowed disabled:opacity-40 dark:text-sky-300"
                   >
-                    ← 更换配方
+                    {t("nb.changeRecipe")}
                   </button>
                 </div>
 
@@ -863,7 +863,7 @@ export function NorthbridgeAddBotDialog({
                 {sniffResult?.agent_card?.skills?.length ? (
                   <GlassCard className="space-y-2 p-3.5" blur={6}>
                     <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                      已自动解析 A2A 智能体技能（{sniffResult.agent_card.skills.length} 项）
+                      {t("nb.a2aSkillsTitle", { count: sniffResult.agent_card.skills.length })}
                     </div>
                     <div className="flex flex-wrap gap-1.5">
                       {sniffResult.agent_card.skills.slice(0, 8).map((s) => (
@@ -881,7 +881,7 @@ export function NorthbridgeAddBotDialog({
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <label className="block min-w-0 space-y-1.5">
                     <span className="block text-[13px] font-medium text-slate-700 dark:text-slate-300">
-                      显示名称
+                      {t("nb.displayNameLabel")}
                     </span>
                     <GlassInput
                       size="md"
@@ -895,7 +895,7 @@ export function NorthbridgeAddBotDialog({
                   </label>
                   <label className="block min-w-0 space-y-1.5">
                     <span className="block text-[13px] font-medium text-slate-700 dark:text-slate-300">
-                      Bot 唯一标识
+                      {t("nb.botIdLabel")}
                     </span>
                     <GlassInput
                       size="md"
@@ -920,10 +920,10 @@ export function NorthbridgeAddBotDialog({
                 <div className="flex items-center justify-between gap-4 rounded-2xl border border-slate-900/[0.06] bg-white/50 px-4 py-3 dark:border-white/[0.08] dark:bg-white/[0.03]">
                   <div className="min-w-0">
                     <div className="text-[13px] font-medium text-slate-900 dark:text-slate-100">
-                      设为默认主力智能体
+                      {t("nb.makeDefaultTitle")}
                     </div>
                     <div className="text-xs text-slate-500 dark:text-slate-400">
-                      开启后，按住物理硬件侧键说话默认直接路由到该 Bot
+                      {t("nb.makeDefaultDesc")}
                     </div>
                   </div>
                   <Switch
@@ -945,7 +945,8 @@ export function NorthbridgeAddBotDialog({
                     >
                       <HugeiconsIcon icon={Wrench01Icon} className="size-3.5" />
                       <span>
-                        高级参数（{advancedFields.length} 项）{showAdvanced ? "（收起）" : "（展开）"}
+                        {t("nb.advancedParams", { count: advancedFields.length })} (
+                        {showAdvanced ? t("common.collapse") : t("common.expand")})
                       </span>
                     </button>
                     {showAdvanced ? (
@@ -972,7 +973,7 @@ export function NorthbridgeAddBotDialog({
                     </div>
                     {greetResult.reply_text ? (
                       <p className="break-words rounded-xl bg-white/60 px-3 py-2 text-[13px] text-slate-900 dark:bg-black/20 dark:text-slate-100">
-                        「{greetResult.reply_text}」
+                        {t("bots.greetReply", { text: greetResult.reply_text })}
                       </p>
                     ) : null}
                   </div>
@@ -989,7 +990,7 @@ export function NorthbridgeAddBotDialog({
                     onClick={() => setStep("browse")}
                     className="cursor-pointer text-xs font-medium text-sky-700 hover:underline dark:text-sky-300"
                   >
-                    ← 返回智能嗅探与配方市场
+                    {t("nb.backToMarket")}
                   </button>
                 </div>
                 <GlassSelect
@@ -1104,7 +1105,7 @@ export function NorthbridgeAddBotDialog({
                       iconPosition="start"
                       onClick={() => void handleSaveOnly()}
                     >
-                      {savingOnly ? "保存中..." : "仅保存连接"}
+                      {savingOnly ? t("nb.saveOnlySaving") : t("nb.saveOnlyBtn")}
                     </GlassButton>
                   ) : null}
                 </div>
@@ -1113,13 +1114,13 @@ export function NorthbridgeAddBotDialog({
                   material="tinted"
                   className="w-full justify-center bg-slate-900 text-white sm:w-auto dark:bg-sky-500 dark:text-white"
                   disabled={savingOnly}
-                  pendingLabel="连接并打招呼中..."
-                  successLabel="验收通过"
-                  errorLabel="再试一次"
+                  pendingLabel={t("nb.connectGreetPending")}
+                  successLabel={t("nb.connectGreetSuccess")}
+                  errorLabel={t("nb.connectGreetError")}
                   resetAfter={1800}
                   onAction={handleConnectAndGreet}
                 >
-                  {createdBotId && botReady ? "再打个招呼试听" : "连接并让硬件打个招呼"}
+                  {createdBotId && botReady ? t("nb.connectGreetAgain") : t("nb.connectGreetBtn")}
                 </GlassActionButton>
               </>
             ) : (

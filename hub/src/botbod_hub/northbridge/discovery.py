@@ -12,9 +12,19 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from botbod_hub.i18n import t
 from botbod_hub.northbridge.drivers.a2a import fetch_agent_card
 from botbod_hub.northbridge.drivers.base import is_loopback_url, validate_http_url
 from botbod_hub.northbridge.recipes import DRIVER_METADATA
+
+
+def _driver_short_label(driver_id: str, lang: str | None) -> str:
+    key = f"northbridge.driver.{driver_id}.short_label"
+    translated = t(key, lang=lang)
+    if translated != key:
+        return translated
+    return str(DRIVER_METADATA.get(driver_id, {}).get("short_label", driver_id))
+
 
 _CLI_PROBES: tuple[dict[str, Any], ...] = (
     {
@@ -22,11 +32,8 @@ _CLI_PROBES: tuple[dict[str, Any], ...] = (
         "recipe_id": "claude-code",
         "driver": "acp-local",
         "binary": "claude",
-        "display_name": "本机 Claude Code",
-        "description": (
-            "检测到本机已安装 Claude Code，零公网、免 API Key 直接接管"
-            "并支持实体按键审批。"
-        ),
+        "name_key": "northbridge.discover.cli.claude-code.name",
+        "desc_key": "northbridge.discover.cli.claude-code.desc",
         "prefill": {"command": "claude", "protocol_mode": "acp"},
     },
     {
@@ -34,8 +41,8 @@ _CLI_PROBES: tuple[dict[str, Any], ...] = (
         "recipe_id": "codex-cli",
         "driver": "acp-local",
         "binary": "codex",
-        "display_name": "本机 OpenAI Codex CLI",
-        "description": "检测到本机已安装 Codex CLI，复用本地登录订阅直连硬件语音。",
+        "name_key": "northbridge.discover.cli.codex-cli.name",
+        "desc_key": "northbridge.discover.cli.codex-cli.desc",
         "prefill": {"command": "codex", "protocol_mode": "acp"},
     },
     {
@@ -43,8 +50,8 @@ _CLI_PROBES: tuple[dict[str, Any], ...] = (
         "recipe_id": "gemini-cli",
         "driver": "acp-local",
         "binary": "gemini",
-        "display_name": "本机 Gemini CLI",
-        "description": "检测到本机已安装 Gemini CLI，零公网穿透一键接入。",
+        "name_key": "northbridge.discover.cli.gemini-cli.name",
+        "desc_key": "northbridge.discover.cli.gemini-cli.desc",
         "prefill": {"command": "gemini", "protocol_mode": "acp"},
     },
     {
@@ -52,8 +59,8 @@ _CLI_PROBES: tuple[dict[str, Any], ...] = (
         "recipe_id": "openclaw-acp",
         "driver": "acp-local",
         "binary": "openclaw",
-        "display_name": "本机 OpenClaw ACP 代理",
-        "description": "检测到本机已安装 openclaw 命令，可通过本地 ACP 协议直接驱动。",
+        "name_key": "northbridge.discover.cli.openclaw-acp.name",
+        "desc_key": "northbridge.discover.cli.openclaw-acp.desc",
         "prefill": {"command": "openclaw", "args": "acp", "protocol_mode": "acp"},
     },
 )
@@ -63,54 +70,51 @@ _LOCAL_PORT_PROBES: tuple[dict[str, Any], ...] = (
         "id": "openclaw-local",
         "recipe_id": "openclaw",
         "driver": "http-declarative",
-        "display_name": "本机 OpenClaw 网关",
+        "name_key": "northbridge.discover.port.openclaw-local.name",
+        "desc_key": "northbridge.discover.port.openclaw-local.desc",
         "base_url": "http://127.0.0.1:18789",
         "probe_paths": ("/health", "/v1/models"),
         "method": "GET",
-        "description": "检测到本机 18789 端口运行着 OpenClaw Gateway，一键流式接入。",
     },
     {
         "id": "ollama-local",
         "recipe_id": "ollama",
         "driver": "http-declarative",
-        "display_name": "本机 Ollama 大模型",
+        "name_key": "northbridge.discover.port.ollama-local.name",
+        "desc_key": "northbridge.discover.port.ollama-local.desc",
         "base_url": "http://127.0.0.1:11434",
         "probe_paths": ("/api/tags", "/v1/models"),
         "method": "GET",
-        "description": "检测到本机 11434 端口运行着 Ollama，免 API Key 即连即聊。",
     },
     {
         "id": "open-webui-local",
         "recipe_id": "open-webui",
         "driver": "http-declarative",
-        "display_name": "本机 Open WebUI",
+        "name_key": "northbridge.discover.port.open-webui-local.name",
+        "desc_key": "northbridge.discover.port.open-webui-local.desc",
         "base_url": "http://127.0.0.1:3000",
         "probe_paths": ("/api/config",),
         "method": "GET",
-        "description": "检测到本机 3000 端口运行着 Open WebUI 服务。",
     },
     {
         "id": "n8n-local",
         "recipe_id": "n8n",
         "driver": "http-declarative",
-        "display_name": "本机 n8n 工作流引擎",
+        "name_key": "northbridge.discover.port.n8n-local.name",
+        "desc_key": "northbridge.discover.port.n8n-local.desc",
         "base_url": "http://127.0.0.1:5678",
         "probe_paths": ("/healthz",),
         "method": "GET",
-        "description": "检测到本机 5678 端口运行着 n8n 工作流引擎。",
     },
     {
         "id": "satori-local",
         "recipe_id": "satori",
         "driver": "im-gateway",
-        "display_name": "本机 Satori IM 网关",
+        "name_key": "northbridge.discover.port.satori-local.name",
+        "desc_key": "northbridge.discover.port.satori-local.desc",
         "base_url": "http://127.0.0.1:5140",
         "probe_paths": ("/v1/login.get",),
         "method": "POST",
-        "description": (
-            "检测到本机 5140 端口运行着 Satori 统一 IM 协议服务"
-            "（Koishi / 社区适配器）。"
-        ),
     },
 )
 
@@ -163,13 +167,12 @@ class DiscoveredBotCandidate:
     prefill: dict[str, Any] = field(default_factory=dict)
     models: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
-        meta = DRIVER_METADATA.get(self.driver, {})
+    def to_dict(self, *, lang: str | None = None) -> dict[str, Any]:
         return {
             "id": self.id,
             "recipe_id": self.recipe_id,
             "driver": self.driver,
-            "driver_label": meta.get("short_label", self.driver),
+            "driver_label": _driver_short_label(self.driver, lang),
             "kind": self.kind,
             "display_name": self.display_name,
             "description": self.description,
@@ -187,6 +190,7 @@ async def discover_local_bots(
     http_transport: httpx.AsyncBaseTransport | None = None,
     port_probes: Sequence[Mapping[str, Any]] | None = None,
     probe_timeout_s: float = 0.45,
+    lang: str | None = None,
 ) -> dict[str, Any]:
     """静默并发扫描本机已安装的自主 CLI 代理与本地常用 Bot 服务端口。"""
     finder = which_fn or shutil.which
@@ -202,9 +206,11 @@ async def discover_local_bots(
                     recipe_id=str(item["recipe_id"]),
                     driver=str(item["driver"]),
                     kind="cli",
-                    display_name=str(item["display_name"]),
-                    description=str(item["description"]),
-                    detected_detail=f"已检测到本机可执行文件：{found_path}",
+                    display_name=t(str(item["name_key"]), lang=lang),
+                    description=t(str(item["desc_key"]), lang=lang),
+                    detected_detail=t(
+                        "northbridge.discover.cli.detail", lang=lang, path=found_path
+                    ),
                     suggested_bot_id=str(item["recipe_id"]),
                     prefill=dict(item["prefill"]),
                 )
@@ -292,9 +298,19 @@ async def discover_local_bots(
                 except Exception:  # noqa: BLE001
                     pass
 
-            detail = f"本机端口 {base_url} 在线（HTTP {resp.status_code}）"
+            detail = t(
+                "northbridge.discover.port.detail_online",
+                lang=lang,
+                base_url=base_url,
+                status=resp.status_code,
+            )
             if models:
-                detail = f"{base_url} 在线，已发现 {len(models)} 个可用模型"
+                detail = t(
+                    "northbridge.discover.port.detail_models",
+                    lang=lang,
+                    base_url=base_url,
+                    count=len(models),
+                )
 
             prefill: dict[str, Any] = {"base_url": base_url}
             if recipe_id == "satori":
@@ -304,13 +320,23 @@ async def discover_local_bots(
             elif models:
                 prefill["model"] = models[0]
 
+            disp_name = (
+                t(str(spec["name_key"]), lang=lang)
+                if spec.get("name_key")
+                else str(spec.get("display_name") or recipe_id)
+            )
+            desc_text = (
+                t(str(spec["desc_key"]), lang=lang)
+                if spec.get("desc_key")
+                else str(spec.get("description") or "")
+            )
             return DiscoveredBotCandidate(
                 id=str(spec["id"]),
                 recipe_id=recipe_id,
                 driver=str(spec["driver"]),
                 kind="local_service",
-                display_name=str(spec["display_name"]),
-                description=str(spec["description"]),
+                display_name=disp_name,
+                description=desc_text,
                 detected_detail=detail,
                 suggested_bot_id=recipe_id,
                 prefill=prefill,
@@ -330,7 +356,7 @@ async def discover_local_bots(
     return {
         "ok": True,
         "count": len(candidates),
-        "candidates": [c.to_dict() for c in candidates],
+        "candidates": [c.to_dict(lang=lang) for c in candidates],
     }
 
 
@@ -341,9 +367,10 @@ async def sniff_bot_url(
     http_client: httpx.AsyncClient | None = None,
     http_transport: httpx.AsyncBaseTransport | None = None,
     timeout_s: float = 3.5,
+    lang: str | None = None,
 ) -> dict[str, Any]:
     """智能地址嗅探（Paste Anything）：贴任意 URL 自动探测协议、配方、模型与预填配置。"""
-    normalized = validate_http_url(url, field_name="url")
+    normalized = validate_http_url(url, field_name="url", lang=lang)
     parsed_url = urlsplit(normalized)
     host_label = parsed_url.hostname or "remote"
     path_lower = (parsed_url.path or "").lower()
@@ -363,14 +390,11 @@ async def sniff_bot_url(
             "protocol": "mcp",
             "recipe_id": "grok-mcp",
             "driver": "mcp-bidirectional",
-            "driver_label": DRIVER_METADATA["mcp-bidirectional"]["short_label"],
-            "display_name": "双向 MCP 语音连接器",
+            "driver_label": _driver_short_label("mcp-bidirectional", lang),
+            "display_name": t("northbridge.sniff.mcp.name", lang=lang),
             "suggested_bot_id": "mcp-connector",
             "confidence": "high",
-            "summary": (
-                "检测到 MCP 端点路径（/mcp）：如果对方是纯 MCP 客户端（Grok / ChatGPT / Claude），"
-                "请使用双向 MCP 语音信箱配方，并将本中枢的 /mcp/channel 地址填给对方。"
-            ),
+            "summary": t("northbridge.sniff.mcp.summary", lang=lang),
             "prefill": {"client_kind": "mcp_connector"},
             "models": [],
         }
@@ -402,20 +426,29 @@ async def sniff_bot_url(
             timeout_s=timeout_s,
         )
         if card is not None:
+            mode_str = t(
+                "northbridge.sniff.a2a.streaming"
+                if card.streaming
+                else "northbridge.sniff.a2a.sync",
+                lang=lang,
+            )
             return {
                 "ok": True,
                 "detected": True,
                 "protocol": "a2a",
                 "recipe_id": "a2a-agent",
                 "driver": "a2a",
-                "driver_label": DRIVER_METADATA["a2a"]["short_label"],
+                "driver_label": _driver_short_label("a2a", lang),
                 "display_name": card.name,
                 "suggested_bot_id": _slugify_bot_id(card.name, "a2a-agent"),
                 "confidence": "high",
-                "summary": (
-                    f"已自动发现 A2A 智能体「{card.name}」（v{card.version}，"
-                    f"{len(card.skills)} 项技能，"
-                    f"{'支持流式输出' if card.streaming else '同步模式'}）"
+                "summary": t(
+                    "northbridge.sniff.a2a.summary",
+                    lang=lang,
+                    name=card.name,
+                    version=card.version,
+                    skills=len(card.skills),
+                    mode=mode_str,
                 ),
                 "prefill": {
                     "agent_url": root_url,
@@ -439,13 +472,12 @@ async def sniff_bot_url(
                         "protocol": "ollama",
                         "recipe_id": "ollama",
                         "driver": "http-declarative",
-                        "driver_label": DRIVER_METADATA["http-declarative"]["short_label"],
+                        "driver_label": _driver_short_label("http-declarative", lang),
                         "display_name": f"Ollama ({host_label})",
                         "suggested_bot_id": "ollama-bot",
                         "confidence": "high",
-                        "summary": (
-                            f"识别为 Ollama 本地大模型服务，"
-                            f"共发现 {len(models)} 个已下载模型"
+                        "summary": t(
+                            "northbridge.sniff.ollama.summary", lang=lang, count=len(models)
                         ),
                         "prefill": {
                             "base_url": root_url,
@@ -516,13 +548,12 @@ async def sniff_bot_url(
                 "protocol": "openclaw",
                 "recipe_id": "openclaw",
                 "driver": "http-declarative",
-                "driver_label": DRIVER_METADATA["http-declarative"]["short_label"],
-                "display_name": "OpenClaw 网关",
+                "driver_label": _driver_short_label("http-declarative", lang),
+                "display_name": t("northbridge.sniff.openclaw.name", lang=lang),
                 "suggested_bot_id": "openclaw-bot",
                 "confidence": "high",
-                "summary": (
-                    f"已识别为 OpenClaw Gateway（支持 OpenResponses 流式协议，"
-                    f"发现 {len(models_found)} 个智能体/模型）"
+                "summary": t(
+                    "northbridge.sniff.openclaw.summary", lang=lang, count=len(models_found)
                 ),
                 "prefill": {
                     "base_url": root_url,
@@ -540,16 +571,17 @@ async def sniff_bot_url(
                 "protocol": preset,
                 "recipe_id": "openai-compatible",
                 "driver": "http-declarative",
-                "driver_label": DRIVER_METADATA["http-declarative"]["short_label"],
-                "display_name": f"流式对话网关 ({host_label})",
+                "driver_label": _driver_short_label("http-declarative", lang),
+                "display_name": t("northbridge.sniff.openai.name", lang=lang, host=host_label),
                 "suggested_bot_id": _slugify_bot_id(host_label, "openai-bot"),
                 "confidence": "high",
                 "summary": (
-                    "识别为 OpenAI / OpenResponses 兼容流式接口"
-                    + (
-                        "（需要填写 API Key）"
-                        if openai_auth_required
-                        else f"（发现 {len(models_found)} 个模型）"
+                    t("northbridge.sniff.openai.summary_auth", lang=lang)
+                    if openai_auth_required
+                    else t(
+                        "northbridge.sniff.openai.summary_models",
+                        lang=lang,
+                        count=len(models_found),
                     )
                 ),
                 "prefill": {
@@ -582,11 +614,11 @@ async def sniff_bot_url(
                         "protocol": "open-webui",
                         "recipe_id": "open-webui",
                         "driver": "http-declarative",
-                        "driver_label": DRIVER_METADATA["http-declarative"]["short_label"],
+                        "driver_label": _driver_short_label("http-declarative", lang),
                         "display_name": f"Open WebUI ({host_label})",
                         "suggested_bot_id": "open-webui-bot",
                         "confidence": "high",
-                        "summary": "已识别为 Open WebUI 自托管服务（支持流式对话）",
+                        "summary": t("northbridge.sniff.open_webui.summary", lang=lang),
                         "prefill": {
                             "base_url": root_url,
                             "model": first_model,
@@ -615,11 +647,13 @@ async def sniff_bot_url(
                         "protocol": "dify",
                         "recipe_id": "dify",
                         "driver": "http-declarative",
-                        "driver_label": DRIVER_METADATA["http-declarative"]["short_label"],
-                        "display_name": f"Dify 应用 ({host_label})",
+                        "driver_label": _driver_short_label("http-declarative", lang),
+                        "display_name": t(
+                            "northbridge.sniff.dify.name", lang=lang, host=host_label
+                        ),
                         "suggested_bot_id": "dify-bot",
                         "confidence": "high",
-                        "summary": "已识别为 Dify 应用 / 工作流接口（原生 SSE 流式播报）",
+                        "summary": t("northbridge.sniff.dify.summary", lang=lang),
                         "prefill": {
                             "base_url": root_url,
                             **({"api_key": clean_key} if clean_key else {}),
@@ -635,11 +669,11 @@ async def sniff_bot_url(
                     "protocol": "dify",
                     "recipe_id": "dify",
                     "driver": "http-declarative",
-                    "driver_label": DRIVER_METADATA["http-declarative"]["short_label"],
-                    "display_name": "Dify 应用 / 工作流",
+                    "driver_label": _driver_short_label("http-declarative", lang),
+                    "display_name": t("northbridge.sniff.dify.name_generic", lang=lang),
                     "suggested_bot_id": "dify-bot",
                     "confidence": "medium",
-                    "summary": "疑似 Dify 应用接口（返回 401，请补充应用 API Key）",
+                    "summary": t("northbridge.sniff.dify.summary_auth", lang=lang),
                     "prefill": {
                         "base_url": root_url,
                         **({"api_key": clean_key} if clean_key else {}),
@@ -663,14 +697,13 @@ async def sniff_bot_url(
                         "protocol": "satori",
                         "recipe_id": "satori",
                         "driver": "im-gateway",
-                        "driver_label": DRIVER_METADATA["im-gateway"]["short_label"],
-                        "display_name": f"Satori 网关 ({host_label})",
+                        "driver_label": _driver_short_label("im-gateway", lang),
+                        "display_name": t(
+                            "northbridge.sniff.satori.name", lang=lang, host=host_label
+                        ),
                         "suggested_bot_id": "satori-bot",
                         "confidence": "high",
-                        "summary": (
-                            "已识别为 Satori 统一 IM 协议网关，"
-                            "可免穿透对接 QQ / 微信 / 企微等通道"
-                        ),
+                        "summary": t("northbridge.sniff.satori.summary", lang=lang),
                         "prefill": {
                             "satori_base_url": root_url,
                             "provider": "satori",
@@ -689,17 +722,19 @@ async def sniff_bot_url(
             "protocol": "n8n" if is_n8n else "webhook",
             "recipe_id": "n8n",
             "driver": "http-declarative",
-            "driver_label": DRIVER_METADATA["http-declarative"]["short_label"],
-            "display_name": f"{'n8n 工作流' if is_n8n else '自定义 HTTP Bot'} ({host_label})",
+            "driver_label": _driver_short_label("http-declarative", lang),
+            "display_name": t(
+                "northbridge.sniff.n8n.name" if is_n8n else "northbridge.sniff.webhook.name",
+                lang=lang,
+                host=host_label,
+            ),
             "suggested_bot_id": "n8n-bot" if is_n8n else _slugify_bot_id(host_label, "http-bot"),
             "confidence": "medium" if is_n8n else "fallback",
-            "summary": (
-                "识别为 n8n Webhook 工作流入口，已自动套用 n8n 配方"
+            "summary": t(
+                "northbridge.sniff.n8n.summary"
                 if is_n8n
-                else (
-                    "未命中标准发现端点，已降级推荐通用声明式 HTTP / Webhook 配方"
-                    "（也可手动从下方配方市场选择）"
-                )
+                else "northbridge.sniff.webhook.summary",
+                lang=lang,
             ),
             "prefill": {
                 "webhook_url": normalized,

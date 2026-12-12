@@ -13,6 +13,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from botbod_hub.i18n import load_locale_catalog, normalize_lang, t, t_list
+
 logger = logging.getLogger(__name__)
 
 DriverId = Literal[
@@ -139,6 +141,52 @@ CATEGORY_LABELS: dict[str, dict[str, str]] = {
 }
 
 
+def _lookup_recipe_i18n(key: str, lang: str, fallback: Any) -> Any:
+    """按语言查找北桥配方/驱动词典条目，未登记时回退原始值（兼容用户自定义 YAML 配方）。"""
+    resolved = normalize_lang(lang, default="zh-CN")
+    cat = load_locale_catalog(resolved)
+    if key in cat:
+        return cat[key]
+    return fallback
+
+
+def get_driver_metadata(driver_id: str, *, lang: str = "zh-CN") -> dict[str, Any]:
+    """返回指定协议驱动的本地化元数据副本。"""
+    base = DRIVER_METADATA.get(driver_id)
+    if base is None:
+        return {"id": driver_id, "name": driver_id, "short_label": driver_id, "description": ""}
+    resolved = normalize_lang(lang, default="zh-CN")
+    item = copy.deepcopy(base)
+    if resolved != "zh-CN":
+        item["name"] = t(f"northbridge.driver.{driver_id}.name", lang=resolved)
+        item["short_label"] = t(f"northbridge.driver.{driver_id}.short_label", lang=resolved)
+        item["description"] = t(f"northbridge.driver.{driver_id}.description", lang=resolved)
+    return item
+
+
+def list_driver_metadata(*, lang: str = "zh-CN") -> list[dict[str, Any]]:
+    """返回全部 5 大协议驱动的本地化元数据列表。"""
+    return [get_driver_metadata(did, lang=lang) for did in DRIVER_METADATA]
+
+
+def list_category_labels(*, lang: str = "zh-CN") -> list[dict[str, str]]:
+    """返回北桥配方全部分类的本地化标题与副标题列表。"""
+    resolved = normalize_lang(lang, default="zh-CN")
+    out: list[dict[str, str]] = []
+    for cid, meta in CATEGORY_LABELS.items():
+        if resolved == "zh-CN":
+            out.append(dict(meta))
+        else:
+            out.append(
+                {
+                    "id": cid,
+                    "title": t(f"northbridge.category.{cid}.title", lang=resolved),
+                    "subtitle": t(f"northbridge.category.{cid}.subtitle", lang=resolved),
+                }
+            )
+    return out
+
+
 class RecipeField(BaseModel):
     """声明式配方表单字段定义。"""
 
@@ -236,24 +284,49 @@ class BotRecipe(BaseModel):
         """提取该配方中全部标记为 secret 的字段键名。"""
         return {field.key for field in self.fields if field.secret}
 
-    def to_config_schema(self) -> dict[str, Any]:
-        """将配方字段转为与现有控制台兼容的 JSON Schema 结构。"""
+    def _localize_field_dict(self, field: RecipeField, *, lang: str = "zh-CN") -> dict[str, Any]:
+        """按请求语言渲染单个配方字段（兼容用户自定义 YAML 配方平滑回退）。"""
+        dumped = field.model_dump(mode="json")
+        resolved = normalize_lang(lang, default="zh-CN")
+        if resolved == "zh-CN":
+            return dumped
+        prefix = f"northbridge.recipe.{self.id}.field.{field.key}"
+        dumped["label"] = str(_lookup_recipe_i18n(f"{prefix}.label", resolved, field.label))
+        if field.description:
+            dumped["description"] = str(
+                _lookup_recipe_i18n(f"{prefix}.description", resolved, field.description)
+            )
+        if field.placeholder:
+            dumped["placeholder"] = str(
+                _lookup_recipe_i18n(f"{prefix}.placeholder", resolved, field.placeholder)
+            )
+        if field.default is not None:
+            loc_default = _lookup_recipe_i18n(f"{prefix}.default", resolved, None)
+            if loc_default is not None:
+                dumped["default"] = loc_default
+        return dumped
+
+    def to_config_schema(self, *, lang: str = "zh-CN") -> dict[str, Any]:
+        """将配方字段转为与现有控制台兼容的 JSON Schema 结构（支持双语渲染）。"""
         properties: dict[str, Any] = {}
         required: list[str] = []
         for field in self.fields:
+            localized = self._localize_field_dict(field, lang=lang)
             prop: dict[str, Any] = {
-                "type": field.type,
-                "title": field.label,
-                "description": field.description or field.placeholder or field.label,
+                "type": localized["type"],
+                "title": localized["label"],
+                "description": (
+                    localized["description"] or localized["placeholder"] or localized["label"]
+                ),
             }
-            if field.default is not None:
-                prop["default"] = field.default
+            if localized.get("default") is not None:
+                prop["default"] = localized["default"]
             if field.secret:
                 prop["writeOnly"] = True
             if field.enum:
                 prop["enum"] = list(field.enum)
-            if field.placeholder:
-                prop["placeholder"] = field.placeholder
+            if localized.get("placeholder"):
+                prop["placeholder"] = localized["placeholder"]
             if field.advanced:
                 prop["x_advanced"] = True
             properties[field.key] = prop
@@ -266,27 +339,53 @@ class BotRecipe(BaseModel):
             "additionalProperties": True,
         }
 
-    def to_catalog_dict(self) -> dict[str, Any]:
-        """导出面向前端配方市场的精简脱敏结构。"""
-        driver_meta = DRIVER_METADATA.get(self.driver, {})
+    def to_catalog_dict(self, *, lang: str = "zh-CN") -> dict[str, Any]:
+        """导出面向前端配方市场的精简脱敏结构（支持中英文动态渲染）。"""
+        resolved = normalize_lang(lang, default="zh-CN")
+        driver_meta = get_driver_metadata(self.driver, lang=resolved)
+        prefix = f"northbridge.recipe.{self.id}"
+
+        if resolved == "zh-CN":
+            name = self.name
+            description = self.description
+            tags = list(self.tags)
+            onboarding_hint = self.onboarding_hint
+        else:
+            name = str(_lookup_recipe_i18n(f"{prefix}.name", resolved, self.name))
+            description = str(
+                _lookup_recipe_i18n(f"{prefix}.description", resolved, self.description)
+            )
+            loc_tags = t_list(f"{prefix}.tags", lang=resolved)
+            tags = loc_tags if loc_tags else list(self.tags)
+            onboarding_hint = (
+                str(
+                    _lookup_recipe_i18n(
+                        f"{prefix}.onboarding_hint", resolved, self.onboarding_hint
+                    )
+                )
+                if self.onboarding_hint
+                else ""
+            )
+
+        localized_fields = [self._localize_field_dict(f, lang=resolved) for f in self.fields]
         return {
             "id": self.id,
-            "name": self.name,
+            "name": name,
             "driver": self.driver,
             "driver_label": driver_meta.get("short_label", self.driver),
-            "description": self.description,
+            "description": description,
             "icon": self.icon,
             "category": self.category,
-            "tags": list(self.tags),
+            "tags": tags,
             "preset": self.preset,
             "suggested_bot_id": self.resolved_bot_id_suggestion(),
             "requires_public_url": self.requires_public_url,
             "priority": self.priority,
-            "onboarding_hint": self.onboarding_hint,
+            "onboarding_hint": onboarding_hint,
             "discovery": self.discovery.model_dump(mode="json"),
-            "fields": [f.model_dump(mode="json") for f in self.fields],
+            "fields": localized_fields,
             "defaults": copy.deepcopy(self.defaults),
-            "config_schema": self.to_config_schema(),
+            "config_schema": self.to_config_schema(lang=resolved),
         }
 
 
@@ -590,13 +689,14 @@ class RecipeRegistry:
             return None
         return self.load_all().get(clean)
 
-    def build_catalog_payload(self) -> dict[str, Any]:
-        """构建控制台配方市场 API 返回载荷。"""
+    def build_catalog_payload(self, *, lang: str = "zh-CN") -> dict[str, Any]:
+        """构建控制台配方市场 API 返回载荷（支持中英文动态渲染）。"""
+        resolved = normalize_lang(lang, default="zh-CN")
         ordered = self.list_sorted()
         return {
-            "drivers": list(DRIVER_METADATA.values()),
-            "categories": list(CATEGORY_LABELS.values()),
-            "recipes": [recipe.to_catalog_dict() for recipe in ordered],
+            "drivers": list_driver_metadata(lang=resolved),
+            "categories": list_category_labels(lang=resolved),
+            "recipes": [recipe.to_catalog_dict(lang=resolved) for recipe in ordered],
         }
 
 
@@ -623,6 +723,9 @@ __all__ = [
     "eval_stream_condition",
     "extract_jsonpath",
     "get_default_recipe_registry",
+    "get_driver_metadata",
+    "list_category_labels",
+    "list_driver_metadata",
     "load_recipe_file",
     "render_template_string",
     "render_template_value",

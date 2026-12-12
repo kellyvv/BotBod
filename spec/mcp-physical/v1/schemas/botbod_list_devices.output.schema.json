@@ -1,10 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://botbod.dev/spec/mcp-physical/v1/schemas/botbod_list_devices.output.schema.json",
-  "title": "botbod_list_devices 出参契约",
-  "description": "返回脱敏后的物理设备列表，严禁暴露内网 IP、SSID 或任何访问令牌。",
+  "title": "botbod_list_devices Output Schema",
+  "description": "Returns redacted physical device records; never exposes private LAN IPs, SSIDs, or access tokens.",
   "type": "object",
-  "required": ["devices"],
+  "required": [
+    "devices"
+  ],
   "properties": {
     "devices": {
       "type": "array",
@@ -20,29 +22,78 @@
           "dnd_active"
         ],
         "properties": {
-          "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-          "display_name": { "type": "string", "minLength": 1, "maxLength": 128 },
-          "model_id": { "type": "string", "pattern": "^[a-z0-9-]{1,64}$" },
-          "online": { "type": "boolean" },
-          "battery_pct": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+          "node_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "display_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "model_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,64}$"
+          },
+          "online": {
+            "type": "boolean"
+          },
+          "battery_pct": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100
+          },
           "screen": {
             "type": "object",
-            "required": ["has_screen"],
+            "required": [
+              "has_screen"
+            ],
             "properties": {
-              "has_screen": { "type": "boolean" },
-              "shape": { "type": "string", "enum": ["none", "round", "rect", "epd"] },
-              "width": { "type": "integer", "minimum": 0 },
-              "height": { "type": "integer", "minimum": 0 }
+              "has_screen": {
+                "type": "boolean"
+              },
+              "shape": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "round",
+                  "rect",
+                  "epd"
+                ]
+              },
+              "width": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "height": {
+                "type": "integer",
+                "minimum": 0
+              }
             },
             "additionalProperties": false
           },
           "sensors": {
             "type": "array",
-            "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
           },
-          "has_camera": { "type": "boolean" },
-          "dnd_active": { "type": "boolean" },
-          "guide_summary": { "type": "string", "maxLength": 512 }
+          "has_camera": {
+            "type": "boolean"
+          },
+          "dnd_active": {
+            "type": "boolean"
+          },
+          "guide_summary": {
+            "type": "string",
+            "maxLength": 512
+          }
         },
         "additionalProperties": false
       }

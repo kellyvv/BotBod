@@ -41,6 +41,7 @@ from botbod_hub.gateways import (
     ProvisioningTokenService,
     register_all_gateways,
 )
+from botbod_hub.i18n import resolve_request_lang, t
 from botbod_hub.mcp_server import McpMountHandle, mount_mcp_to_fastapi
 from botbod_hub.mcp_server.channel import McpChannelMountHandle, mount_mcp_channel_to_fastapi
 from botbod_hub.mcp_server.events import McpEventManager, get_or_create_mcp_event_manager
@@ -787,24 +788,31 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(json.JSONDecodeError)
     @app.exception_handler(UnicodeDecodeError)
-    async def _decode_exc_handler(_req: Request, exc: ValueError) -> JSONResponse:
+    async def _decode_exc_handler(req: Request, exc: ValueError) -> JSONResponse:
+        lang = resolve_request_lang(req)
         return JSONResponse(
             status_code=400,
             content={
                 "code": "BAD_REQUEST",
-                "message": mask_secrets(f"载荷解码失败: {exc}"),
+                "message": mask_secrets(
+                    t("http.error.decode_failed", lang=lang, error=str(exc))
+                ),
             },
         )
 
     @app.exception_handler(Exception)
-    async def _unhandled_exc_handler(_req: Request, exc: Exception) -> JSONResponse:
+    async def _unhandled_exc_handler(req: Request, exc: Exception) -> JSONResponse:
+        lang = resolve_request_lang(req)
         logging.getLogger("botbod_hub.app").exception(
             "未捕获异常已脱敏拦截: %s",
             mask_secrets(str(exc)),
         )
         return JSONResponse(
             status_code=500,
-            content={"code": "INTERNAL_ERROR", "message": "内部服务异常"},
+            content={
+                "code": "INTERNAL_ERROR",
+                "message": t("http.error.internal_error", lang=lang),
+            },
         )
 
 
@@ -989,10 +997,12 @@ def create_app(
 
     @fastapi_app.get("/v1/wardrobe/outfits/{outfit_id}/stream")
     async def stream_wardrobe_outfit_bbdv(
+        request: Request,
         outfit_id: str,
         tok: str | None = Query(default=None, min_length=8, max_length=128),
     ) -> Any:
         """面向微雪 1.75C 固件的受控一次性令牌 `.bbdv` 流式下载端点。"""
+        lang = resolve_request_lang(request)
         rec = resolved_core.wardrobe_store.consume_stream_token(tok, outfit_id)
         if rec is None or not rec.bbdv_path:
             return JSONResponse(
@@ -1000,7 +1010,7 @@ def create_app(
                 content={
                     "ok": False,
                     "code": "WARDROBE_STREAM_UNAUTHORIZED",
-                    "message": "无线换装流令牌无效、已过期或与目标套装不匹配",
+                    "message": t("http.error.wardrobe_token_invalid", lang=lang),
                 },
             )
         bbdv_file = Path(rec.bbdv_path)
@@ -1010,7 +1020,7 @@ def create_app(
                 content={
                     "ok": False,
                     "code": "WARDROBE_OUTFIT_NOT_FOUND",
-                    "message": "套装实体流文件不可用",
+                    "message": t("http.error.wardrobe_file_unavailable", lang=lang),
                 },
             )
         return FileResponse(

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from botbod_hub import __version__
+from botbod_hub.i18n import t
 
 logger = logging.getLogger(__name__)
 
@@ -323,7 +324,9 @@ class MdnsBroadcaster:
             self._enabled = self._http_host not in {"127.0.0.1", "localhost", "::1"}
 
         self._active = False
-        self._detail = "尚未启动"
+        self._detail_key = "network.mdns.not_started"
+        self._detail_params: dict[str, Any] = {}
+        self._detail = t(self._detail_key)
         self._transport: asyncio.DatagramTransport | None = None
         self._announce_task: asyncio.Task[None] | None = None
 
@@ -352,9 +355,10 @@ class MdnsBroadcaster:
             ttl=ttl,
         )
 
-    def status(self) -> MdnsStatus:
+    def status(self, *, lang: str | None = None) -> MdnsStatus:
         mdns_url = f"{self._scheme}://{self._hostname}:{self._http_port}"
         lan_url = f"{self._scheme}://{self._ipv4}:{self._http_port}"
+        detail = t(self._detail_key, lang=lang, **self._detail_params)
         return MdnsStatus(
             enabled=self._enabled,
             active=self._active,
@@ -364,16 +368,16 @@ class MdnsBroadcaster:
             port=self._http_port,
             mdns_url=mdns_url,
             lan_url=lan_url,
-            detail=self._detail,
+            detail=detail,
         )
 
     async def start(self) -> MdnsStatus:
         """尝试绑定 UDP 5353 多播套接字并周期广播中枢服务，不可用时安全降级不抛异常。"""
         if not self._enabled:
             self._active = False
-            self._detail = (
-                "当前为回环监听或已禁用 mDNS 广播（可通过 BOTBOD_MDNS_ENABLED=true 显式启用）"
-            )
+            self._detail_key = "network.mdns.disabled"
+            self._detail_params = {}
+            self._detail = t(self._detail_key)
             return self.status()
         if self._active and self._transport is not None:
             return self.status()
@@ -403,10 +407,14 @@ class MdnsBroadcaster:
             )
             self._transport = transport
             self._active = True
-            self._detail = (
-                f"正在局域网广播 {self._hostname} ({self._ipv4}:{self._http_port}) "
-                f"与 {self._service_type}"
-            )
+            self._detail_key = "network.mdns.active"
+            self._detail_params = {
+                "hostname": self._hostname,
+                "ipv4": self._ipv4,
+                "port": self._http_port,
+                "service_type": self._service_type,
+            }
+            self._detail = t(self._detail_key, **self._detail_params)
 
             # 首次立即宣告并启动轻量保活宣告协程
             with contextlib.suppress(OSError):
@@ -419,7 +427,9 @@ class MdnsBroadcaster:
             with contextlib.suppress(OSError):
                 sock.close()
             self._active = False
-            self._detail = f"局域网 mDNS 多播端口不可用，已降级为静态地址提示：{exc}"
+            self._detail_key = "network.mdns.degraded"
+            self._detail_params = {"error": str(exc)}
+            self._detail = t(self._detail_key, **self._detail_params)
             logger.info("局域网 mDNS 广播降级跳过: %s", exc)
         return self.status()
 
@@ -462,7 +472,9 @@ class MdnsBroadcaster:
                 )
             transport.close()
         self._active = False
-        self._detail = "已停止广播"
+        self._detail_key = "network.mdns.stopped"
+        self._detail_params = {}
+        self._detail = t(self._detail_key)
 
 
 __all__ = [

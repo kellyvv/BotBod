@@ -157,16 +157,22 @@ void botbod_disp_set_home_voice_arc(const uint32_t *argb8888,
                                     const uint8_t *row_x0,
                                     const uint8_t *row_x1);
 void botbod_disp_set_theme_accent(uint32_t hex_rgb);
-/* 主页字幕/回复卡叠加模式：0 = 无框纯白思考短词（透明底叠加），1 = 浅冰白 r=28 圆角实心回复卡直出 */
+/* 主页字幕/回复卡叠加模式：0 = 无框纯白思考短词（透明底叠加），1 = 柔冷白 r=34 圆角实心回复卡直出 */
 void botbod_disp_set_home_sub_mode(uint8_t mode);
 /* 主页字幕/回复卡平滑透明度（0..255，255 走零开销 128 位矢量直出，中间值硬件平滑淡入淡出） */
 void botbod_disp_set_home_sub_opa(uint8_t opa);
-/* 主页精灵硬件合成垂直构图偏移（常态 0，思考态 -34，回复态 +128，支持 60 FPS 逐帧平滑插值） */
+/* 主页字幕/回复卡硬件条带垂直滑移偏移（入场轻柔上浮 / 退场轻柔上收，零重绘开销） */
+void botbod_disp_set_home_sub_dy(int32_t dy);
+/* 主页精灵硬件合成垂直构图偏移（常态 0，支持 60 FPS 逐帧平滑插值） */
 void botbod_disp_set_home_compose_shift(int32_t shift_y);
-/* 主页回复态顶部主题微光条（随实时语音电平律动）与 3 枚小圆点硬件条带直出控制 */
+/* 主页回复态底部小精灵等比微缩托底合成控制（scale_q8=256 走 1:1 零开销快路径；<256 启用 2x2 盒滤高清微缩） */
+void botbod_disp_set_home_avatar_mini(uint16_t scale_q8, int32_t center_y);
+/* 主页回复态顶部弧形呼吸柔光晕（随实时语音电平律动）硬件条带直出控制 */
 void botbod_disp_set_home_reply_chrome(bool visible, uint8_t audio_lvl_q8);
-/* 主页回复态顶部微光条与 3 枚小圆点透明度（0..255，平滑淡入淡出） */
+/* 主页回复态顶部弧形呼吸柔光晕与分页圆点透明度（0..255，平滑淡入淡出） */
 void botbod_disp_set_home_reply_chrome_opa(uint8_t opa);
+/* 主页回复态顶部分页指示点控制（page_count <= 1 隐藏冗余假点，2..4 页精准点亮当前页） */
+void botbod_disp_set_home_reply_pages(uint8_t page_idx, uint8_t page_count);
 
 #ifdef __cplusplus
 }

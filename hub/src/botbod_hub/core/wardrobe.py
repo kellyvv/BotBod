@@ -16,6 +16,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from botbod_hub.i18n import normalize_lang, pick_text, t
+
 # 硬件 bb_media 分区硬上限（19 MiB）与 BBDV01 魔数头
 BBDV_MAGIC = b"BBDV01"
 MAX_OUTFIT_BBDV_BYTES = 19 * 1024 * 1024
@@ -36,6 +38,9 @@ WARDROBE_EFFECTS: tuple[dict[str, Any], ...] = (
 WARDROBE_EFFECT_IDS: frozenset[str] = frozenset(item["id"] for item in WARDROBE_EFFECTS)
 WARDROBE_EFFECT_LABELS_ZH: dict[str, str] = {
     str(item["id"]): str(item["name_zh"]) for item in WARDROBE_EFFECTS
+}
+WARDROBE_EFFECT_LABELS_EN: dict[str, str] = {
+    str(item["id"]): str(item["name_en"]) for item in WARDROBE_EFFECTS
 }
 
 _EFFECT_ALIASES: dict[str, str] = {
@@ -89,13 +94,27 @@ BUILTIN_OUTFIT_SPECS: tuple[dict[str, Any], ...] = (
         "name_zh": "原版软绒白",
         "name_en": "Classic Plush",
         "description_zh": "16 剪辑原版纯白毛绒精灵，含完整全姿态与情绪反应，随时一键无损切回。",
+        "description_en": (
+            "Classic 16-clip soft white plush sprite with full expressions and motions; "
+            "restore losslessly anytime."
+        ),
         "accent": "#e2e8f0",
         "accent_hex": 0xE2E8F0,
         "pack_id": "jolly-sprite",
         "clip_count": 16,
         "frame_count": 1661,
         "default_effect": "none",
-        "tags": ["原版", "默认", "纯白", "经典", "classic", "default", "original"],
+        "tags": [
+            "原版",
+            "默认",
+            "纯白",
+            "经典",
+            "classic",
+            "classic plush",
+            "default",
+            "original",
+            "soft white",
+        ],
         "rel_bbdv": "var/jolly_sprite_16/jolly_sprite_16_466.bbdv",
         "rel_cover": "var/wardrobe_outfits/default/cover.png",
     },
@@ -104,6 +123,10 @@ BUILTIN_OUTFIT_SPECS: tuple[dict[str, Any], ...] = (
         "name_zh": "法式默剧装",
         "name_en": "French Mime",
         "description_zh": "酒红羊毛贝雷帽、黑白条纹针织衫与小红领巾，3D 衣褶光影全身一体。",
+        "description_en": (
+            "Burgundy wool beret, black-and-white striped sweater, and red neckerchief "
+            "in seamless full-body 3D motion."
+        ),
         "accent": "#9f2b42",
         "accent_hex": 0x9F2B42,
         "pack_id": "jolly-mime",
@@ -120,8 +143,10 @@ BUILTIN_OUTFIT_SPECS: tuple[dict[str, Any], ...] = (
             "条纹衫",
             "贝雷帽",
             "french mime",
+            "mime outfit",
             "mime",
             "french",
+            "beret",
         ],
         "rel_bbdv": "var/wardrobe_outfits/french_mime/french_mime_466.bbdv",
         "rel_cover": "var/wardrobe_outfits/french_mime/cover.png",
@@ -131,6 +156,10 @@ BUILTIN_OUTFIT_SPECS: tuple[dict[str, Any], ...] = (
         "name_zh": "亮黄小雨衣",
         "name_en": "Sunny Raincoat",
         "description_zh": "明黄色连帽防水小雨衣与细腻纽扣质感，雨天自动出勤元气满满。",
+        "description_en": (
+            "Bright yellow hooded waterproof raincoat with crisp button details, "
+            "automatically ready for rainy weather."
+        ),
         "accent": "#facc15",
         "accent_hex": 0xFACC15,
         "pack_id": "jolly-rain",
@@ -146,7 +175,9 @@ BUILTIN_OUTFIT_SPECS: tuple[dict[str, Any], ...] = (
             "连帽雨衣",
             "雨衣",
             "raincoat",
+            "rain coat",
             "yellow raincoat",
+            "sunny raincoat",
         ],
         "rel_bbdv": "var/wardrobe_outfits/raincoat/raincoat_466.bbdv",
         "rel_cover": "var/wardrobe_outfits/raincoat/cover.png",
@@ -156,6 +187,10 @@ BUILTIN_OUTFIT_SPECS: tuple[dict[str, Any], ...] = (
         "name_zh": "雾蓝星空睡衣",
         "name_en": "Starry Pajamas",
         "description_zh": "雾蓝色星空印花连体睡衣配绒球小睡帽，夜幕降临温柔伴睡。",
+        "description_en": (
+            "Misty-blue starry onesie pajamas with a cozy pom-pom nightcap "
+            "for peaceful bedtime companionship."
+        ),
         "accent": "#6366f1",
         "accent_hex": 0x6366F1,
         "pack_id": "jolly-pajamas",
@@ -172,8 +207,11 @@ BUILTIN_OUTFIT_SPECS: tuple[dict[str, Any], ...] = (
             "晚安睡衣",
             "睡帽睡衣",
             "pajamas",
+            "pyjamas",
+            "pjs",
             "starry pajamas",
             "sleepwear",
+            "nightwear",
         ],
         "rel_bbdv": "var/wardrobe_outfits/pajamas/pajamas_466.bbdv",
         "rel_cover": "var/wardrobe_outfits/pajamas/cover.png",
@@ -309,29 +347,66 @@ def merge_wardrobe_state(
     return merged
 
 
+def effect_label(effect_id: str, lang: str = "zh-CN") -> str:
+    """按语言返回氛围粒子的友好展示名称。"""
+    clean = str(effect_id or "none").strip().lower()
+    if normalize_lang(lang, default="zh-CN") == "en":
+        return WARDROBE_EFFECT_LABELS_EN.get(clean, clean)
+    return WARDROBE_EFFECT_LABELS_ZH.get(clean, clean)
+
+
+def describe_wardrobe(
+    state: Mapping[str, Any],
+    *,
+    lang: str = "zh-CN",
+    outfit_name_override: str | None = None,
+) -> str:
+    """将设备当前全身衣橱状态按目标语言渲染为自然亲切的摘要。"""
+    resolved_lang = normalize_lang(lang, default="zh-CN")
+    oid = str(state.get("outfit_id") or "default").strip().lower()
+    builtin_spec = _BUILTIN_SPECS_BY_ID.get(oid, {})
+    if outfit_name_override:
+        oname = outfit_name_override
+    elif resolved_lang == "en":
+        raw_name = str(state.get("outfit_name") or "").strip()
+        if builtin_spec and (not raw_name or raw_name == str(builtin_spec.get("name_zh") or "")):
+            oname = str(builtin_spec.get("name_en") or oid)
+        else:
+            oname = raw_name or str(builtin_spec.get("name_en") or oid)
+    else:
+        oname = (
+            str(state.get("outfit_name") or "").strip()
+            or str(builtin_spec.get("name_zh") or oid)
+        )
+
+    fx = str(state.get("effect") or "none").strip().lower()
+    installing = bool(state.get("installing"))
+    pct = int(state.get("progress_pct") or 0)
+    if installing:
+        return t("wardrobe.summary.installing", lang=resolved_lang, outfit_name=oname, pct=pct)
+    if fx != "none":
+        return t(
+            "wardrobe.summary.with_effect",
+            lang=resolved_lang,
+            outfit_name=oname,
+            effect_label=effect_label(fx, resolved_lang),
+        )
+    if oid == "default":
+        return t("wardrobe.summary.default", lang=resolved_lang, outfit_name=oname)
+    return t("wardrobe.summary.equipped", lang=resolved_lang, outfit_name=oname)
+
+
 def describe_wardrobe_zh(
     state: Mapping[str, Any],
     *,
     outfit_name_override: str | None = None,
 ) -> str:
-    """将设备当前全身衣橱状态渲染为自然亲切的中文摘要。"""
-    oid = str(state.get("outfit_id") or "default").strip().lower()
-    oname = (
-        outfit_name_override
-        or str(state.get("outfit_name") or "").strip()
-        or str(_BUILTIN_SPECS_BY_ID.get(oid, {}).get("name_zh") or oid)
+    """将设备当前全身衣橱状态渲染为自然亲切的中文摘要（兼容历史调用入口）。"""
+    return describe_wardrobe(
+        state,
+        lang="zh-CN",
+        outfit_name_override=outfit_name_override,
     )
-    fx = str(state.get("effect") or "none").strip().lower()
-    installing = bool(state.get("installing"))
-    pct = int(state.get("progress_pct") or 0)
-    if installing:
-        return f"正在魔法变身换上「{oname}」({pct}%)"
-    if fx != "none":
-        fx_zh = WARDROBE_EFFECT_LABELS_ZH.get(fx, fx)
-        return f"当前穿搭「{oname}」，搭配{fx_zh}"
-    if oid == "default":
-        return f"当前为{oname}（16 剪辑原版形态）"
-    return f"当前已换上全身「{oname}」"
 
 
 @dataclass
@@ -342,6 +417,7 @@ class WardrobeOutfitRecord:
     name_zh: str
     name_en: str
     description_zh: str = ""
+    description_en: str = ""
     accent: str = "#f59e0b"
     accent_hex: int = 0xF59E0B
     pack_id: str = ""
@@ -359,14 +435,27 @@ class WardrobeOutfitRecord:
     prompt: str = ""
     created_at_ms: int = field(default_factory=_now_ms)
 
+    def display_name(self, lang: str = "zh-CN") -> str:
+        return pick_text(self.name_zh, self.name_en, lang)
+
+    def display_description(self, lang: str = "zh-CN") -> str:
+        fallback_en = self.description_en or (
+            f"Custom outfit: {self.prompt}" if self.prompt else self.description_zh
+        )
+        return pick_text(self.description_zh, fallback_en, lang)
+
     def to_public_dict(self) -> dict[str, Any]:
         """导出供控制台与 API 消费的安全只读字典（绝不泄露宿主机内部绝对路径）。"""
         has_cover = bool(self.cover_path) and Path(self.cover_path).is_file()
+        resolved_desc_en = self.description_en or (
+            f"Custom AI wardrobe outfit: {self.prompt}" if self.prompt else self.description_zh
+        )
         return {
             "id": self.id,
             "name_zh": self.name_zh,
             "name_en": self.name_en,
             "description_zh": self.description_zh,
+            "description_en": resolved_desc_en,
             "accent": self.accent,
             "accent_hex": int(self.accent_hex),
             "pack_id": self.pack_id,
@@ -403,6 +492,7 @@ class WardrobeOutfitRecord:
             "name_zh": self.name_zh,
             "name_en": self.name_en,
             "description_zh": self.description_zh,
+            "description_en": self.description_en,
             "accent": self.accent,
             "accent_hex": int(self.accent_hex),
             "pack_id": self.pack_id,
@@ -498,6 +588,10 @@ class AutoWardrobeRecommendation:
     effect: str
     reason_code: str
     reason_zh: str
+    reason_en: str = ""
+
+    def reason_for(self, lang: str = "zh-CN") -> str:
+        return pick_text(self.reason_zh, self.reason_en, lang)
 
 
 def _is_night_hour(hour: int, start_hour: int, end_hour: int) -> bool:
@@ -532,6 +626,7 @@ def evaluate_auto_wardrobe_rule(
     target_effect = "none"
     reason_code = ""
     reason_zh = ""
+    reason_en = ""
 
     # 1. 天气联动优先级最高（雨/雷阵雨自动换小黄雨衣配细雨，雪天换法式贝雷配微雪）
     if rules.weather_enabled:
@@ -539,12 +634,14 @@ def evaluate_auto_wardrobe_rule(
             target_outfit = rules.rain_outfit_id
             target_effect = "rain"
             reason_code = f"weather_{eff_weather}"
-            reason_zh = "检测到降雨天气，自动换上防雨造型并开启细雨氛围"
+            reason_zh = t("wardrobe.auto.weather_rain", lang="zh-CN")
+            reason_en = t("wardrobe.auto.weather_rain", lang="en")
         elif eff_weather == "snow" and rules.snow_outfit_id in ready_ids:
             target_outfit = rules.snow_outfit_id
             target_effect = "snow"
             reason_code = "weather_snow"
-            reason_zh = "检测到降雪天气，自动换上冬日保暖造型并开启微雪氛围"
+            reason_zh = t("wardrobe.auto.weather_snow", lang="zh-CN")
+            reason_en = t("wardrobe.auto.weather_snow", lang="en")
 
     # 2. 昼夜夜间时段（默认 21:00–07:00 自动换雾蓝星空睡衣 + 星光微尘）
     if target_outfit is None and rules.day_night_enabled:
@@ -553,7 +650,8 @@ def evaluate_auto_wardrobe_rule(
                 target_outfit = rules.night_outfit_id
                 target_effect = "sparkles"
                 reason_code = "night_mode"
-                reason_zh = "夜幕降临，自动换上睡衣造型进入伴睡时光"
+                reason_zh = t("wardrobe.auto.night_mode", lang="zh-CN")
+                reason_en = t("wardrobe.auto.night_mode", lang="en")
 
     # 3. 每日穿搭轮换（按公历日期序号稳定轮换就绪池）
     if target_outfit is None and rules.daily_enabled:
@@ -566,7 +664,8 @@ def evaluate_auto_wardrobe_rule(
             target_outfit = chosen
             target_effect = "none"
             reason_code = "daily_rotation"
-            reason_zh = "每日定时穿搭轮换已触发"
+            reason_zh = t("wardrobe.auto.daily_rotation", lang="zh-CN")
+            reason_en = t("wardrobe.auto.daily_rotation", lang="en")
 
     # 4. 昼夜白天回落默认造型
     if target_outfit is None and rules.day_night_enabled:
@@ -574,7 +673,8 @@ def evaluate_auto_wardrobe_rule(
             target_outfit = rules.day_outfit_id
             target_effect = "none"
             reason_code = "day_mode"
-            reason_zh = "白天活力时段，自动恢复日间穿搭"
+            reason_zh = t("wardrobe.auto.day_mode", lang="zh-CN")
+            reason_en = t("wardrobe.auto.day_mode", lang="en")
 
     if target_outfit is None:
         return None
@@ -585,6 +685,7 @@ def evaluate_auto_wardrobe_rule(
         effect=target_effect,
         reason_code=reason_code,
         reason_zh=reason_zh,
+        reason_en=reason_en,
     )
 
 
@@ -664,6 +765,7 @@ class WardrobeStore:
             name_zh=str(spec["name_zh"]),
             name_en=str(spec["name_en"]),
             description_zh=str(spec.get("description_zh") or ""),
+            description_en=str(spec.get("description_en") or ""),
             accent=str(spec.get("accent") or "#f59e0b"),
             accent_hex=int(spec.get("accent_hex") or 0xF59E0B),
             pack_id=str(spec.get("pack_id") or spec["id"]),
@@ -707,6 +809,7 @@ class WardrobeStore:
                                 name_zh=str(item.get("name_zh") or oid),
                                 name_en=str(item.get("name_en") or oid),
                                 description_zh=str(item.get("description_zh") or ""),
+                                description_en=str(item.get("description_en") or ""),
                                 accent=str(item.get("accent") or "#a855f7"),
                                 accent_hex=int(item.get("accent_hex") or 0xA855F7),
                                 pack_id=str(item.get("pack_id") or oid),
@@ -782,6 +885,7 @@ class WardrobeStore:
         bbdv_path: Path,
         cover_path: Path | None = None,
         description_zh: str = "",
+        description_en: str = "",
         accent: str = "#a855f7",
         accent_hex: int = 0xA855F7,
         pack_id: str = "",
@@ -813,11 +917,17 @@ class WardrobeStore:
         )
         tag_list = [t for t in tag_list if t]
 
+        resolved_desc_en = (
+            description_en.strip()[:160]
+            or (f"Custom AI wardrobe outfit: {prompt.strip()[:120]}" if prompt.strip() else "")
+        )
+
         rec = WardrobeOutfitRecord(
             id=clean_id,
             name_zh=name_zh.strip()[:32] or clean_id,
             name_en=name_en.strip()[:32] or clean_id,
             description_zh=description_zh.strip()[:160],
+            description_en=resolved_desc_en,
             accent=accent.strip() or "#a855f7",
             accent_hex=int(accent_hex),
             pack_id=(pack_id.strip() or clean_id)[:32],
@@ -986,6 +1096,7 @@ def get_wardrobe_catalog(store: WardrobeStore | None = None) -> dict[str, Any]:
                 "name_zh": spec["name_zh"],
                 "name_en": spec["name_en"],
                 "description_zh": spec["description_zh"],
+                "description_en": spec.get("description_en", ""),
                 "accent": spec["accent"],
                 "accent_hex": spec["accent_hex"],
                 "pack_id": spec["pack_id"],
@@ -1024,13 +1135,38 @@ class WardrobeVoiceIntent:
     custom_prompt: str | None = None
     clear_all: bool = False
     reply_zh: str = ""
+    reply_en: str = ""
+
+    def reply_for(self, lang: str = "zh-CN") -> str:
+        """按目标语言返回自然口语换装回复。"""
+        return pick_text(self.reply_zh, self.reply_en, lang)
 
 
 # 明显属于纯问答/天气预报/价格/购物咨询的语句守卫（杜绝误拦截普通对话）
 _QUESTION_GUARD_RE = re.compile(
     r"(?:下雪了吗|下雨了吗|会下雪|会下雨|有没有下雪|有没有下雨|天气预报|查一下天气|查天气|"
     r"气温|温度|多少钱|怎么买|哪里买|在哪买|好不好看|好看吗|是什么|为什么|"
-    r"吗[？?]?$|[？?]$|\bweather\b|\bforecast\b|\bprice\b)",
+    r"吗[？?]?$|[？?]$|\bweather\b|\bforecast\b|\btemperature\b|\bprice\b|"
+    r"\bhow\s+much\b|\bwhere\s+to\s+buy\b|\bis\s+it\s+(?:raining|snowing)\b|"
+    r"\bwill\s+it\s+(?:rain|snow)\b|\bgoing\s+to\s+(?:rain|snow)\b|"
+    r"\bdo\s+you\s+like\b|\btell\s+me\s+about\b)",
+    re.IGNORECASE,
+)
+
+# 系统设置 / 模型 / Grok / 闲聊语境守卫（防止“恢复默认设置”“back to default settings”被误劫持）
+_NON_WARDROBE_CONTEXT_RE = re.compile(
+    r"(?:设置|配置|模型|音量|网络|话题|老歌|代码|算法|"
+    r"\bgrok\b|\bmodel\b|\bconfig\b|\bconfiguration\b|\bsettings?\b|\bpreferences?\b|"
+    r"\bbot\b|\bagent\b|\bvoice\b|\bvolume\b|\blanguage\b|\bnetwork\b|\bwifi\b|"
+    r"\btopic\b|\bcode\b|\bpython\b|\bsong\b|\bmusic\b|\byesterday\b|\boutside\b)",
+    re.IGNORECASE,
+)
+
+# 明确指向衣橱/服装外观的语境词
+_EXPLICIT_WARDROBE_HINT_RE = re.compile(
+    r"(?:衣橱|装扮|造型|穿搭|外观|形态|衣服|皮肤|变装|套装|换装|雨衣|睡衣|默剧|软绒白|纯白|"
+    r"\boutfit\b|\bcostume\b|\bwardrobe\b|\bclothes\b|\blook\b|\bplush\b|"
+    r"\braincoat\b|\bpajamas\b|\bpyjamas\b|\bsleepwear\b|\bmime\b)",
     re.IGNORECASE,
 )
 
@@ -1064,7 +1200,24 @@ _RESET_TO_DEFAULT_PATTERNS: tuple[str, ...] = (
     "reset outfit",
     "default outfit",
     "back to default look",
+    "back to default outfit",
+    "back to original look",
+    "back to original outfit",
+    "back to original",
+    "back to default",
+    "go back to default",
     "original look",
+    "original outfit",
+    "take off outfit",
+    "take off your outfit",
+    "take off the outfit",
+    "take off clothes",
+    "take off your clothes",
+    "remove outfit",
+    "remove your outfit",
+    "clear wardrobe",
+    "clear outfit",
+    "undress",
 )
 
 # 匹配默认套装 default 时要求的显式外观/衣橱语境，防止“恢复默认 Grok”“经典老歌”误触发变装
@@ -1078,7 +1231,14 @@ _DEFAULT_OUTFIT_CONTEXT_RE = re.compile(
 _STOP_EFFECT_RE = re.compile(
     r"(?:关掉|关闭|停掉|停止|取消|去掉|不要|别再|别)(?:所有|全部)?(?:氛围|粒子|飘雪|雪花|下雪|细雨|下雨|雨滴|星光|星尘|樱花|气泡|泡泡|特效)"
     r"|(?:停雪|雪停(?:了|吧)?|停雨|雨停(?:了|吧)?|不飘雪|别下雪|别下雨)"
-    r"|\b(?:turn\s+off|stop|disable|clear)\s+(?:the\s+)?(?:snow|rain|sparkles?|sakura|bubbles?|effects?)\b",
+    r"|\b(?:turn\s+off|stop|disable|clear|remove|no\s+more|no)\s+(?:all\s+|the\s+)?(?:snow|rain|sparkles?|sakura|bubbles?|effects?|particles?)\b",
+    re.IGNORECASE,
+)
+
+# 氛围粒子显式开启表达（用于英文长句区分意图与闲聊）
+_EFFECT_ACTION_RE = re.compile(
+    r"(?:来点|开启|打开|加上|点亮|来个|放点|"
+    r"\b(?:turn\s+on|switch\s+on|enable|start|show|add|play|activate|let\s+it|make\s+it|give\s+me)\b)",
     re.IGNORECASE,
 )
 
@@ -1096,8 +1256,11 @@ _EFFECT_VOICE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "雪花特效",
             "微雪",
             "let it snow",
+            "make it snow",
             "snowfall",
             "snow effect",
+            "snowflakes",
+            "snow",
         ),
     ),
     (
@@ -1111,8 +1274,11 @@ _EFFECT_VOICE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "雨滴",
             "微雨",
             "细雨",
+            "make it rain",
             "raindrops",
+            "raindrop",
             "rain effect",
+            "rain",
         ),
     ),
     (
@@ -1126,13 +1292,26 @@ _EFFECT_VOICE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "星尘",
             "闪闪发光",
             "星光",
+            "sparkle effect",
             "sparkles",
+            "sparkle",
             "stardust",
+            "starlight",
         ),
     ),
     (
         "sakura",
-        ("樱花花瓣", "樱花雨", "下樱花", "飘樱花", "樱花特效", "樱花", "sakura", "cherry blossoms"),
+        (
+            "樱花花瓣",
+            "樱花雨",
+            "下樱花",
+            "飘樱花",
+            "樱花特效",
+            "樱花",
+            "cherry blossoms",
+            "cherry blossom",
+            "sakura",
+        ),
     ),
     (
         "bubbles",
@@ -1145,7 +1324,10 @@ _EFFECT_VOICE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "泡泡特效",
             "气泡",
             "泡泡",
+            "blow bubbles",
+            "bubble effect",
             "bubbles",
+            "bubble",
         ),
     ),
 )
@@ -1155,7 +1337,8 @@ _DRESS_ACTION_RE = re.compile(
     r"(?:帮我|给我|请你|请|快|现在|马上|立即)?"
     r"(?:做一套|定制一套|做一件|定制一件|设计一套|生成一套|新做一套|"
     r"换上|换成|换一套|换一件|换个|换装成|变身成|变身为|穿一套|穿一件|穿上|穿个|穿|来一套|来一件|切到|切换成|切换到|"
-    r"\bwear\b|\bput\s+on\b|\bswitch\s+to\b|\bchange\s+into\b|\bmake\s+me\b|\bcreate\b|\bdesign\b)",
+    r"\bwear\b|\bput\s+on\b|\bswitch\s+to\b|\bchange\s+into\b|\bdress\s+(?:up\s+as|in|as)\b|"
+    r"\btry\s+on\b|\bequip\b|\bmake\s+me\b|\bcreate\b|\bdesign\b|\bcraft\b)",
     re.IGNORECASE,
 )
 
@@ -1173,7 +1356,8 @@ _CUSTOM_OUTFIT_EXTRACT_RES: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:make\s+me|create|design|put\s+on|wear|change\s+into)\s+(?:a|an|some)?\s*"
+        r"(?:make\s+me|create|design|craft|put\s+on|wear|change\s+into|dress\s+up\s+as|dress\s+in|try\s+on)"
+        r"\s+(?:a|an|the|some)?\s*"
         r"([A-Za-z0-9\-\s]{3,36})",
         re.IGNORECASE,
     ),
@@ -1184,11 +1368,16 @@ _OUTFIT_NOUN_HINT_RE = re.compile(
     r"(?:服|装|衣|裙|袍|衫|袄|帽|甲|风衣|卫衣|毛衣|夹克|西装|礼服|汉服|和服|旗袍|睡衣|雨衣|"
     r"太空服|宇航服|宇航员|机甲|魔法师|巫师|侦探|海盗|厨师|医生|护士|牛仔|超人|公主|王子|骑士|"
     r"熊猫|恐龙|猫咪|兔子|小熊|圣诞|万圣节|古风|赛博|校园|运动|制服|斗篷|披风|围巾|背带裤|"
-    r"outfit|costume|suit|dress|robe|coat|jacket|hoodie|kimono|hanfu|armor|uniform|astronaut|wizard|detective)",
+    r"outfit|costume|suit|spacesuit|dress|robe|coat|raincoat|jacket|hoodie|sweater|cape|cloak|"
+    r"kimono|hanfu|armor|uniform|tuxedo|pajamas|pyjamas|astronaut|wizard|detective|pirate|knight|"
+    r"princess|ninja|samurai|chef|santa|halloween|cyberpunk)",
     re.IGNORECASE,
 )
 
-_TRAILING_FILLER_RE = re.compile(r"(?:吧|呀|啊|哦|呢|好不好|好吗|看看|试试|的衣服|衣服)$")
+_TRAILING_FILLER_RE = re.compile(
+    r"(?:吧|呀|啊|哦|呢|好不好|好吗|看看|试试|的衣服|衣服|\s+please|\s+now)$",
+    re.IGNORECASE,
+)
 
 
 def _match_phrase(text: str, phrase: str) -> bool:
@@ -1217,9 +1406,13 @@ def parse_wardrobe_voice_intent(
     if _QUESTION_GUARD_RE.search(cleaned):
         return None
 
+    # 1.5 非衣橱上下文（讨论 Grok/模型/系统设置/代码/话题等）且无显式服装词时严禁误劫持
+    if _NON_WARDROBE_CONTEXT_RE.search(cleaned) and not _EXPLICIT_WARDROBE_HINT_RE.search(cleaned):
+        return None
+
     lowered = cleaned.lower()
 
-    # 2. 切回原版 / 恢复默认
+    # 2. 切回原版 / 恢复默认 / 脱装
     for kw in _RESET_TO_DEFAULT_PATTERNS:
         if _match_phrase(lowered, kw):
             return WardrobeVoiceIntent(
@@ -1227,67 +1420,95 @@ def parse_wardrobe_voice_intent(
                 outfit_id="default",
                 effect="none",
                 clear_all=True,
-                reply_zh="好哒，马上施展魔法变回原版软绒白形态！",
+                reply_zh=t("wardrobe.voice.clear_all", lang="zh-CN"),
+                reply_en=t("wardrobe.voice.clear_all", lang="en"),
             )
 
     has_action = bool(_DRESS_ACTION_RE.search(cleaned))
+    has_effect_action = bool(_EFFECT_ACTION_RE.search(cleaned))
 
     # 3. 检查同时提到的氛围粒子（可能单独开/关，也可能与全身穿搭伴随）
     detected_effect: str | None = None
+    matched_effect_len = 0
     if _STOP_EFFECT_RE.search(cleaned):
         detected_effect = "none"
     else:
         for fx_id, phrases in _EFFECT_VOICE_PATTERNS:
-            if any(_match_phrase(lowered, p) for p in phrases):
-                detected_effect = fx_id
+            for p in phrases:
+                if _match_phrase(lowered, p):
+                    detected_effect = fx_id
+                    matched_effect_len = max(matched_effect_len, len(p))
+                    break
+            if detected_effect is not None:
                 break
 
     # 4. 优先匹配衣橱中已有套装（动态涵盖 4 套内置 + 用户未来 AI 定制的全部全身套装）
-    candidates: list[tuple[str, str, str, list[str]]] = []
+    candidates: list[tuple[str, str, str, str, list[str]]] = []
     if known_outfits is not None:
         for rec in known_outfits:
             kws = [rec.name_zh, rec.name_en, rec.id, *rec.tags]
-            candidates.append((rec.id, rec.name_zh, rec.default_effect, kws))
+            candidates.append((rec.id, rec.name_zh, rec.name_en, rec.default_effect, kws))
     else:
         for spec in BUILTIN_OUTFIT_SPECS:
             kws = [str(spec["name_zh"]), str(spec["name_en"]), str(spec["id"]), *spec["tags"]]
             candidates.append(
-                (str(spec["id"]), str(spec["name_zh"]), str(spec["default_effect"]), kws)
+                (
+                    str(spec["id"]),
+                    str(spec["name_zh"]),
+                    str(spec["name_en"]),
+                    str(spec["default_effect"]),
+                    kws,
+                )
             )
 
-    matched_outfit: tuple[str, str, str] | None = None
+    matched_outfit: tuple[str, str, str, str] | None = None
     best_kw_len = 0
-    for oid, name_zh, default_fx, kws in candidates:
+    for oid, name_zh, name_en, default_fx, kws in candidates:
         for kw in kws:
             kw_clean = kw.strip().lower()
             if len(kw_clean) < 2:
                 continue
             if _match_phrase(lowered, kw_clean) and len(kw_clean) > best_kw_len:
-                matched_outfit = (oid, name_zh, default_fx)
+                matched_outfit = (oid, name_zh, name_en, default_fx)
                 best_kw_len = len(kw_clean)
 
     if matched_outfit is not None:
-        oid, name_zh, default_fx = matched_outfit
+        oid, name_zh, name_en, default_fx = matched_outfit
         # 默认套装标签（如“默认/经典/default/original”）较泛，必须伴随明确外观/衣橱语境
         if oid == "default" and not _DEFAULT_OUTFIT_CONTEXT_RE.search(cleaned):
             return None
         # 较长句若没有明确换装动词且只擦边提到短词（如“今天看到一件雨衣很好玩”），不误触发
-        if not has_action and len(cleaned) > 14:
+        stripped_core = cleaned.strip(" .,!?;:，。！？；：")
+        is_direct_name = len(stripped_core) <= best_kw_len + 4
+        if not has_action and not is_direct_name and len(cleaned) > 14:
             return None
         eff = detected_effect if detected_effect is not None else default_fx
         if oid == "default":
-            reply = "好哒，马上为你切回原版软绒白造型！"
+            reply_zh = t("wardrobe.voice.default_outfit", lang="zh-CN")
+            reply_en = t("wardrobe.voice.default_outfit", lang="en")
         elif eff != "none":
-            fx_zh = WARDROBE_EFFECT_LABELS_ZH.get(eff, eff)
-            reply = f"好哒，正在施展魔法换上「{name_zh}」，并为你点亮{fx_zh}！"
+            reply_zh = t(
+                "wardrobe.voice.install_with_effect",
+                lang="zh-CN",
+                outfit_name=name_zh,
+                effect_label=effect_label(eff, "zh-CN"),
+            )
+            reply_en = t(
+                "wardrobe.voice.install_with_effect",
+                lang="en",
+                outfit_name=name_en,
+                effect_label=effect_label(eff, "en"),
+            )
         else:
-            reply = f"好哒，正在施展魔法换上全身「{name_zh}」，稍等几秒马上亮相！"
+            reply_zh = t("wardrobe.voice.install_outfit", lang="zh-CN", outfit_name=name_zh)
+            reply_en = t("wardrobe.voice.install_outfit", lang="en", outfit_name=name_en)
         return WardrobeVoiceIntent(
             action="install_outfit",
             outfit_id=oid,
             effect=eff,
             clear_all=False,
-            reply_zh=reply,
+            reply_zh=reply_zh,
+            reply_en=reply_en,
         )
 
     # 5. 纯氛围粒子指令（未命中套装）
@@ -1296,15 +1517,26 @@ def parse_wardrobe_voice_intent(
             return WardrobeVoiceIntent(
                 action="set_effect",
                 effect="none",
-                reply_zh="好哒，已经帮你关闭氛围粒子特效啦！",
+                reply_zh=t("wardrobe.voice.effect_off", lang="zh-CN"),
+                reply_en=t("wardrobe.voice.effect_off", lang="en"),
             )
-        if not has_action and len(cleaned) > 14:
+        stripped_core = cleaned.strip(" .,!?;:，。！？；：")
+        is_direct_effect = len(stripped_core) <= matched_effect_len + 4
+        if not has_action and not has_effect_action and not is_direct_effect and len(cleaned) > 14:
             return None
-        fx_zh = WARDROBE_EFFECT_LABELS_ZH.get(detected_effect, detected_effect)
         return WardrobeVoiceIntent(
             action="set_effect",
             effect=detected_effect,
-            reply_zh=f"好哒，已为你点亮{fx_zh}！",
+            reply_zh=t(
+                "wardrobe.voice.effect_on",
+                lang="zh-CN",
+                effect_label=effect_label(detected_effect, "zh-CN"),
+            ),
+            reply_en=t(
+                "wardrobe.voice.effect_on",
+                lang="en",
+                effect_label=effect_label(detected_effect, "en"),
+            ),
         )
 
     # 6. 衣橱里没有的新造型 → 触发 AI 无限衣橱工坊后台现做
@@ -1322,7 +1554,8 @@ def parse_wardrobe_voice_intent(
             return WardrobeVoiceIntent(
                 action="custom_outfit",
                 custom_prompt=raw_desc,
-                reply_zh=f"好哒，衣橱里还没有「{raw_desc}」，我现在立刻在衣帽间为你量身定制，做好后马上魔法变身亮相！",
+                reply_zh=t("wardrobe.voice.custom_outfit", lang="zh-CN", prompt=raw_desc),
+                reply_en=t("wardrobe.voice.custom_outfit", lang="en", prompt=raw_desc),
             )
 
     return None
@@ -1336,6 +1569,7 @@ __all__ = [
     "WARDROBE_ALLOWED_WEATHERS",
     "WARDROBE_EFFECTS",
     "WARDROBE_EFFECT_IDS",
+    "WARDROBE_EFFECT_LABELS_EN",
     "WARDROBE_EFFECT_LABELS_ZH",
     "WARDROBE_WEATHER_OPTIONS",
     "AutoWardrobeRecommendation",
@@ -1345,7 +1579,9 @@ __all__ = [
     "WardrobeVoiceIntent",
     "compute_file_sha256_cached",
     "default_wardrobe_state",
+    "describe_wardrobe",
     "describe_wardrobe_zh",
+    "effect_label",
     "evaluate_auto_wardrobe_rule",
     "get_wardrobe_catalog",
     "merge_wardrobe_state",

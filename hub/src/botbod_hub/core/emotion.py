@@ -122,6 +122,13 @@ _EMOTION_ALIASES: dict[str, str] = {
     "enthusiastic": "excited",
     "ecstatic": "excited",
     "overjoyed": "excited",
+    "cheer": "excited",
+    "cheers": "excited",
+    "cheering": "excited",
+    "bravo": "excited",
+    "hurray": "excited",
+    "yay": "excited",
+    "woot": "excited",
     "兴奋": "excited",
     "激动": "excited",
     "庆祝": "excited",
@@ -151,6 +158,8 @@ _EMOTION_ALIASES: dict[str, str] = {
     "focused": "thinking",
     "serious": "thinking",
     "contemplative": "thinking",
+    "nod": "thinking",
+    "nodding": "thinking",
     "思考": "thinking",
     "思索": "thinking",
     "分析": "thinking",
@@ -213,6 +222,17 @@ _EMOTION_ALIASES: dict[str, str] = {
     "sorry": "comfort",
     "apologetic": "comfort",
     "kind": "comfort",
+    "sleepy": "comfort",
+    "tired": "comfort",
+    "drowsy": "comfort",
+    "exhausted": "comfort",
+    "sad": "comfort",
+    "upset": "comfort",
+    "down": "comfort",
+    "lonely": "comfort",
+    "melancholy": "comfort",
+    "crying": "comfort",
+    "disappointed": "comfort",
     "安慰": "comfort",
     "安抚": "comfort",
     "温柔": "comfort",
@@ -220,6 +240,12 @@ _EMOTION_ALIASES: dict[str, str] = {
     "关心": "comfort",
     "体贴": "comfort",
     "抱歉": "comfort",
+    "困": "comfort",
+    "困了": "comfort",
+    "疲倦": "comfort",
+    "难过": "comfort",
+    "伤心": "comfort",
+    "委屈": "comfort",
 }
 
 # 常见中英文手势别名归一化映射
@@ -231,6 +257,7 @@ _GESTURE_ALIASES: dict[str, str] = {
     "静止": "none",
     "wave": "wave",
     "waving": "wave",
+    "wave_hand": "wave",
     "greet": "wave",
     "greeting": "wave",
     "hi": "wave",
@@ -241,6 +268,8 @@ _GESTURE_ALIASES: dict[str, str] = {
     "celebrate": "celebrate",
     "celebrating": "celebrate",
     "cheer": "celebrate",
+    "cheering": "celebrate",
+    "cheers": "celebrate",
     "party": "celebrate",
     "yay": "celebrate",
     "庆祝": "celebrate",
@@ -254,6 +283,10 @@ _GESTURE_ALIASES: dict[str, str] = {
     "stretch": "stretch",
     "stretching": "stretch",
     "yawn": "stretch",
+    "yawning": "stretch",
+    "sleepy": "stretch",
+    "tired": "stretch",
+    "nap": "stretch",
     "relax": "stretch",
     "伸懒腰": "stretch",
     "舒展": "stretch",
@@ -286,6 +319,7 @@ _GESTURE_ALIASES: dict[str, str] = {
     "think": "ponder",
     "thinking": "ponder",
     "nod": "ponder",
+    "nodding": "ponder",
     "思索": "ponder",
     "思考": "ponder",
     "点头": "ponder",
@@ -318,8 +352,9 @@ _ALERT_ZH: tuple[str, ...] = (
     "请立即",
 )
 _ALERT_EN_RE = re.compile(
-    r"\b(?:urgent|warning|warn|alert|error|failed|failure|critical|danger|"
-    r"caution|risk|emergency|watch out|be careful)\b",
+    r"\b(?:urgent|warning|warn|alert|error|failed|failure|critical|danger|dangerous|"
+    r"caution|risk|emergency|watch out|be careful|crash|crashed|disconnected|offline|"
+    r"timeout|timed out|low battery|battery low|overheating|high risk)\b",
     re.IGNORECASE,
 )
 
@@ -341,8 +376,10 @@ _EXCITED_ZH: tuple[str, ...] = (
     "🎊",
 )
 _EXCITED_EN_RE = re.compile(
-    r"\b(?:congratulations|congrats|awesome|hooray|woohoo|we did it|"
-    r"nailed it|celebrate|amazing news|great news|fantastic|all done)\b",
+    r"\b(?:congratulations|congrats|awesome|hooray|hurray|woohoo|woot|bravo|we did it|"
+    r"you did it|nailed it|celebrate|celebrating|excited|thrilled|ecstatic|amazing news|"
+    r"great news|fantastic|all done|well done|great job|good job|nice work|mission accomplished|"
+    r"party time|cheer(?:\s+for|\s+on|s|ing)?(?!\s+up))\b",
     re.IGNORECASE,
 )
 
@@ -362,7 +399,9 @@ _HAPPY_ZH: tuple[str, ...] = (
     "😁",
 )
 _HAPPY_EN_RE = re.compile(
-    r"\b(?:happy|haha|hehe|yay|wonderful|glad to hear|delighted|joyful|cheerful)\b",
+    r"\b(?:happy|haha|hehe|yay|wonderful|glad to hear|glad|delighted|joyful|cheerful|"
+    r"smiling|smile|lovely|sounds great|feeling good|good mood|have a great day|"
+    r"have a nice day|wave|waving)\b",
     re.IGNORECASE,
 )
 
@@ -388,8 +427,26 @@ _SHY_ZH: tuple[str, ...] = (
     "❤️",
 )
 _SHY_EN_RE = re.compile(
-    r"\b(?:thank you|thanks|you're welcome|you are welcome|cute|adorable|"
-    r"love you|hug|cuddle|blush|shy|flattered|sweet of you)\b",
+    r"\b(?:thank you|thanks|thanks a lot|thank you so much|you're welcome|you are welcome|"
+    r"cute|adorable|love you|hug|cuddle|blush|blushing|shy|bashful|embarrassed|"
+    r"flattered|sweet of you|too kind|appreciate it|aww)\b",
+    re.IGNORECASE,
+)
+
+_SLEEPY_ZH: tuple[str, ...] = (
+    "好困",
+    "困了",
+    "犯困",
+    "打哈欠",
+    "想睡觉",
+    "该睡了",
+    "伸懒腰",
+    "😴",
+    "🥱",
+)
+_SLEEPY_EN_RE = re.compile(
+    r"\b(?:sleepy|drowsy|yawn|yawning|feeling tired|so tired|need sleep|time for bed|"
+    r"bedtime|take a nap|nap time|go to sleep|exhausted)\b",
     re.IGNORECASE,
 )
 
@@ -411,11 +468,14 @@ _COMFORT_ZH: tuple[str, ...] = (
     "没事的",
     "我陪你",
     "陪着你",
+    "难过",
+    "伤心",
 )
 _COMFORT_EN_RE = re.compile(
     r"\b(?:sorry|apologize|apologies|no worries|don't worry|do not worry|"
-    r"it's okay|it is okay|take a rest|take a break|cheer up|hang in there|"
-    r"comfort|you've got this|take care)\b",
+    r"it's okay|it is okay|it'll be okay|it will be okay|take a rest|take a break|"
+    r"cheer up|hang in there|comfort|you've got this|take care|sad|upset|feeling down|"
+    r"lonely|miss you|don't be sad|rough day|tough day|feel better|here for you|i'm with you)\b",
     re.IGNORECASE,
 )
 
@@ -438,8 +498,9 @@ _SURPRISED_ZH: tuple[str, ...] = (
     "🤯",
 )
 _SURPRISED_EN_RE = re.compile(
-    r"\b(?:wow|whoa|oh my|omg|no way|unexpected|surprising|surprised|"
-    r"unbelievable|amazed|astonishing)\b|\breally\s*\?",
+    r"\b(?:wow|whoa|oh my|omg|no way|no kidding|unexpected|surprising|surprised|"
+    r"unbelievable|incredible|amazed|astonishing|shocked|shocking|can't believe|"
+    r"cannot believe|mind blown|didn't expect|did not expect)\b|\breally\s*\?",
     re.IGNORECASE,
 )
 
@@ -495,7 +556,8 @@ _CURIOUS_ZH: tuple[str, ...] = (
 )
 _CURIOUS_EN_RE = re.compile(
     r"\b(?:why|what if|curious|wonder|wondering|guess|would you like|"
-    r"do you want|need me to|should i|discovered|interesting)\b",
+    r"do you want|need me to|should i|discovered|interesting|intriguing|"
+    r"puzzled|confused|tell me more|any idea)\b",
     re.IGNORECASE,
 )
 
@@ -521,7 +583,8 @@ _THINKING_ZH: tuple[str, ...] = (
 _THINKING_EN_RE = re.compile(
     r"\b(?:analyze|analysis|let me check|checking|think|thinking|ponder|"
     r"consider|suggest|suggestion|recommend|step by step|steps|summary|"
-    r"summarize|compare|evaluate)\b",
+    r"summarize|compare|evaluate|nod|nodding|hmm|let me figure|working on it|"
+    r"looking into|makes sense|let's see|good point)\b",
     re.IGNORECASE,
 )
 
@@ -599,7 +662,11 @@ def _infer_cue_from_text(
     if _contains_any(clean_text, _SHY_ZH) or bool(_SHY_EN_RE.search(clean_text)):
         return ("shy", "pet", 0.72, "calm")
 
-    # 4. 安抚/共情语境
+    # 3.5 困倦/舒展语境（驱动温柔伸懒腰动作）
+    if _contains_any(clean_text, _SLEEPY_ZH) or bool(_SLEEPY_EN_RE.search(clean_text)):
+        return ("comfort", "stretch", 0.62, "calm")
+
+    # 4. 安抚/共情/低落语境
     if _contains_any(clean_text, _COMFORT_ZH) or bool(_COMFORT_EN_RE.search(clean_text)):
         return ("comfort", "pet", 0.66, "calm")
 

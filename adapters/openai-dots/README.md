@@ -52,7 +52,7 @@ adapters/openai-dots/
 
 ## 本地离线测试与合规门控
 
-在项目根目录执行：
+在项目根目录 `/Users/zxw/AITOOL/BotBod` 执行：
 
 ```bash
 .venv/bin/pytest adapters/openai-dots -v

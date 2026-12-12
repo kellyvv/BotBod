@@ -101,6 +101,11 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   const [refreshing, setRefreshing] = useState(false);
 
   const streamRef = useRef<ReturnType<typeof createConsoleStream> | null>(null);
+  const authenticatedRef = useRef(false);
+
+  useEffect(() => {
+    authenticatedRef.current = Boolean(bootstrap?.initialized && bootstrap?.authenticated);
+  }, [bootstrap?.initialized, bootstrap?.authenticated]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -115,11 +120,6 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     document.documentElement.lang = lang;
     document.title = i18n.tr("app.title");
   }, [lang]);
-
-  const setLang = useCallback((next: ConsoleLang) => {
-    const applied = i18n.set(next);
-    setLangState(applied);
-  }, []);
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));
@@ -180,13 +180,27 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
         setStreamEvents(Array.isArray(hist.events) ? hist.events : []);
       } catch (err) {
         if (!silent) {
-          toast.error(err instanceof Error ? err.message : t("common.loadFailed"));
+          toast.error(err instanceof Error ? err.message : i18n.tr("common.loadFailed"));
         }
       } finally {
         if (!silent) setRefreshing(false);
       }
     },
-    [api, t],
+    [api],
+  );
+
+  const setLang = useCallback(
+    (next: ConsoleLang) => {
+      const applied = i18n.set(next);
+      setLangState(applied);
+      // 不断连 WebSocket，直接发送切语控制帧即时更新实时事件推送语种
+      streamRef.current?.setLang(applied);
+      // 切语言仅静默刷新服务端本地化文案字段，绝不触发整页 boot() 闪烁或断流重连 WebSocket
+      if (authenticatedRef.current) {
+        void refreshAll(true);
+      }
+    },
+    [refreshAll],
   );
 
   const connectStream = useCallback(() => {
@@ -194,6 +208,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       const eventFingerprint = (ev: StreamEventItem) =>
         ev.id || `${ev.ts_ms ?? ""}:${ev.type}:${ev.title ?? ""}:${ev.summary ?? ""}`;
       streamRef.current = createConsoleStream({
+        getLanguage: () => i18n.current(),
         onStatus: (st) => setStreamState(st.state),
         onEvent: (ev) => {
           setStreamEvents((prev) => {
@@ -220,7 +235,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
         connectStream();
       }
     } catch (err) {
-      setBootError(err instanceof Error ? err.message : "无法连接到 BotBod 中枢");
+      setBootError(err instanceof Error ? err.message : i18n.tr("common.connectFailed"));
     } finally {
       setBooting(false);
     }
@@ -250,8 +265,8 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     }
     streamRef.current?.disconnect();
     setBootstrap((prev) => (prev ? { ...prev, authenticated: false } : prev));
-    toast.info(t("auth.loggedOut") || "已安全锁定并退出控制台");
-  }, [api, t]);
+    toast.info(i18n.tr("auth.loggedOut"));
+  }, [api]);
 
   const runDiagnostics = useCallback(async () => {
     const res = await api.runDiagnostics();
@@ -294,6 +309,6 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
 
 export function useConsoleStore(): ConsoleStoreValue {
   const ctx = useContext(ConsoleContext);
-  if (!ctx) throw new Error("useConsoleStore 必须在 ConsoleProvider 内调用");
+  if (!ctx) throw new Error("useConsoleStore must be used inside ConsoleProvider");
   return ctx;
 }

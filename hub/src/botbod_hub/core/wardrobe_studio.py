@@ -32,18 +32,26 @@ from botbod_hub.core.wardrobe import (
     _now_ms,
     validate_outfit_id,
 )
+from botbod_hub.i18n import normalize_lang, t
 
 logger = logging.getLogger(__name__)
 
-_STUDIO_STAGES: dict[str, tuple[int, str, str]] = {
-    "queued": (5, "排队等待裁缝间空闲", "Queued in studio"),
-    "generating_cover": (22, "正在锁脸绘制全身定妆照", "Designing outfit cover"),
-    "generating_clips": (55, "正在并行渲染 60 FPS 全身动作", "Rendering 60 FPS clips"),
-    "packing_bbdv": (85, "正在纯黑归一化并打包 BBDV01", "Packing BBDV01 stream"),
-    "installing": (95, "新衣已入库，正在推送设备魔法变身", "Pushing wireless transform"),
-    "completed": (100, "定制完成，新衣已入库衣橱", "Outfit ready in wardrobe"),
-    "failed": (0, "定制中断，请稍后重试", "Customization failed"),
+_STUDIO_STAGES: dict[str, tuple[int, str]] = {
+    "queued": (5, "wardrobe.studio.stage.queued"),
+    "generating_cover": (22, "wardrobe.studio.stage.generating_cover"),
+    "generating_clips": (55, "wardrobe.studio.stage.generating_clips"),
+    "packing_bbdv": (85, "wardrobe.studio.stage.packing_bbdv"),
+    "installing": (95, "wardrobe.studio.stage.installing"),
+    "completed": (100, "wardrobe.studio.stage.completed"),
+    "failed": (0, "wardrobe.studio.stage.failed"),
 }
+
+
+def _stage_labels(status: str) -> tuple[int, str, str]:
+    default_pct, key = _STUDIO_STAGES.get(status, (0, ""))
+    if not key:
+        return 0, status, status
+    return default_pct, t(key, lang="zh-CN"), t(key, lang="en")
 
 _ACCENT_PALETTE: tuple[tuple[str, int], ...] = (
     ("#a855f7", 0xA855F7),
@@ -207,12 +215,23 @@ class WardrobeCustomJob:
     stage_label_zh: str = "排队等待裁缝间空闲"
     stage_label_en: str = "Queued in studio"
     detail: str = ""
+    detail_en: str = ""
     error: str = ""
+    error_en: str = ""
     result_outfit_id: str | None = None
     created_at_ms: int = field(default_factory=_now_ms)
     updated_at_ms: int = field(default_factory=_now_ms)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, lang: str | None = None) -> dict[str, Any]:
+        resolved = normalize_lang(lang) if lang is not None else "zh-CN"
+        is_en = resolved == "en"
+        stage_label = (
+            (self.stage_label_en or self.stage_label_zh)
+            if is_en
+            else (self.stage_label_zh or self.stage_label_en)
+        )
+        detail_val = (self.detail_en or self.detail) if is_en else self.detail
+        error_val = (self.error_en or self.error) if is_en else self.error
         return {
             "job_id": self.job_id,
             "prompt": self.prompt,
@@ -223,10 +242,15 @@ class WardrobeCustomJob:
             "auto_install": bool(self.auto_install),
             "status": self.status,
             "progress_pct": int(self.progress_pct),
+            "stage_label": stage_label,
             "stage_label_zh": self.stage_label_zh,
             "stage_label_en": self.stage_label_en,
-            "detail": self.detail,
-            "error": self.error,
+            "detail": detail_val,
+            "detail_zh": self.detail,
+            "detail_en": self.detail_en or self.detail,
+            "error": error_val,
+            "error_zh": self.error,
+            "error_en": self.error_en or self.error,
             "result_outfit_id": self.result_outfit_id,
             "created_at_ms": int(self.created_at_ms),
             "updated_at_ms": int(self.updated_at_ms),
@@ -246,8 +270,10 @@ class WardrobeCustomJob:
             progress_pct=int(raw.get("progress_pct") or 0),
             stage_label_zh=str(raw.get("stage_label_zh") or ""),
             stage_label_en=str(raw.get("stage_label_en") or ""),
-            detail=str(raw.get("detail") or ""),
-            error=str(raw.get("error") or ""),
+            detail=str(raw.get("detail_zh") or raw.get("detail") or ""),
+            detail_en=str(raw.get("detail_en") or ""),
+            error=str(raw.get("error_zh") or raw.get("error") or ""),
+            error_en=str(raw.get("error_en") or ""),
             result_outfit_id=str(raw["result_outfit_id"]) if raw.get("result_outfit_id") else None,
             created_at_ms=int(raw.get("created_at_ms") or _now_ms()),
             updated_at_ms=int(raw.get("updated_at_ms") or _now_ms()),
@@ -316,7 +342,7 @@ def _normalize_cover_and_16x9(
     mask = clean.max(axis=2) > 12
     ys, xs = np.nonzero(mask)
     if ys.size == 0:
-        raise RuntimeError("AI 定妆图前景为空")
+        raise RuntimeError(t("wardrobe.studio.error.empty_cover_foreground"))
     x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
     crop = Image.fromarray(clean[y0:y1, x0:x1], mode="RGB")
     cw, ch = crop.size
@@ -383,16 +409,16 @@ class GeminiOutfitGeneratorBackend:
     ) -> GeneratedOutfitArtifact:
         api_key = _resolve_runtime_gemini_api_key()
         if not api_key:
-            raise RuntimeError("未检测到本机 GEMINI_API_KEY，无法调用实时 AI 制衣引擎")
+            raise RuntimeError(t("wardrobe.studio.error.missing_api_key"))
         if self._repo_root is None:
-            raise RuntimeError("未定位到项目根目录与打包管线")
+            raise RuntimeError(t("wardrobe.studio.error.missing_repo_root"))
 
         anchor_path = self._repo_root / "var" / "jolly_video_poc" / "jolly_anchor_1x1.png"
         if not anchor_path.is_file():
             anchor_path = self._repo_root / "var" / "wardrobe_outfits" / "default" / "cover.png"
         pack_script = self._repo_root / "firmware" / "assets" / "avatar3d" / "pack_bbdv.py"
         if not anchor_path.is_file() or not pack_script.is_file():
-            raise RuntimeError("缺少原版角色母版图或 pack_bbdv.py 打包脚本")
+            raise RuntimeError(t("wardrobe.studio.error.missing_anchor_or_packer"))
 
         work_dir.mkdir(parents=True, exist_ok=True)
         cover_path = work_dir / "cover.png"
@@ -400,7 +426,11 @@ class GeminiOutfitGeneratorBackend:
         bbdv_path = work_dir / f"{job.outfit_id}_466.bbdv"
         manifest_out = work_dir / f"{job.outfit_id}_466_manifest.json"
 
-        await on_progress("generating_cover", 20, f"正在锁脸设计「{job.name_zh}」全身定妆照")
+        await on_progress(
+            "generating_cover",
+            20,
+            t("wardrobe.studio.detail.generating_cover", lang="zh-CN", name=job.name_zh),
+        )
         await asyncio.to_thread(
             self._generate_cover_sync,
             api_key,
@@ -410,7 +440,11 @@ class GeminiOutfitGeneratorBackend:
             job.prompt,
         )
 
-        await on_progress("generating_clips", 45, "正在并发渲染 8 组 60 FPS 全身一体化动作")
+        await on_progress(
+            "generating_clips",
+            45,
+            t("wardrobe.studio.detail.generating_clips", lang="zh-CN"),
+        )
         frames_root = work_dir / "bbdv_frames"
         await asyncio.to_thread(
             self._generate_and_normalize_clips_sync,
@@ -421,7 +455,11 @@ class GeminiOutfitGeneratorBackend:
             job.prompt,
         )
 
-        await on_progress("packing_bbdv", 85, "正在打包 60 FPS BC1 块级差分 BBDV01 媒体包")
+        await on_progress(
+            "packing_bbdv",
+            85,
+            t("wardrobe.studio.detail.packing_bbdv", lang="zh-CN"),
+        )
         pack_report = await asyncio.to_thread(
             self._pack_bbdv_sync,
             pack_script,
@@ -440,7 +478,7 @@ class GeminiOutfitGeneratorBackend:
             default_effect="none",
             name_zh=job.name_zh,
             name_en=job.name_en,
-            description_zh=f"AI 专属定制全身穿搭：{job.prompt}",
+            description_zh=t("wardrobe.studio.description", lang="zh-CN", prompt=job.prompt),
         )
 
     def _generate_cover_sync(
@@ -479,7 +517,7 @@ class GeminiOutfitGeneratorBackend:
                 saved_img = Image.open(io.BytesIO(inline.data)).convert("RGB")
                 break
         if saved_img is None:
-            raise RuntimeError("AI 定妆图生成未返回有效图像数据")
+            raise RuntimeError(t("wardrobe.studio.error.no_cover_image"))
         _normalize_cover_and_16x9(saved_img, cover_path, frame_16x9_path)
 
     def _generate_and_normalize_clips_sync(
@@ -518,10 +556,10 @@ class GeminiOutfitGeneratorBackend:
                 anchor_uri = str(getattr(meta, "uri", None) or getattr(up, "uri", "") or "")
                 break
             if "FAILED" in st_str:
-                raise RuntimeError("上传定妆基准帧处理失败")
+                raise RuntimeError(t("wardrobe.studio.error.upload_failed"))
             time.sleep(1.0)
         if not anchor_uri:
-            raise RuntimeError("上传定妆基准帧等待超时")
+            raise RuntimeError(t("wardrobe.studio.error.upload_timeout"))
 
         clips_dir = work_dir / "clips_mp4"
         clips_dir.mkdir(parents=True, exist_ok=True)
@@ -577,17 +615,23 @@ class GeminiOutfitGeneratorBackend:
                     out_vid = getattr(inter, "output_video", None)
                     vid_uri = getattr(out_vid, "uri", None) if out_vid is not None else None
                     if not vid_uri:
-                        raise RuntimeError(f"剪辑 {clip_name} 返回中缺少视频地址")
+                        raise RuntimeError(
+                            t("wardrobe.studio.error.clip_missing_uri", clip_name=clip_name)
+                        )
                     video_bytes = cli.files.download(file=vid_uri)
                     if not video_bytes or len(video_bytes) < 40_000:
-                        raise RuntimeError(f"剪辑 {clip_name} 下载体积异常")
+                        raise RuntimeError(
+                            t("wardrobe.studio.error.clip_download_invalid", clip_name=clip_name)
+                        )
                     mp4_out.write_bytes(video_bytes)
                     return tpl, mp4_out
                 except Exception as exc:  # noqa: BLE001
-                    last_err = str(exc).replace(api_key, "[已脱敏]")[:220]
+                    last_err = str(exc).replace(api_key, "[REDACTED]")[:220]
                     if attempt < 3:
                         time.sleep(min(6, attempt * 2))
-            raise RuntimeError(f"AI 动作剪辑 {clip_name} 生成失败: {last_err}")
+            raise RuntimeError(
+                t("wardrobe.studio.error.clip_gen_failed", clip_name=clip_name, error=last_err)
+            )
 
         # 2. 并发生成 8 段 3s 720p 视频
         generated: list[tuple[dict[str, Any], Path]] = []
@@ -643,7 +687,9 @@ class GeminiOutfitGeneratorBackend:
                 )
                 raw_files = sorted(tmp_dir.glob("raw_*.png"))
                 if not raw_files:
-                    raise RuntimeError(f"动作剪辑 {clip_name} 抽帧为空")
+                    raise RuntimeError(
+                        t("wardrobe.studio.error.clip_frames_empty", clip_name=clip_name)
+                    )
                 raw_frames = [
                     _clean_amoled_black_bg(
                         np.asarray(Image.open(rf).convert("RGB"), dtype=np.uint8)
@@ -777,7 +823,12 @@ class WardrobeStudio:
                             job = WardrobeCustomJob.from_dict(item)
                             if job.status not in ("completed", "failed"):
                                 job.status = "failed"
-                                job.error = "中枢重启中断了上次定制任务，可重新发起"
+                                job.error = t(
+                                    "wardrobe.studio.error.interrupted_restart", lang="zh-CN"
+                                )
+                                job.error_en = t(
+                                    "wardrobe.studio.error.interrupted_restart", lang="en"
+                                )
                             self._jobs[job.job_id] = job
         except (OSError, ValueError, TypeError):
             pass
@@ -791,15 +842,15 @@ class WardrobeStudio:
         )
         os.replace(tmp, self._jobs_path)
 
-    def list_jobs(self, *, limit: int = 20) -> list[dict[str, Any]]:
+    def list_jobs(self, *, limit: int = 20, lang: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
             ordered = sorted(self._jobs.values(), key=lambda j: j.created_at_ms, reverse=True)
-            return [j.to_dict() for j in ordered[: max(1, int(limit))]]
+            return [j.to_dict(lang=lang) for j in ordered[: max(1, int(limit))]]
 
-    def get_job(self, job_id: str) -> dict[str, Any] | None:
+    def get_job(self, job_id: str, *, lang: str | None = None) -> dict[str, Any] | None:
         with self._lock:
             job = self._jobs.get(str(job_id or "").strip())
-            return job.to_dict() if job is not None else None
+            return job.to_dict(lang=lang) if job is not None else None
 
     def active_job_summary(self) -> tuple[str, str]:
         """返回供微雪 1.75C 圆屏衣橱菜单展示的当前定制进度摘要（无进行中任务则返回空串）。"""
@@ -825,11 +876,12 @@ class WardrobeStudio:
         name_en: str | None = None,
         node_id: str | None = None,
         auto_install: bool = True,
+        lang: str | None = None,
     ) -> WardrobeCustomJob:
         """提交一件 AI 定制全身新衣异步任务并立即返回任务句柄。"""
         clean_prompt = str(prompt or "").strip()
         if len(clean_prompt) < 2 or len(clean_prompt) > 120:
-            raise ValueError("定制服装描述长度需在 2 至 120 字之间")
+            raise ValueError(t("wardrobe.studio.error.prompt_length", lang=lang))
 
         outfit_id = _slugify_outfit_id(clean_prompt)
         # 若同描述已重复定制，追加短随机后缀防 ID 冲突
@@ -839,7 +891,7 @@ class WardrobeStudio:
         resolved_zh = (str(name_zh or "").strip() or clean_prompt)[:20]
         resolved_en = (str(name_en or "").strip() or outfit_id.replace("_", " ").title())[:24]
         job_id = f"wdjob-{uuid.uuid4().hex[:10]}"
-        pct, lbl_zh, lbl_en = _STUDIO_STAGES["queued"]
+        pct, lbl_zh, lbl_en = _stage_labels("queued")
 
         job = WardrobeCustomJob(
             job_id=job_id,
@@ -853,7 +905,8 @@ class WardrobeStudio:
             progress_pct=pct,
             stage_label_zh=lbl_zh,
             stage_label_en=lbl_en,
-            detail=f"即将开始定制「{resolved_zh}」",
+            detail=t("wardrobe.studio.detail.queued", lang="zh-CN", name=resolved_zh),
+            detail_en=t("wardrobe.studio.detail.queued", lang="en", name=resolved_en),
         )
         with self._lock:
             self._jobs[job_id] = job
@@ -876,9 +929,11 @@ class WardrobeStudio:
         status: str,
         pct: int | None = None,
         detail: str | None = None,
+        detail_en: str | None = None,
         error: str | None = None,
+        error_en: str | None = None,
     ) -> None:
-        default_pct, lbl_zh, lbl_en = _STUDIO_STAGES.get(status, (0, status, status))
+        default_pct, lbl_zh, lbl_en = _stage_labels(status)
         with self._lock:
             job.status = status
             job.progress_pct = default_pct if pct is None else max(0, min(100, int(pct)))
@@ -886,8 +941,25 @@ class WardrobeStudio:
             job.stage_label_en = lbl_en
             if detail is not None:
                 job.detail = detail
+            if detail_en is not None:
+                job.detail_en = detail_en
+            elif detail is not None:
+                if status == "generating_cover":
+                    job.detail_en = t(
+                        "wardrobe.studio.detail.generating_cover", lang="en", name=job.name_en
+                    )
+                elif status == "generating_clips":
+                    job.detail_en = t("wardrobe.studio.detail.generating_clips", lang="en")
+                elif status == "packing_bbdv":
+                    job.detail_en = t("wardrobe.studio.detail.packing_bbdv", lang="en")
+                else:
+                    job.detail_en = lbl_en
             if error is not None:
                 job.error = error
+            if error_en is not None:
+                job.error_en = error_en
+            elif error is not None:
+                job.error_en = error
             job.updated_at_ms = _now_ms()
             self._save_jobs_locked()
         await self._emit_update(job)
@@ -915,7 +987,8 @@ class WardrobeStudio:
                 name_en=artifact.name_en or job.name_en,
                 bbdv_path=artifact.bbdv_path,
                 cover_path=artifact.cover_path,
-                description_zh=artifact.description_zh or f"AI 专属定制全身穿搭：{job.prompt}",
+                description_zh=artifact.description_zh
+                or t("wardrobe.studio.description", lang="zh-CN", prompt=job.prompt),
                 accent=accent,
                 accent_hex=accent_hex,
                 pack_id=artifact.pack_id or job.outfit_id[:20],
@@ -935,7 +1008,18 @@ class WardrobeStudio:
                     job,
                     "installing",
                     pct=95,
-                    detail=f"「{rec.name_zh}」已入库，正在向 {job.node_id} 推送魔法变身",
+                    detail=t(
+                        "wardrobe.studio.detail.installing",
+                        lang="zh-CN",
+                        name=rec.name_zh,
+                        node_id=job.node_id,
+                    ),
+                    detail_en=t(
+                        "wardrobe.studio.detail.installing",
+                        lang="en",
+                        name=rec.name_en or rec.name_zh,
+                        node_id=job.node_id,
+                    ),
                 )
                 try:
                     await self._on_install_ready(job.node_id, rec.id, rec.default_effect)
@@ -949,14 +1033,32 @@ class WardrobeStudio:
                 job,
                 "completed",
                 pct=100,
-                detail=f"「{rec.name_zh}」({size_mb} MB) 定制完成并入库衣橱",
+                detail=t(
+                    "wardrobe.studio.detail.completed",
+                    lang="zh-CN",
+                    name=rec.name_zh,
+                    size_mb=size_mb,
+                ),
+                detail_en=t(
+                    "wardrobe.studio.detail.completed",
+                    lang="en",
+                    name=rec.name_en or rec.name_zh,
+                    size_mb=size_mb,
+                ),
             )
         except asyncio.CancelledError:
-            await self._set_stage(job, "failed", pct=0, error="任务已取消")
+            await self._set_stage(
+                job,
+                "failed",
+                pct=0,
+                error=t("wardrobe.studio.error.cancelled", lang="zh-CN"),
+                error_en=t("wardrobe.studio.error.cancelled", lang="en"),
+            )
             raise
         except Exception as exc:  # noqa: BLE001
             logger.warning("AI 定制全身新衣任务 %s 失败: %s", job_id, exc)
-            await self._set_stage(job, "failed", pct=0, error=str(exc)[:240])
+            err_msg = str(exc)[:240]
+            await self._set_stage(job, "failed", pct=0, error=err_msg, error_en=err_msg)
 
     async def wait_for_job(self, job_id: str, *, timeout_s: float = 15.0) -> dict[str, Any] | None:
         """等待指定后台定制任务结束（供测试或同步调用使用）。"""
@@ -967,9 +1069,9 @@ class WardrobeStudio:
 
     async def shutdown(self) -> None:
         tasks = list(self._tasks.values())
-        for t in tasks:
-            if not t.done():
-                t.cancel()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()

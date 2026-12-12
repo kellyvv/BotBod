@@ -207,6 +207,30 @@ async def _normalize_remote_audio(
     return out_bytes, out_mime, duration_ms
 
 
+def _resolve_cloud_voice(
+    voice_id: str | None,
+    default_voice_id: str,
+    fallback_voice: str,
+) -> str:
+    """将 auto / default / 空音色安全归一为云端厂商支持的合法默认音色。"""
+    placeholder = {"", "auto", "default"}
+    explicit = (voice_id or "").strip()
+    if explicit.lower() not in placeholder:
+        return explicit
+    configured = (default_voice_id or "").strip()
+    if configured.lower() not in placeholder:
+        return configured
+    return fallback_voice
+
+
+def _normalize_cloud_stt_lang(raw: str | None) -> str:
+    """将空串、auto、detect、multilingual 归一为空串以启用云端自动语种识别。"""
+    cleaned = (raw or "").strip()
+    if cleaned.lower() in {"", "auto", "detect", "multilingual"}:
+        return ""
+    return cleaned
+
+
 def _require_api_key(api_key: str, provider_label: str) -> str:
     clean = (api_key or "").strip()
     if not clean:
@@ -248,6 +272,29 @@ class GeminiSttEngine:
         if self._owns_client:
             await self._client.aclose()
 
+    @staticmethod
+    def _build_transcription_prompt(language: str | None) -> str:
+        """按目标语言生成逐字转写提示词，避免非中文场景硬编码中文提示词。"""
+        raw_lang = (language or "").strip()
+        eff_lang = "" if raw_lang.lower() in {"", "auto", "detect", "multilingual"} else raw_lang
+        if eff_lang and eff_lang.lower().startswith("zh"):
+            return (
+                f"请逐字准确转写这段音频（优先语种：{eff_lang}）。"
+                "只输出纯转写文本，不要回答问题，不要添加任何解释或前缀。"
+            )
+        if eff_lang:
+            return (
+                f"Transcribe this audio verbatim with high accuracy "
+                f"(preferred language: {eff_lang}). "
+                "Output only the raw transcript text without answering, "
+                "explaining, or adding prefixes."
+            )
+        return (
+            "Transcribe this audio verbatim in its original spoken language. "
+            "Output only the raw transcript text without answering, "
+            "explaining, or adding prefixes."
+        )
+
     async def transcribe(
         self,
         *,
@@ -261,11 +308,9 @@ class GeminiSttEngine:
         wav_bytes, _, upload_mime = _pack_upload_wav(
             audio_bytes, mime_type=mime_type, pcm=pcm, audio_info=audio_info
         )
-        eff_lang = (language or self._default_language or "zh").strip()
-        prompt = (
-            f"请逐字准确转写这段音频（优先语种：{eff_lang}）。"
-            "只输出纯转写文本，不要回答问题，不要添加任何解释或前缀。"
-        )
+        raw_lang = (language or self._default_language or "").strip()
+        eff_lang = "" if raw_lang.lower() in {"", "auto", "detect", "multilingual"} else raw_lang
+        prompt = self._build_transcription_prompt(eff_lang)
         url = f"{self._api_base}/models/{self._model}:generateContent"
         payload = {
             "contents": [
@@ -336,7 +381,7 @@ class GeminiSttEngine:
             audio_sha256=audio_info.sha256,
             duration_ms=audio_info.duration_ms,
             confidence=0.98 if text else 0.0,
-            language=eff_lang or "zh",
+            language=eff_lang or "auto",
             metadata={"model": self._model},
         )
 
@@ -360,9 +405,9 @@ class GeminiTtsEngine:
         self._api_key = (api_key or "").strip()
         self._api_base = (api_base or DEFAULT_GEMINI_API_BASE).strip().rstrip("/")
         self._model = (model or DEFAULT_GEMINI_TTS_MODEL).strip() or DEFAULT_GEMINI_TTS_MODEL
-        self._default_voice_id = (
-            default_voice_id or DEFAULT_GEMINI_TTS_VOICE
-        ).strip() or DEFAULT_GEMINI_TTS_VOICE
+        self._default_voice_id = _resolve_cloud_voice(
+            default_voice_id, DEFAULT_GEMINI_TTS_VOICE, DEFAULT_GEMINI_TTS_VOICE
+        )
         self._codecs = codecs or CodecRegistry()
         self._timeout_s = timeout_s
         self._owns_client = client is None
@@ -383,7 +428,9 @@ class GeminiTtsEngine:
         api_key = _require_api_key(self._api_key, "Google Gemini TTS")
         sample_rate_hz = validate_sample_rate_hz(sample_rate_hz)
         codec_id, _ = normalize_output_format(output_format)
-        eff_voice = (voice_id or self._default_voice_id).strip() or DEFAULT_GEMINI_TTS_VOICE
+        eff_voice = _resolve_cloud_voice(
+            voice_id, self._default_voice_id, DEFAULT_GEMINI_TTS_VOICE
+        )
 
         url = f"{self._api_base}/models/{self._model}:generateContent"
         payload = {
@@ -541,12 +588,15 @@ class DashScopeSttEngine:
         wav_bytes, _, upload_mime = _pack_upload_wav(
             audio_bytes, mime_type=mime_type, pcm=pcm, audio_info=audio_info
         )
-        eff_lang = (language or self._default_language or "zh").strip()
+        eff_lang = _normalize_cloud_stt_lang(language) or _normalize_cloud_stt_lang(
+            self._default_language
+        )
         data_uri = f"data:{upload_mime};base64,{base64.b64encode(wav_bytes).decode('ascii')}"
         url = f"{self._api_base}/services/aigc/multimodal-generation/generation"
-        hints = [eff_lang] if eff_lang and eff_lang != "auto" else ["zh", "en"]
+        hints = [eff_lang] if eff_lang else ["en", "zh"]
         if "en" not in hints:
             hints.append("en")
+        prompt_text = GeminiSttEngine._build_transcription_prompt(eff_lang)
         payload = {
             "model": self._model,
             "input": {
@@ -555,7 +605,7 @@ class DashScopeSttEngine:
                         "role": "user",
                         "content": [
                             {"type": "input_audio", "input_audio": {"data": data_uri}},
-                            {"text": "请将这段音频逐字精准转写为文字，只输出转写文本。"},
+                            {"text": prompt_text},
                         ],
                     }
                 ]
@@ -604,7 +654,7 @@ class DashScopeSttEngine:
             audio_sha256=audio_info.sha256,
             duration_ms=audio_info.duration_ms,
             confidence=0.98 if text else 0.0,
-            language=eff_lang or "zh",
+            language=eff_lang or "auto",
             metadata={"model": self._model},
         )
 
@@ -628,9 +678,9 @@ class DashScopeTtsEngine:
         self._api_key = (api_key or "").strip()
         self._api_base = (api_base or DEFAULT_DASHSCOPE_API_BASE).strip().rstrip("/")
         self._model = (model or DEFAULT_DASHSCOPE_TTS_MODEL).strip() or DEFAULT_DASHSCOPE_TTS_MODEL
-        self._default_voice_id = (
-            default_voice_id or DEFAULT_DASHSCOPE_TTS_VOICE
-        ).strip() or DEFAULT_DASHSCOPE_TTS_VOICE
+        self._default_voice_id = _resolve_cloud_voice(
+            default_voice_id, DEFAULT_DASHSCOPE_TTS_VOICE, DEFAULT_DASHSCOPE_TTS_VOICE
+        )
         self._codecs = codecs or CodecRegistry()
         self._timeout_s = timeout_s
         self._owns_client = client is None
@@ -651,7 +701,9 @@ class DashScopeTtsEngine:
         api_key = _require_api_key(self._api_key, "阿里云百炼 TTS")
         sample_rate_hz = validate_sample_rate_hz(sample_rate_hz)
         codec_id, _ = normalize_output_format(output_format)
-        eff_voice = (voice_id or self._default_voice_id).strip() or DEFAULT_DASHSCOPE_TTS_VOICE
+        eff_voice = _resolve_cloud_voice(
+            voice_id, self._default_voice_id, DEFAULT_DASHSCOPE_TTS_VOICE
+        )
 
         req_fmt = "mp3" if codec_id == "mp3" else "wav"
         url = f"{self._api_base}/services/audio/tts/SpeechSynthesizer"
@@ -793,7 +845,9 @@ class XaiSttEngine:
         upload_bytes, filename, upload_mime = _pack_upload_wav(
             audio_bytes, mime_type=mime_type, pcm=pcm, audio_info=audio_info
         )
-        eff_lang = (language or self._default_language or "").strip()
+        eff_lang = _normalize_cloud_stt_lang(language) or _normalize_cloud_stt_lang(
+            self._default_language
+        )
         endpoint = (
             self._api_base if self._api_base.endswith("/stt") else f"{self._api_base}/stt"
         )
@@ -801,7 +855,7 @@ class XaiSttEngine:
             "model": self._model,
             "response_format": "json",
         }
-        if eff_lang and eff_lang != "auto":
+        if eff_lang:
             form_data["language"] = eff_lang
         headers = {"Authorization": f"Bearer {api_key}"}
 
@@ -839,9 +893,9 @@ class XaiSttEngine:
 
         text = str(data.get("text") or "").strip() if isinstance(data, Mapping) else ""
         detected_lang = (
-            str(data.get("language") or eff_lang or "zh")
+            str(data.get("language") or eff_lang or "auto")
             if isinstance(data, Mapping)
-            else (eff_lang or "zh")
+            else (eff_lang or "auto")
         )
         return TranscriptResult(
             text=text,
@@ -876,10 +930,10 @@ class XaiTtsEngine:
         self.engine_id = engine_id
         self._api_key = (api_key or "").strip()
         self._api_base = (api_base or DEFAULT_XAI_API_BASE).strip().rstrip("/")
-        self._default_voice_id = (
-            default_voice_id or DEFAULT_XAI_TTS_VOICE
-        ).strip() or DEFAULT_XAI_TTS_VOICE
-        self._default_language = (default_language or "zh").strip() or "zh"
+        self._default_voice_id = _resolve_cloud_voice(
+            default_voice_id, DEFAULT_XAI_TTS_VOICE, DEFAULT_XAI_TTS_VOICE
+        )
+        self._default_language = _normalize_cloud_stt_lang(default_language) or "auto"
         self._codecs = codecs or CodecRegistry()
         self._timeout_s = timeout_s
         self._owns_client = client is None
@@ -900,7 +954,9 @@ class XaiTtsEngine:
         api_key = _require_api_key(self._api_key, "xAI Grok Voice TTS")
         sample_rate_hz = validate_sample_rate_hz(sample_rate_hz)
         codec_id, _ = normalize_output_format(output_format)
-        eff_voice = (voice_id or self._default_voice_id).strip() or DEFAULT_XAI_TTS_VOICE
+        eff_voice = _resolve_cloud_voice(
+            voice_id, self._default_voice_id, DEFAULT_XAI_TTS_VOICE
+        )
 
         endpoint = (
             self._api_base if self._api_base.endswith("/tts") else f"{self._api_base}/tts"

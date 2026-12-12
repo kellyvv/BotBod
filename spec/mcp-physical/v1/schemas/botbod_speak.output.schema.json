@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://botbod.dev/spec/mcp-physical/v1/schemas/botbod_speak.output.schema.json",
-  "title": "botbod_speak 出参契约",
-  "description": "返回语音播报执行状态、实际音量及审计账本哈希摘要。",
+  "title": "botbod_speak Output Schema",
+  "description": "Returns speech delivery status, applied volume percentage, and tamper-evident audit ledger hash.",
   "type": "object",
   "required": [
     "delivered",
@@ -12,11 +12,27 @@
     "audit_entry_hash"
   ],
   "properties": {
-    "delivered": { "type": "boolean" },
-    "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-    "applied_volume_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
-    "duration_ms_est": { "type": "integer", "minimum": 0 },
-    "audit_entry_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+    "delivered": {
+      "type": "boolean"
+    },
+    "node_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "applied_volume_pct": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "duration_ms_est": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "audit_entry_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
   },
   "additionalProperties": false
 }
