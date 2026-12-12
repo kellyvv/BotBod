@@ -710,7 +710,21 @@ async def test_device_manifest_reported_lang_drives_system_and_wardrobe_replies(
 
 def test_p0_static_routes_whitelist_and_avatar_gallery_extensions(tmp_path: Path) -> None:
     """P0-1：直连中枢放行 i18n-core.js、角色画廊全套资源、.jpg/.bbdv 后缀及双语错误提示。"""
+    from botbod_hub.console.router import (
+        _ALLOWED_FIRMWARE_EXTENSIONS,
+        _ALLOWED_STATIC_EXTENSIONS,
+        _EXPLICIT_STATIC_MEDIA_TYPES,
+    )
+
+    assert ".bbdv" in _ALLOWED_STATIC_EXTENSIONS
+    assert ".bbdv" in _ALLOWED_FIRMWARE_EXTENSIONS
+    assert _EXPLICIT_STATIC_MEDIA_TYPES[".bbdv"] == "application/octet-stream"
+
     app = _build_app(tmp_path)
+    repo_root = Path(__file__).resolve().parents[2]
+    bbdv_disk = (
+        repo_root / "web" / "firmware" / "botbod-waveshare-s3-175c" / "jelly_blob_466.bbdv"
+    )
     with TestClient(app) as client:
         for route in (
             "/i18n-core.js",
@@ -722,18 +736,32 @@ def test_p0_static_routes_whitelist_and_avatar_gallery_extensions(tmp_path: Path
             "/firmware/botbod-waveshare-s3-175c/manifest.json",
             "/firmware/botbod-waveshare-s3-175c/avatars/catalog.json",
             "/firmware/botbod-waveshare-s3-175c/avatars/jelly-blob.jpg",
-            "/firmware/botbod-waveshare-s3-175c/jelly_blob_466.bbdv",
             "/console/firmware/botbod-waveshare-s3-175c/avatars/jelly-blob.jpg",
-            "/console/firmware/botbod-waveshare-s3-175c/jelly_blob_466.bbdv",
         ):
             resp = client.get(route)
             assert resp.status_code == 200, (
                 f"路由 {route} 返回 {resp.status_code}: {resp.text[:120]}"
             )
 
-        # 非固件静态路径禁止直接下载 .bin（保持 403 安全边界），且英文请求返回英文错误
+        # 大体积 .bbdv 在公开洁净仓库通过 Release 分发：磁盘存在时须 200，缺失时须 404 而非 403
+        for bbdv_route in (
+            "/firmware/botbod-waveshare-s3-175c/jelly_blob_466.bbdv",
+            "/console/firmware/botbod-waveshare-s3-175c/jelly_blob_466.bbdv",
+        ):
+            resp = client.get(bbdv_route, headers={"X-BotBod-Lang": "en"})
+            if bbdv_disk.is_file():
+                assert resp.status_code == 200, (
+                    f"路由 {bbdv_route} 返回 {resp.status_code}: {resp.text[:120]}"
+                )
+            else:
+                assert resp.status_code == 404, (
+                    f"公开洁净仓路由 {bbdv_route} 应放行后缀并返回 404，实际 {resp.status_code}"
+                )
+                assert not _CJK_RE.search(resp.text)
+
+        # 非白名单后缀文件禁止直接下载（保持 403 安全边界），且英文请求返回英文错误
         bad_ext = client.get(
-            "/console/firmware/botbod-waveshare-s3-175c/bootloader.bin",
+            "/console/make_manifest.py",
             headers={"X-BotBod-Lang": "en"},
         )
         assert bad_ext.status_code == 403
