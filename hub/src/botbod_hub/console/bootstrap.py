@@ -22,13 +22,13 @@ from botbod_hub.media.config import MediaConfig
 from botbod_hub.security.redaction import redact_value
 
 _DEFAULT_VOICE_ALIASES: dict[str, list[str]] = {
-    "grok-bot": ["grok", "格罗克", "问grok"],
-    "bytedance-xiaodou": ["小豆", "豆豆", "找小豆"],
-    "openai-dots": ["dots", "点点", "问dots"],
-    "openai-dots-mcp": ["dots", "点点", "问dots"],
-    "coze": ["扣子", "问扣子"],
-    "local-companion": ["伴侣", "本地伴侣"],
-    "muse-gadget": ["muse", "缪斯", "问muse", "找缪斯"],
+    "grok-bot": ["grok", "ask grok", "hey grok", "格罗克", "问grok"],
+    "bytedance-xiaodou": ["xiaodou", "ask xiaodou", "小豆", "豆豆", "找小豆"],
+    "openai-dots": ["dots", "ask dots", "hey dots", "点点", "问dots"],
+    "openai-dots-mcp": ["dots", "ask dots", "hey dots", "点点", "问dots"],
+    "coze": ["coze", "ask coze", "扣子", "问扣子"],
+    "local-companion": ["companion", "local companion", "伴侣", "本地伴侣"],
+    "muse-gadget": ["muse", "ask muse", "muse gadget", "缪斯", "问muse", "找缪斯"],
 }
 
 

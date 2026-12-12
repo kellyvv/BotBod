@@ -115,11 +115,12 @@ def _resolve_spec_dir() -> Path:
 
 
 _SPEAK_CUE_DESCRIPTION_SUFFIX = (
-    " 鼓励根据回复语境主动传入 emotion"
-    f"（{'/'.join(VALID_EMOTIONS)}）"
-    "与 gesture"
-    f"（{'/'.join(VALID_GESTURES)}）"
-    "触发贴合语气的微表情和动作；留空时中枢会自动按文本语境推断。"
+    " Pass emotion "
+    f"({'/'.join(VALID_EMOTIONS)}) "
+    "and gesture "
+    f"({'/'.join(VALID_GESTURES)}) "
+    "to trigger matching micro-expressions and motions; "
+    "if omitted, the Hub infers them automatically from the text."
 )
 
 
@@ -136,9 +137,9 @@ def _augment_botbod_speak_contract(
             "minLength": 1,
             "maxLength": 32,
             "description": (
-                "可选：说话情绪表情，推荐值："
+                "Optional spoken emotion cue. Recommended values: "
                 + "/".join(VALID_EMOTIONS)
-                + "（兼容常见中英文别名；留空或传 auto 时由中枢自动推断）。"
+                + " (supports common aliases; leave empty or pass 'auto' for automatic inference)."
             ),
         }
     if "gesture" not in props:
@@ -147,9 +148,9 @@ def _augment_botbod_speak_contract(
             "minLength": 1,
             "maxLength": 32,
             "description": (
-                "可选：说话附带动作手势，推荐值："
+                "Optional spoken gesture cue. Recommended values: "
                 + "/".join(VALID_GESTURES)
-                + "（留空时按情绪自动匹配默认手势）。"
+                + " (defaults automatically based on emotion when omitted)."
             ),
         }
     augmented_desc = (

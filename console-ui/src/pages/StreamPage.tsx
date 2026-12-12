@@ -126,7 +126,7 @@ function classifyEvent(
   // 其余统一归入设备与系统事件
   return {
     category: "system",
-    roleLabel: type === "device" ? "设备事件" : t("stream.role.system"),
+    roleLabel: type === "device" ? t("stream.roleDevice") : t("stream.role.system"),
     tone: type === "device" ? "ok" : "neutral",
   };
 }
@@ -145,14 +145,14 @@ function resolveActionPage(item: DiagnosticCheckItem): ConsolePage | null {
   return null;
 }
 
-const DIAG_DIMENSIONS = [
-  "安全密钥与加密底座",
-  "网络与公网回调通道",
-  "语音识别与合成引擎",
-  "Bot 适配器连通状态",
-  "已绑定在线硬件状态",
-  "防篡改审计哈希链完整性",
-];
+const DIAG_DIMENSION_KEYS = [
+  "stream.diagItem1",
+  "stream.diagItem2",
+  "stream.diagItem3",
+  "stream.diagItem4",
+  "stream.diagItem5",
+  "stream.diagItem6",
+] as const;
 
 export function StreamPage() {
   const {
@@ -228,7 +228,7 @@ export function StreamPage() {
       }
       return next;
     });
-    toast.info("已清空当前事件视图");
+    toast.info(t("stream.viewCleared"));
   };
 
   /** 执行一键 6 项全面健康体检 */
@@ -294,7 +294,7 @@ export function StreamPage() {
             material="tinted"
             className="bg-slate-900 text-white dark:bg-sky-500 dark:text-white"
             pendingLabel={t("stream.diagRunning")}
-            successLabel="体检已完成"
+            successLabel={t("stream.diagDone")}
             errorLabel={t("common.retry")}
             resetAfter={2200}
             onAction={handleRunDiagnostics}
@@ -310,7 +310,7 @@ export function StreamPage() {
         <SurfacePanel className="flex flex-col gap-5 lg:col-span-7">
           <SectionHeading
             title={t("stream.liveTitle")}
-            description="实时捕获硬件语音转写、智能体路由切换、工具调用与设备状态广播。"
+            description={t("stream.feedDesc")}
             trailing={
               <div className="flex flex-wrap items-center gap-3">
                 <StatusDotLabel tone={wsStatus.tone} label={wsStatus.label} />
@@ -331,24 +331,26 @@ export function StreamPage() {
           {/* 筛选栏：事件类型标签 + 按设备下拉选择（双侧顶部标题与底部控件精准对齐） */}
           <div className="flex flex-wrap items-end justify-between gap-4">
             <div className="max-w-full space-y-2 overflow-x-auto pb-0.5">
-              <div className="text-sm font-medium text-neutral-900 dark:text-white">事件分类</div>
+              <div className="text-sm font-medium text-neutral-900 dark:text-white">
+                {t("stream.filterCategoryLabel")}
+              </div>
               <GlassTabs<StreamCategory>
-                aria-label="按事件类型筛选"
+                aria-label={t("stream.filterCategoryAria")}
                 size="md"
                 value={categoryFilter}
                 onValueChange={setCategoryFilter}
                 options={[
-                  { value: "all", label: "全部" },
-                  { value: "conversation", label: "语音对话" },
-                  { value: "route", label: "路由" },
-                  { value: "tool", label: "工具" },
-                  { value: "system", label: "设备与系统" },
+                  { value: "all", label: t("stream.filterAll") },
+                  { value: "conversation", label: t("stream.filterConversation") },
+                  { value: "route", label: t("stream.filterRoute") },
+                  { value: "tool", label: t("stream.filterTool") },
+                  { value: "system", label: t("stream.filterSystem") },
                 ]}
               />
             </div>
 
             <GlassSelect
-              label="按设备筛选"
+              label={t("stream.filterDeviceLabel")}
               className="w-full shrink-0 sm:w-52"
               value={deviceFilter}
               onValueChange={(next) => setDeviceFilter(next || ALL_DEVICES_VALUE)}
@@ -364,9 +366,7 @@ export function StreamPage() {
                   <HugeiconsIcon icon={Activity01Icon} size={20} />
                 </div>
                 <p className="max-w-md text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-                  {hasActiveFilter
-                    ? "当前筛选条件下暂无匹配事件，请切换事件分类或选择全部设备查看。"
-                    : t("stream.empty")}
+                  {hasActiveFilter ? t("stream.filterEmpty") : t("stream.empty")}
                 </p>
                 {hasActiveFilter ? (
                   <GlassButton
@@ -377,7 +377,7 @@ export function StreamPage() {
                       setDeviceFilter(ALL_DEVICES_VALUE);
                     }}
                   >
-                    重置筛选条件
+                    {t("stream.resetFilters")}
                   </GlassButton>
                 ) : null}
               </div>
@@ -443,7 +443,7 @@ export function StreamPage() {
                           <div className="mt-2.5 flex flex-wrap items-center gap-2">
                             {deviceLabel ? (
                               <span className="inline-flex items-center rounded-full border border-slate-900/[0.08] bg-slate-950/[0.03] px-2.5 py-0.5 text-[11px] font-medium text-slate-600 dark:border-white/10 dark:bg-white/[0.05] dark:text-slate-300">
-                                设备：{deviceLabel}
+                                {t("stream.devicePrefix", { label: deviceLabel })}
                               </span>
                             ) : null}
                             {ev.bot_id ? (
@@ -463,9 +463,12 @@ export function StreamPage() {
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-900/[0.06] pt-3 text-xs text-slate-500 dark:border-white/[0.07] dark:text-slate-400">
             <span className="tabular-nums">
-              当前视图 {visibleEvents.length} 条（缓存 {activeEvents.length} 条）
+              {t("stream.viewCount", {
+                visible: visibleEvents.length,
+                total: activeEvents.length,
+              })}
             </span>
-            <span>仅展示脱敏后的控制面与对话摘要</span>
+            <span>{t("stream.redactedNotice")}</span>
           </div>
         </SurfacePanel>
 
@@ -473,7 +476,7 @@ export function StreamPage() {
         <SurfacePanel className="space-y-5 lg:col-span-5">
           <SectionHeading
             title={t("stream.diagTitle")}
-            description="全面巡检安全底座、网络隧道、语音管线、Bot 连通、硬件与审计链。"
+            description={t("stream.diagDesc")}
             trailing={
               diagnostics ? (
                 <GlassButton
@@ -498,7 +501,7 @@ export function StreamPage() {
                 </div>
                 <div className="min-w-0 space-y-1">
                   <div className="text-[15px] font-semibold text-slate-900 dark:text-slate-100">
-                    一键 6 项全链路自检就绪
+                    {t("stream.diagReadyTitle")}
                   </div>
                   <p className="text-[13px] leading-relaxed text-slate-600 dark:text-slate-400">
                     {t("stream.diagEmpty")}
@@ -507,12 +510,12 @@ export function StreamPage() {
               </div>
 
               <ul className="grid grid-cols-1 gap-2 border-t border-slate-900/[0.06] pt-3.5 text-[13px] text-slate-600 sm:grid-cols-2 lg:grid-cols-1 dark:border-white/[0.08] dark:text-slate-300">
-                {DIAG_DIMENSIONS.map((label, idx) => (
-                  <li key={label} className="flex items-center gap-2.5">
+                {DIAG_DIMENSION_KEYS.map((key, idx) => (
+                  <li key={key} className="flex items-center gap-2.5">
                     <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-slate-900/[0.06] font-mono text-[11px] font-semibold tabular-nums text-slate-500 dark:bg-white/10 dark:text-slate-300">
                       {idx + 1}
                     </span>
-                    <span>{label}</span>
+                    <span>{t(key)}</span>
                   </li>
                 ))}
               </ul>
@@ -613,7 +616,7 @@ export function StreamPage() {
                             iconPosition="end"
                             onClick={() => setPage(actionTab)}
                           >
-                            {needsFix ? t("stream.diagFix") : "前往配置"}
+                            {needsFix ? t("stream.diagFix") : t("stream.diagGotoConfig")}
                           </GlassButton>
                         </div>
                       ) : null}

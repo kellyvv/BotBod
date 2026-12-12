@@ -35,7 +35,7 @@ export function AuthView() {
   const [loginError, setLoginError] = useState("");
 
   // 首次开机初始化表单态
-  const [hubName, setHubName] = useState(bootstrap?.hub_name || "BotBod 家庭中枢");
+  const [hubName, setHubName] = useState(bootstrap?.hub_name || t("auth.defaultHubName"));
   const [adminPass, setAdminPass] = useState("");
   const [confirmPass, setConfirmPass] = useState("");
   const [netMode, setNetMode] = useState<"lan" | "quick_tunnel" | "named_tunnel">("lan");
@@ -137,7 +137,7 @@ export function AuthView() {
             size="md"
             material="clear"
             className="w-10 !px-0"
-            aria-label={theme === "dark" ? "切换为浅色主题" : "切换为深色主题"}
+            aria-label={theme === "dark" ? t("top.themeLight") : t("top.themeDark")}
             icon={<HugeiconsIcon icon={theme === "dark" ? Sun03Icon : Moon02Icon} />}
             onClick={toggleTheme}
           />
@@ -224,9 +224,9 @@ export function AuthView() {
                     value={netMode}
                     onValueChange={setNetMode}
                     options={[
-                      { value: "lan", label: "仅局域网" },
-                      { value: "quick_tunnel", label: "临时隧道" },
-                      { value: "named_tunnel", label: "固定域名" },
+                      { value: "lan", label: t("wizard.net.lanShort") },
+                      { value: "quick_tunnel", label: t("wizard.net.quickShort") },
+                      { value: "named_tunnel", label: t("wizard.net.namedShort") },
                     ]}
                   />
                 </div>

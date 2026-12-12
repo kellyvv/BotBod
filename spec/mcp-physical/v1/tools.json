@@ -3,11 +3,11 @@
   "tools": [
     {
       "name": "botbod_list_devices",
-      "title": "查询可用物理终端列表",
-      "description": "查询当前绑定并在线的实体硬件列表、电量、屏幕形态与传感器清单（脱敏输出，需 physical:read 作用域）。",
+      "title": "List Available Physical Terminals",
+      "description": "List currently bound and online physical hardware terminals, battery levels, screen profiles, and sensor manifests (redacted output; requires physical:read scope).",
       "inputSchema": {
-        "title": "botbod_list_devices 入参契约",
-        "description": "查询当前绑定的物理终端列表参数（需 physical:read 作用域）。",
+        "title": "botbod_list_devices Input Schema",
+        "description": "Parameters for listing bound physical hardware terminals (requires physical:read scope).",
         "type": "object",
         "properties": {
           "include_offline": {
@@ -20,8 +20,8 @@
         "additionalProperties": false
       },
       "outputSchema": {
-        "title": "botbod_list_devices 出参契约",
-        "description": "返回脱敏后的物理设备列表，严禁暴露内网 IP、SSID 或任何访问令牌。",
+        "title": "botbod_list_devices Output Schema",
+        "description": "Returns redacted physical device records; never exposes private LAN IPs, SSIDs, or access tokens.",
         "type": "object",
         "required": [
           "devices"
@@ -121,7 +121,7 @@
         "additionalProperties": false
       },
       "annotations": {
-        "title": "查询物理终端",
+        "title": "List Physical Terminals",
         "readOnlyHint": true,
         "destructiveHint": false,
         "idempotentHint": true,
@@ -130,11 +130,11 @@
     },
     {
       "name": "botbod_speak",
-      "title": "物理终端语音播报",
-      "description": "向指定或默认物理终端下发语音播报，受免打扰与音量上限限制，严禁顺带远程开麦（需 physical:speak 作用域）。",
+      "title": "Speak on Physical Terminal",
+      "description": "Deliver a spoken announcement to a specific or default physical terminal, subject to DND and volume caps without ever opening the microphone remotely (requires physical:speak scope).",
       "inputSchema": {
-        "title": "botbod_speak 入参契约",
-        "description": "向物理终端下发语音播报指令（受 DND 免打扰限制，且严禁出现 open_mic 等顺带开麦字段）。",
+        "title": "botbod_speak Input Schema",
+        "description": "Speak text on a physical terminal (subject to DND; strictly forbids mic-opening parameters such as open_mic).",
         "type": "object",
         "required": [
           "text"
@@ -172,8 +172,8 @@
         "additionalProperties": false
       },
       "outputSchema": {
-        "title": "botbod_speak 出参契约",
-        "description": "返回语音播报执行状态、实际音量及审计账本哈希摘要。",
+        "title": "botbod_speak Output Schema",
+        "description": "Returns speech delivery status, applied volume percentage, and tamper-evident audit ledger hash.",
         "type": "object",
         "required": [
           "delivered",
@@ -208,7 +208,7 @@
         "additionalProperties": false
       },
       "annotations": {
-        "title": "语音播报",
+        "title": "Speak Aloud",
         "readOnlyHint": false,
         "destructiveHint": false,
         "idempotentHint": false,
@@ -217,11 +217,11 @@
     },
     {
       "name": "botbod_show_card",
-      "title": "物理终端屏幕卡片展示",
-      "description": "在物理终端屏幕上展示结构化摘要卡片与可选动作按钮，受正文限幅与刷新频控约束（需 physical:ui 作用域）。",
+      "title": "Show Screen Card on Physical Terminal",
+      "description": "Display a structured summary card with optional action buttons on a physical terminal screen, subject to length caps and rate limits (requires physical:ui scope).",
       "inputSchema": {
-        "title": "botbod_show_card 入参契约",
-        "description": "向终端屏幕下发结构化摘要卡片（受长度与刷新频控约束，需 physical:ui 作用域）。",
+        "title": "botbod_show_card Input Schema",
+        "description": "Display a structured summary card on a terminal screen (subject to length and refresh rate limits; requires physical:ui scope).",
         "type": "object",
         "required": [
           "title",
@@ -284,8 +284,8 @@
         "additionalProperties": false
       },
       "outputSchema": {
-        "title": "botbod_show_card 出参契约",
-        "description": "返回卡片展示状态、是否发生屏幕截断及审计账本哈希摘要。",
+        "title": "botbod_show_card Output Schema",
+        "description": "Returns card display status, whether truncation occurred, and tamper-evident audit ledger hash.",
         "type": "object",
         "required": [
           "displayed",
@@ -319,7 +319,7 @@
         "additionalProperties": false
       },
       "annotations": {
-        "title": "展示卡片",
+        "title": "Show Card",
         "readOnlyHint": false,
         "destructiveHint": false,
         "idempotentHint": false,
@@ -328,11 +328,11 @@
     },
     {
       "name": "botbod_ask_approval",
-      "title": "物理实体确认审批",
-      "description": "在实体设备发起敏感操作物理确认，超时或故障一律闭锁返回拒绝并记录防篡改审计账本（需 physical:approve 作用域）。",
+      "title": "Request Physical Button Approval",
+      "description": "Request explicit physical button confirmation on hardware for sensitive actions; timeouts or errors fail closed as denied and are recorded in the tamper-evident audit ledger (requires physical:approve scope).",
       "inputSchema": {
-        "title": "botbod_ask_approval 入参契约",
-        "description": "向实体硬件发起敏感操作物理确认请求（需 physical:approve 作用域）。",
+        "title": "botbod_ask_approval Input Schema",
+        "description": "Request physical hardware confirmation for a sensitive action (requires physical:approve scope).",
         "type": "object",
         "required": [
           "action",
@@ -390,8 +390,8 @@
         "additionalProperties": false
       },
       "outputSchema": {
-        "title": "botbod_ask_approval 出参契约",
-        "description": "返回物理审批裁决，超时、异常或账本失败时必须故障闭锁返回 approved=false 与 fail_closed=true。",
+        "title": "botbod_ask_approval Output Schema",
+        "description": "Returns physical approval verdict; timeouts, faults, or ledger errors must fail closed with approved=false and fail_closed=true.",
         "type": "object",
         "required": [
           "approved",
@@ -595,7 +595,7 @@
         "additionalProperties": false
       },
       "annotations": {
-        "title": "物理审批",
+        "title": "Physical Approval",
         "readOnlyHint": false,
         "destructiveHint": true,
         "idempotentHint": false,
@@ -604,11 +604,11 @@
     },
     {
       "name": "botbod_capture_snapshot",
-      "title": "授权单帧拍照",
-      "description": "经本地开关授权后请求物理终端拍摄单帧照片，强制点亮硬件指示灯并返回哈希摘要（需 physical:camera 作用域）。",
+      "title": "Capture Authorized Single-Frame Snapshot",
+      "description": "Request a single-frame photo from a locally authorized camera terminal with mandatory hardware LED indicator illumination and SHA-256 digest (requires physical:camera scope).",
       "inputSchema": {
-        "title": "botbod_capture_snapshot 入参契约",
-        "description": "请求授权物理终端拍摄单帧静态图像（需 physical:camera 作用域及本地授权开关）。",
+        "title": "botbod_capture_snapshot Input Schema",
+        "description": "Request a single still image from an authorized physical terminal (requires physical:camera scope and local allowlist authorization).",
         "type": "object",
         "required": [
           "node_id",
@@ -637,8 +637,8 @@
         "additionalProperties": false
       },
       "outputSchema": {
-        "title": "botbod_capture_snapshot 出参契约",
-        "description": "返回静态照片摘要与 Base64 数据，强制要求硬件指示灯已点亮（led_indicator_lit=true）。",
+        "title": "botbod_capture_snapshot Output Schema",
+        "description": "Returns snapshot digest and Base64 payload, strictly requiring hardware indicator LED confirmation (led_indicator_lit=true).",
         "type": "object",
         "required": [
           "captured",
@@ -684,7 +684,7 @@
         "additionalProperties": false
       },
       "annotations": {
-        "title": "授权拍照",
+        "title": "Authorized Snapshot",
         "readOnlyHint": true,
         "destructiveHint": false,
         "idempotentHint": false,
@@ -693,11 +693,11 @@
     },
     {
       "name": "botbod_read_sensors",
-      "title": "只读传感器状态查询",
-      "description": "严格只读读取终端自描述声明范围内的环境或状态传感器读数（需 physical:read 作用域）。",
+      "title": "Read-Only Sensor Telemetry Query",
+      "description": "Perform strictly read-only queries of environmental or status sensors declared by the terminal's manifest (requires physical:read scope).",
       "inputSchema": {
-        "title": "botbod_read_sensors 入参契约",
-        "description": "只读查询终端自描述声明范围内的传感器读数（需 physical:read 作用域）。",
+        "title": "botbod_read_sensors Input Schema",
+        "description": "Read-only query of sensors declared in the terminal's manifest (requires physical:read scope).",
         "type": "object",
         "required": [
           "node_id"
@@ -723,8 +723,8 @@
         "additionalProperties": false
       },
       "outputSchema": {
-        "title": "botbod_read_sensors 出参契约",
-        "description": "返回结构化传感器读数与审计账本哈希摘要。",
+        "title": "botbod_read_sensors Output Schema",
+        "description": "Returns structured sensor readings and tamper-evident audit ledger hash.",
         "type": "object",
         "required": [
           "node_id",
@@ -783,7 +783,7 @@
         "additionalProperties": false
       },
       "annotations": {
-        "title": "读取传感器",
+        "title": "Read Sensors",
         "readOnlyHint": true,
         "destructiveHint": false,
         "idempotentHint": true,

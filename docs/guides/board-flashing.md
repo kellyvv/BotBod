@@ -1,11 +1,13 @@
 # 硬件板卡选型、纯自主原生固件编译与安全烧录指南
 
+> 语言：**简体中文** | [English](en/board-flashing.md)
+
 ## 一、纯自主硬件生态全景索引
 
 根据 [ADR-0005 全面自主化演进](../adr/ADR-0005-full-autonomy-strip-muse.md)，BotBod 已全面迁移至 100% 纯自主嵌入式工程与网页烧录体系，零外部专有子模块、零链接器符号拦截：
 
 - **网页直刷板卡清单（`web/boards.json`）**：共登记 **24 款**纯自主 `botbod-*` 与品牌中立开发板定义，首位标杆硬件为微雪电子 **Waveshare ESP32-S3-Touch-AMOLED-1.75C**（板卡标识 `botbod-waveshare-s3-175c`，USB VID/PID `303a:1001`），覆盖圆屏、方屏、桌面语音盒、墨水屏及带 CH342 串口限速配置的便携设备。
-- **纯自主 ESP32 原生固件（`firmware/botbod-esp32/`）**：基于标准原生 ESP-IDF `6.0.3` 工程与统一板级抽象层 `main/board_hal.h` 构建，版本号由根目录 `version.txt` 管理（当前 `0.2.0`），直接挂载本仓零堆分配 C99 协议核 `firmware/bbp-lite-4g/`。
+- **纯自主 ESP32 原生固件（`firmware/botbod-esp32/`）**：基于标准原生 ESP-IDF `6.0.3` 工程与统一板级抽象层 `main/board_hal.h` 构建，版本号由根目录 `version.txt` 管理（当前 `0.3.2`），直接挂载本仓零堆分配 C99 协议核 `firmware/bbp-lite-4g/`。
 - **独立 Zephyr 超低功耗蓝牙挂件（`firmware/botbod-zephyr/`）**：纯 C99 零堆分配自主工程，完整实现 `BBP-BLE/1.0` 空口规范，版本号位于 `version.txt`（当前 `1.0.0`），配套手机/树莓派伴侣中继核 `companion/`。
 - **4G Cat.1 轻终端协议核与视觉资产管线**：`firmware/bbp-lite-4g/` 提供无堆分配 `BBP-Lite/1.0` 纯 C99 协议核与断网防丢队列；`firmware/assets/` 提供零依赖纯 Python `BBPIX01`（`dist/botbod_{idle,64,96}.bbpix`）与 `BBHD01` 466×466 视网膜热区包（`dist/starling_fluff_466.bbhd`）。
 
@@ -16,7 +18,7 @@
 ```text
 firmware/botbod-esp32/
 ├── CMakeLists.txt                   # 标准原生 ESP-IDF 顶层工程（零外部私有子模块）
-├── version.txt                      # 固件独立版本号（当前 0.2.0）
+├── version.txt                      # 固件独立版本号（当前 0.3.2）
 ├── partitions.csv                   # 0x10000 分区表基址、48 KiB NVS 保护区与双 4 MB OTA 槽
 ├── sdkconfig.defaults               # ESP32-S3 32 MB Flash、8 MB 八线 PSRAM 与安全默认项
 ├── main/

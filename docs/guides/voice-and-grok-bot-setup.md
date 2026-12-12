@@ -1,5 +1,7 @@
 # BotBod 开源语音底座与 Grok Bot 接入指南
 
+> 语言：**简体中文** | [English](en/voice-and-grok-bot-setup.md)
+
 BotBod 的核心定位是**各类云端与本地智能体（Bot）的统一物理身体**，而不是重复造一个底层大模型聊天壳。绝大多数成熟 Bot（例如 xAI Grok Bot、Slack/飞书/钉钉/Telegram Bot、OpenClaw 等）以文本事件、工作流例程或远端 MCP 工具形式运作，并不原生收发硬件麦克风裸音频；因此，**听懂人话（STT）与开口说话（TTS）由 BotBod 中枢统一作为开源通用底座提供**，一次配置即可供全部已接入 Bot 共享。
 
 ---

@@ -178,7 +178,7 @@ class OpenAiCompatibleSttEngine:
         self.endpoint = _resolve_openai_endpoint(api_base, "/audio/transcriptions")
         self._api_key = (api_key or "").strip()
         self._model = model.strip() or "whisper-1"
-        self._default_language = (default_language or "").strip() or None
+        self._default_language = _normalize_stt_language(default_language)
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(trust_env=False, timeout=timeout_s)
 
@@ -211,7 +211,7 @@ class OpenAiCompatibleSttEngine:
             upload_mime = mime_type or "audio/wav"
 
         form_data: dict[str, str] = {"model": self._model}
-        eff_lang = (language or self._default_language or "").strip()
+        eff_lang = _normalize_stt_language(language) or self._default_language
         if eff_lang:
             form_data["language"] = eff_lang
 
@@ -267,6 +267,58 @@ class OpenAiCompatibleSttEngine:
         )
 
 
+def _is_cjk_char(ch: str) -> bool:
+    """判断字符是否属于中文汉字、日文假名或全角中文标点（用于无空格语言拼接）。"""
+    code = ord(ch)
+    return (
+        0x3400 <= code <= 0x4DBF
+        or 0x4E00 <= code <= 0x9FFF
+        or 0x3040 <= code <= 0x30FF
+        or 0x3000 <= code <= 0x303F
+        or 0xFF00 <= code <= 0xFFEF
+    )
+
+
+def _has_japanese_kana(text: str) -> bool:
+    return any(0x3040 <= ord(ch) <= 0x30FF for ch in text)
+
+
+def _has_han_char(text: str) -> bool:
+    return any(0x3400 <= ord(ch) <= 0x4DBF or 0x4E00 <= ord(ch) <= 0x9FFF for ch in text)
+
+
+def _join_transcript_segments(pieces: list[str]) -> str:
+    """智能拼接多段语音转写文本：英文与拉丁词段之间自动补空格，中日文段与标点保持紧凑。"""
+    cleaned = [p.strip() for p in pieces if p and p.strip()]
+    if not cleaned:
+        return ""
+    out: list[str] = [cleaned[0]]
+    for seg in cleaned[1:]:
+        prev = out[-1]
+        if prev and seg:
+            prev_last = prev[-1]
+            cur_first = seg[0]
+            if _is_cjk_char(prev_last) and _is_cjk_char(cur_first):
+                out.append(seg)
+            elif cur_first in ",.!?;:)]}'\"，。！？；：、）】》」』":
+                out.append(seg)
+            elif prev_last in "([{（【《「『":
+                out.append(seg)
+            else:
+                out.append(" " + seg)
+        else:
+            out.append(seg)
+    return "".join(out).strip()
+
+
+def _normalize_stt_language(raw: str | None) -> str | None:
+    """归一化 STT 语言参数：空串或 auto 转为 None 以启用模型自动语种检测。"""
+    cleaned = (raw or "").strip()
+    if not cleaned or cleaned.lower() in {"auto", "detect", "multilingual"}:
+        return None
+    return cleaned
+
+
 class FasterWhisperSttEngine:
     """基于 faster-whisper（CTranslate2）的跨平台离线开源本地语音识别引擎。"""
 
@@ -276,14 +328,14 @@ class FasterWhisperSttEngine:
         model_size: str = "small",
         device: str = "auto",
         compute_type: str = "int8",
-        default_language: str | None = "zh",
+        default_language: str | None = None,
         engine_id: str = "faster-whisper",
     ) -> None:
         self.engine_id = engine_id
         self._model_size = model_size.strip() or "small"
         self._device = device.strip() or "auto"
         self._compute_type = compute_type.strip() or "int8"
-        self._default_language = (default_language or "").strip() or None
+        self._default_language = _normalize_stt_language(default_language)
         self._model: Any = None
         self._load_lock = threading.Lock()
 
@@ -322,7 +374,7 @@ class FasterWhisperSttEngine:
         if pcm.sample_rate_hz != 16000:
             raw_pcm = resample_pcm16le(raw_pcm, pcm.sample_rate_hz, 16000, 1)
 
-        eff_lang = (language or self._default_language or "").strip() or None
+        eff_lang = _normalize_stt_language(language) or self._default_language
         transcribe_kwargs: dict[str, Any] = {
             "language": eff_lang,
             "vad_filter": True,
@@ -340,7 +392,7 @@ class FasterWhisperSttEngine:
             audio_input: Any = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
             segments, info = model.transcribe(audio_input, **transcribe_kwargs)
             pieces = [seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()]
-            text = "".join(pieces).strip()
+            text = _join_transcript_segments(pieces)
             detected_lang = getattr(info, "language", eff_lang)
         except ImportError:
             wav_bytes = pack_pcm16_to_wav(raw_pcm, sample_rate_hz=16000, channels=1)
@@ -349,7 +401,7 @@ class FasterWhisperSttEngine:
                 tmp_f.flush()
                 segments, info = model.transcribe(tmp_f.name, **transcribe_kwargs)
                 pieces = [seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()]
-                text = "".join(pieces).strip()
+                text = _join_transcript_segments(pieces)
                 detected_lang = getattr(info, "language", eff_lang)
 
         return TranscriptResult(
@@ -401,6 +453,27 @@ class EdgeTtsEngine:
         self._codecs = codecs
         self._timeout_s = max(5.0, float(timeout_s))
 
+    def _select_voice(self, text: str, voice_id: str | None = None) -> str:
+        """按显式音色或文本语种自动选配高质量神经网络音色。"""
+        explicit = (voice_id or "").strip()
+        # 显式传入 auto 时始终按文本语种动态选配，不被实例固定默认音色覆盖
+        if explicit.lower() == "auto":
+            if _has_japanese_kana(text):
+                return "ja-JP-NanamiNeural"
+            if _has_han_char(text):
+                return "zh-CN-XiaoxiaoNeural"
+            return "en-US-AriaNeural"
+        eff_voice = explicit or self._default_voice
+        if eff_voice.lower() in {"alloy", "default", "auto"}:
+            if self._default_voice.lower() not in {"alloy", "default", "auto"}:
+                return self._default_voice
+            if _has_japanese_kana(text):
+                return "ja-JP-NanamiNeural"
+            if _has_han_char(text):
+                return "zh-CN-XiaoxiaoNeural"
+            return "en-US-AriaNeural"
+        return eff_voice
+
     async def synthesize(
         self,
         *,
@@ -419,10 +492,7 @@ class EdgeTtsEngine:
                 "未安装 edge-tts，请执行 pip install \"botbod-hub[voice]\" 或 pip install edge-tts",
             ) from exc
 
-        eff_voice = (voice_id or "").strip() or self._default_voice
-        # 若调用方传入的是通用默认占位音色如 alloy，则自动映射至已配置的神经网络中文音色
-        if eff_voice.lower() in {"alloy", "default", "auto"}:
-            eff_voice = self._default_voice
+        eff_voice = self._select_voice(validation.cleaned_text, voice_id)
 
         chunks: list[bytes] = []
         total = 0
@@ -518,7 +588,10 @@ class OpenAiCompatibleTtsEngine:
         self.endpoint = _resolve_openai_endpoint(api_base, "/audio/speech")
         self._api_key = (api_key or "").strip()
         self._model = model.strip() or "tts-1"
-        self._default_voice = default_voice_id.strip() or "alloy"
+        raw_default = default_voice_id.strip()
+        self._default_voice = (
+            "alloy" if raw_default.lower() in {"", "auto", "default"} else raw_default
+        )
         self._codecs = codecs
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(trust_env=False, timeout=timeout_s)
@@ -538,7 +611,12 @@ class OpenAiCompatibleTtsEngine:
     ) -> SynthesizedAudio:
         sample_rate_hz = validate_sample_rate_hz(sample_rate_hz)
         codec_id, default_mime = normalize_output_format(output_format)
-        eff_voice = (voice_id or "").strip() or self._default_voice
+        raw_voice = (voice_id or "").strip()
+        eff_voice = (
+            self._default_voice
+            if raw_voice.lower() in {"", "auto", "default"}
+            else raw_voice
+        )
         remote_fmt = "mp3" if codec_id == "mp3" else "wav"
 
         headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -717,7 +795,14 @@ class SystemLocalTtsEngine:
         # 2. macOS 原生离线人声（say + 原生 afconvert/ffmpeg，零三方依赖）
         say_bin = shutil.which("say")
         if platform.system() == "Darwin" and say_bin:
-            chosen_voice = eff_voice or "Tingting"
+            if eff_voice:
+                chosen_voice = eff_voice
+            elif _has_japanese_kana(text):
+                chosen_voice = "Kyoko"
+            elif _has_han_char(text):
+                chosen_voice = "Tingting"
+            else:
+                chosen_voice = "Samantha"
             with tempfile.TemporaryDirectory(prefix="botbod-say-") as td:
                 aiff_path = Path(td) / "out.aiff"
                 wav_path = Path(td) / "out.wav"
@@ -758,7 +843,14 @@ class SystemLocalTtsEngine:
         # 3. Linux / Docker 开源离线命令行兜底（espeak-ng / espeak）
         espeak_bin = shutil.which("espeak-ng") or shutil.which("espeak")
         if espeak_bin:
-            chosen_voice = eff_voice or "cmn"
+            if eff_voice:
+                chosen_voice = eff_voice
+            elif _has_japanese_kana(text):
+                chosen_voice = "ja"
+            elif _has_han_char(text):
+                chosen_voice = "cmn"
+            else:
+                chosen_voice = "en"
             with tempfile.TemporaryDirectory(prefix="botbod-espeak-") as td:
                 wav_path = Path(td) / "out.wav"
                 await self._run_cmd([espeak_bin, "-v", chosen_voice, "-w", str(wav_path), text])

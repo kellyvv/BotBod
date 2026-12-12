@@ -5,6 +5,7 @@ idf_component_register(
         "botbod_bbhd_jpeg.c"
         "botbod_disp.c"
         "botbod_font_zh.c"
+        "botbod_i18n.c"
         "botbod_imu.c"
         "botbod_serial_console.c"
         "botbod_softap_mdns.c"

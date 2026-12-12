@@ -186,7 +186,7 @@ export function SecurityPage() {
     setCameraNodes([]);
     setRequirePhysical(true);
     await refreshAll(true);
-    toast.success("已开启应急全静音并清空全部摄像头临时授权");
+    toast.success(t("security.emergencyDone"));
   };
 
   /** 一键校验防篡改审计哈希链 */
@@ -202,7 +202,7 @@ export function SecurityPage() {
         res.detail ||
         (isOk
           ? t("security.verifyOk", { count: checkedCount })
-          : "审计账本检测到哈希链不一致，请立即核查本机日志文件");
+          : t("security.auditTampered"));
 
       setVerifyResult({
         ok: isOk,
@@ -299,11 +299,14 @@ export function SecurityPage() {
                   {t("security.pendingBanner", { count: pendingApprovals.length })}
                 </div>
                 <p className="text-[13px] leading-relaxed text-amber-800/90 dark:text-amber-200/80">
-                  高危物理动作须在对应硬件实体按键或本机安全终端上完成人工放行；若超过设定等待超时，策略引擎将自动拒绝拦截。
+                  {t("security.pendingNote")}
                 </p>
               </div>
             </div>
-            <StatusDotLabel tone="warn" label={`待实体确认 · ${pendingApprovals.length} 项`} />
+            <StatusDotLabel
+              tone="warn"
+              label={t("security.pendingCountLabel", { count: pendingApprovals.length })}
+            />
           </div>
 
           <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -312,7 +315,7 @@ export function SecurityPage() {
               const titleText =
                 item.title ||
                 (typeof extraCommand === "string" && extraCommand) ||
-                "高危物理工具调用";
+                t("security.pendingDefaultAction");
               return (
                 <div
                   key={item.approval_id}
@@ -332,8 +335,10 @@ export function SecurityPage() {
                     </p>
                   ) : null}
                   <div className="flex items-center justify-between pt-0.5 text-xs text-amber-700 dark:text-amber-300">
-                    <span>状态：等待物理设备按键或安全终端确认</span>
-                    <span className="tabular-nums">超时 {approvalTimeout}s</span>
+                    <span>{t("security.pendingWaitStatus")}</span>
+                    <span className="tabular-nums">
+                      {t("security.pendingTimeout", { seconds: approvalTimeout })}
+                    </span>
                   </div>
                 </div>
               );
@@ -346,7 +351,7 @@ export function SecurityPage() {
       <SurfacePanel className="space-y-6">
         <SectionHeading
           title={t("security.policyTitle")}
-          description="全局免打扰、夜间安静窗口、高危物理实体审批门禁与摄像头白名单均由本机安全内核实时裁决。"
+          description={t("security.policyDesc")}
           trailing={
             <StatusDotLabel
               tone={dndEnabled ? "warn" : "ok"}
@@ -359,7 +364,7 @@ export function SecurityPage() {
           {/* 全局免打扰 */}
           <SettingRow
             label={t("security.dndEnabled")}
-            description="开启后立即暂停所有硬件主动播报与非紧急打扰，点击右上角保存即刻写入中枢策略。"
+            description={t("security.dndDesc")}
             className="border-b-0 pt-1"
           >
             <Switch
@@ -376,10 +381,10 @@ export function SecurityPage() {
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div className="min-w-0 flex-1 space-y-0.5">
                 <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                  夜间静默时段定时防护
+                  {t("security.quietHoursTitle")}
                 </div>
                 <div className="text-[13px] leading-snug text-slate-500 dark:text-slate-400">
-                  在设定的起止时间窗口内自动进入静音守护，避免夜间语音打扰休息。
+                  {t("security.quietHoursDesc")}
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-3">
@@ -430,8 +435,8 @@ export function SecurityPage() {
 
           {/* 高风险物理操作强制实体确认 */}
           <SettingRow
-            label="高风险物理操作强制实体确认"
-            description="触发拍照视觉感知、敏感外设动作等高危调用时，强制要求物理设备按键确认后方可执行。"
+            label={t("security.highRiskLabel")}
+            description={t("security.highRiskDesc")}
             className="border-b-0"
           >
             <Switch
@@ -451,7 +456,7 @@ export function SecurityPage() {
                   {t("security.approvalTimeout", { seconds: approvalTimeout })}
                 </div>
                 <div className="text-[13px] text-slate-500 dark:text-slate-400">
-                  等待实体确认的倒计时上限（10–120 秒），超时未响应将自动按拦截处理。
+                  {t("security.approvalTimeoutDesc")}
                 </div>
               </div>
               <span className="rounded-full bg-sky-500/10 px-3 py-1 font-mono text-sm font-semibold tabular-nums text-sky-700 dark:bg-sky-400/15 dark:text-sky-300">
@@ -497,7 +502,10 @@ export function SecurityPage() {
               </div>
             </div>
             <span className="rounded-full border border-slate-900/[0.08] bg-white/60 px-3 py-1 text-xs font-medium tabular-nums text-slate-600 dark:border-white/10 dark:bg-white/[0.05] dark:text-slate-300">
-              已授权 {cameraNodes.length} / {devices.length} 台
+              {t("security.cameraAuthorizedCount", {
+                authorized: cameraNodes.length,
+                total: devices.length,
+              })}
             </span>
           </div>
 
@@ -548,10 +556,10 @@ export function SecurityPage() {
             <div className="min-w-0 space-y-1">
               <div className="flex items-center gap-2 text-sm font-semibold text-rose-900 dark:text-rose-200">
                 <HugeiconsIcon icon={LockIcon} size={16} />
-                <span>高危策略即时冻结 / 应急全静音</span>
+                <span>{t("security.emergencyTitle")}</span>
               </div>
               <p className="text-[13px] leading-relaxed text-rose-800/80 dark:text-rose-200/75">
-                遇到异常外设调用或隐私敏感场景时，向右滑到底即可立即开启全局免打扰并清空全部摄像头临时授权。
+                {t("security.emergencyDesc")}
               </p>
             </div>
             <div className="w-full shrink-0 lg:w-[340px]">
@@ -562,16 +570,16 @@ export function SecurityPage() {
                 resetAfter={3200}
                 fillClassName="bg-rose-600 text-white dark:bg-rose-500 dark:text-white"
                 icon={<HugeiconsIcon icon={LockIcon} size={16} />}
-                pendingLabel="正在冻结高危授权…"
-                successLabel="已应急全静音并清空授权"
-                errorLabel="冻结失败，请重新滑动"
+                pendingLabel={t("security.emergencyPending")}
+                successLabel={t("security.emergencySuccess")}
+                errorLabel={t("security.emergencyError")}
                 onConfirm={handleEmergencyFreeze}
                 onConfirmError={(err) => {
                   const msg = err instanceof Error ? err.message : t("common.unknown");
                   toast.error(t("common.requestFailed", { error: msg }));
                 }}
               >
-                滑动以应急全静音并冻结拍照授权
+                {t("security.emergencySliderText")}
               </GlassSlideToConfirm>
             </div>
           </div>
@@ -582,7 +590,7 @@ export function SecurityPage() {
       <SurfacePanel className="space-y-5">
         <SectionHeading
           title={t("security.auditTitle")}
-          description="每条物理与控制面指令均串联前序哈希指纹写入只追加账本，任何事后篡改均可一键检出。"
+          description={t("security.auditSectionDesc")}
           trailing={
             <GlassButton
               size="sm"
@@ -617,7 +625,7 @@ export function SecurityPage() {
                 <span className="font-semibold">
                   {verifyResult.ok
                     ? t("security.verifyOk", { count: verifyResult.checkedCount })
-                    : "哈希链完整性校验异常"}
+                    : t("security.auditIntegrityError")}
                 </span>
                 {verifyResult.detail ? (
                   <span className="ml-2 text-[13px] opacity-85">· {verifyResult.detail}</span>
@@ -625,7 +633,7 @@ export function SecurityPage() {
               </div>
             </div>
             <span className="shrink-0 font-mono text-xs tabular-nums opacity-75">
-              核验于 {formatTimeMs(verifyResult.verifiedAtMs)}
+              {t("security.auditVerifiedAt", { time: formatTimeMs(verifyResult.verifiedAtMs) })}
             </span>
           </div>
         ) : null}
@@ -639,7 +647,7 @@ export function SecurityPage() {
               value={decisionFilter}
               onValueChange={setDecisionFilter}
               options={[
-                { value: "all", label: `全部 (${decisionCounts.total})` },
+                { value: "all", label: t("security.filterAllCount", { count: decisionCounts.total }) },
                 { value: "allow", label: `allow (${decisionCounts.allow})` },
                 { value: "confirm", label: `confirm (${decisionCounts.confirm})` },
                 { value: "block", label: `block (${decisionCounts.block})` },
@@ -739,9 +747,12 @@ export function SecurityPage() {
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
           <span className="tabular-nums">
-            当前展示 {filteredAudit.length} / {auditEntries.length} 条审计记录
+            {t("security.auditShowingCount", {
+              visible: filteredAudit.length,
+              total: auditEntries.length,
+            })}
           </span>
-          <span>点击右上角“{t("security.verifyBtn")}”可实时校验整条账本哈希完整性</span>
+          <span>{t("security.auditVerifyHint", { btn: t("security.verifyBtn") })}</span>
         </div>
       </SurfacePanel>
     </div>

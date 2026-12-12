@@ -7,6 +7,7 @@
 
 #include "botbod_app_shared.h"
 #include "botbod_core.h"
+#include "botbod_i18n.h"
 
 #include <errno.h>
 #include <stdatomic.h>
@@ -154,6 +155,34 @@ bool botbod_softap_discover_hub_mdns(char *out_url, size_t cap) {
 
 /* ==================== 2. 手机免插线 SoftAP 配网门户 ==================== */
 
+/* 按 URL 查询参数 ?lang= > Accept-Language（含 q 权重与国际英文兜底）> 设备当前语言解析配网门户语言 */
+static botbod_lang_t detect_portal_lang(httpd_req_t *req) {
+    char qbuf[64] = "";
+    char lval[16] = "";
+    if (req && httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK &&
+        httpd_query_key_value(qbuf, "lang", lval, sizeof(lval)) == ESP_OK) {
+        botbod_lang_t parsed = BOTBOD_LANG_EN;
+        if (botbod_i18n_parse_code(lval, &parsed)) {
+            return parsed;
+        }
+    }
+    char hdr[256] = "";
+    if (req) {
+        esp_err_t herr = httpd_req_get_hdr_value_str(req, "Accept-Language", hdr, sizeof(hdr));
+        if ((herr == ESP_OK || herr == ESP_ERR_HTTPD_RESULT_TRUNC) && hdr[0] != '\0') {
+            return botbod_i18n_match_accept_language(hdr, botbod_i18n_get_lang());
+        }
+    }
+    return botbod_i18n_get_lang();
+}
+
+static esp_err_t send_portal_plain_err(httpd_req_t *req, const char *status, const char *msg) {
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, msg ? msg : "Error", HTTPD_RESP_USE_STRLEN);
+}
+
 static esp_err_t portal_root_get_handler(httpd_req_t *req) {
     char *html = (char *)malloc(BOTBOD_PORTAL_HTML_CAP);
     if (!html) {
@@ -162,8 +191,10 @@ static esp_err_t portal_root_get_handler(httpd_req_t *req) {
     }
     char cur_hub[BOTBOD_HUB_URL_MAX] = "";
     botbod_net_get_hub_url(cur_hub, sizeof(cur_hub));
-    size_t n = botbod_portal_render_html(botbod_net_get_node_id(), s_ap_ssid,
-                                         cur_hub, html, BOTBOD_PORTAL_HTML_CAP);
+    botbod_lang_t lang = detect_portal_lang(req);
+    size_t n = botbod_portal_render_html_lang(botbod_net_get_node_id(), s_ap_ssid,
+                                              cur_hub, lang == BOTBOD_LANG_EN,
+                                              html, BOTBOD_PORTAL_HTML_CAP);
     if (n == 0u) {
         free(html);
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Render Overflow");
@@ -201,13 +232,18 @@ static esp_err_t portal_captive_404_handler(httpd_req_t *req, httpd_err_code_t e
 }
 
 static esp_err_t portal_provision_post_handler(httpd_req_t *req) {
+    botbod_lang_t lang = detect_portal_lang(req);
+    bool is_en = (lang == BOTBOD_LANG_EN);
+
     if (req->content_len <= 0 || req->content_len > 2048) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "表单内容为空或超长");
+        send_portal_plain_err(req, "400 Bad Request",
+                              is_en ? "Form payload is empty or too long" : "表单内容为空或超长");
         return ESP_OK;
     }
     char *body = (char *)calloc(1u, (size_t)req->content_len + 1u);
     if (!body) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "内存不足");
+        send_portal_plain_err(req, "500 Internal Server Error",
+                              is_en ? "Out of memory" : "内存不足");
         return ESP_FAIL;
     }
 
@@ -228,36 +264,38 @@ static esp_err_t portal_provision_post_handler(httpd_req_t *req) {
 
     botbod_portal_form_t form;
     char err_msg[128] = "";
-    bool ok = botbod_portal_parse_urlencoded(body, received, &form, err_msg, sizeof(err_msg));
+    bool ok = botbod_portal_parse_urlencoded_lang(body, received, is_en, &form,
+                                                  err_msg, sizeof(err_msg));
     memset(body, 0, (size_t)req->content_len + 1u);
     free(body);
 
     if (!ok) {
-        httpd_resp_set_status(req, "400 Bad Request");
-        httpd_resp_set_type(req, "text/plain; charset=utf-8");
-        httpd_resp_send(req, err_msg, HTTPD_RESP_USE_STRLEN);
+        send_portal_plain_err(req, "400 Bad Request", err_msg);
         return ESP_OK;
     }
 
-    ok = botbod_portal_apply_form(&form, err_msg, sizeof(err_msg));
+    ok = botbod_portal_apply_form_lang(&form, is_en, err_msg, sizeof(err_msg));
     botbod_portal_wipe_form(&form);
 
     if (!ok) {
-        httpd_resp_set_status(req, "500 Internal Server Error");
-        httpd_resp_set_type(req, "text/plain; charset=utf-8");
-        httpd_resp_send(req, err_msg, HTTPD_RESP_USE_STRLEN);
+        send_portal_plain_err(req, "500 Internal Server Error", err_msg);
         return ESP_OK;
     }
 
-    const char *ok_html =
-        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+    char ok_html[768];
+    int n = snprintf(
+        ok_html, sizeof(ok_html),
+        "<!doctype html><html lang=\"%s\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<title>配网已保存</title></head><body style=\"font-family:system-ui;"
-        "background:#0f172a;color:#f8fafc;padding:24px\"><h2>配网已保存</h2>"
-        "<p>设备正在连接您填写的 Wi-Fi 并自动通过局域网 mDNS 发现 BotBod 中枢。"
-        "连接成功后本热点将自动关闭。</p></body></html>";
+        "<title>%s</title></head><body style=\"font-family:system-ui;"
+        "background:#0f172a;color:#f8fafc;padding:24px\"><h2>%s</h2>"
+        "<p>%s</p></body></html>",
+        botbod_i18n_get_bcp47(lang),
+        bb_tr_lang(BB_STR_PORTAL_SAVED_TITLE, lang),
+        bb_tr_lang(BB_STR_PORTAL_SAVED_TITLE, lang),
+        bb_tr_lang(BB_STR_PORTAL_SAVED_BODY, lang));
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, ok_html, HTTPD_RESP_USE_STRLEN);
+    return httpd_resp_send(req, ok_html, n > 0 ? n : HTTPD_RESP_USE_STRLEN);
 }
 
 static void auto_stop_softap_cb(void *arg) {

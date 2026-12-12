@@ -13,6 +13,8 @@ from typing import Any
 
 from fastapi import Request, Response
 
+from botbod_hub.i18n import resolve_request_lang, t
+
 SESSION_COOKIE_NAME = "botbod_console_session"
 CSRF_HEADER_NAME = "x-botbod-csrf"
 _SESSION_TTL_S = 12 * 3600
@@ -44,12 +46,12 @@ class _SessionRecord:
     client_ip: str
 
 
-def hash_admin_password(password: str) -> str:
+def hash_admin_password(password: str, *, lang: str = "zh-CN") -> str:
     """使用标准库 scrypt 算法与随机盐值生成管理员口令哈希。"""
     cleaned = password.strip()
     if len(cleaned) < 6 or len(cleaned) > 128:
         raise ConsoleAuthError(
-            "管理员解锁口令长度必须在 6 到 128 个字符之间",
+            t("console.auth.password_length", lang=lang),
             status_code=400,
             code="INVALID_PASSWORD_LENGTH",
         )
@@ -170,14 +172,14 @@ class ConsoleAuthManager:
         for sid in expired:
             self._sessions.pop(sid, None)
 
-    def check_rate_limit(self, client_ip: str) -> None:
+    def check_rate_limit(self, client_ip: str, *, lang: str = "zh-CN") -> None:
         now = time.monotonic()
         with self._lock:
             count, lock_until = self._failures.get(client_ip, (0, 0.0))
             if lock_until > now:
                 wait_s = int(lock_until - now) + 1
                 raise ConsoleAuthError(
-                    f"连续口令错误次数过多，请 {wait_s} 秒后再试",
+                    t("console.auth.rate_limited", lang=lang, wait_s=wait_s),
                     status_code=429,
                     code="LOGIN_RATE_LIMITED",
                 )
@@ -252,13 +254,15 @@ class ConsoleAuthManager:
         *,
         remote_console_enabled: bool,
         require_loopback: bool = False,
+        lang: str | None = None,
     ) -> None:
         """强制拦截来自公网隧道的未授权控制台访问，默认仅放行局域网与本机。"""
+        resolved_lang = lang or resolve_request_lang(request)
         client_ip = extract_client_ip(request)
         if require_loopback:
             if request_has_forwarded_public_origin(request) or not is_loopback_ip(client_ip):
                 raise ConsoleAuthError(
-                    "首次初始化仅允许从本机回环地址执行，禁止通过公网或远程网络初始化",
+                    t("console.auth.bootstrap_local_only", lang=resolved_lang),
                     status_code=403,
                     code="BOOTSTRAP_LOCAL_ONLY",
                 )
@@ -269,7 +273,7 @@ class ConsoleAuthManager:
                 client_ip
             ):
                 raise ConsoleAuthError(
-                    "管理控制台默认仅限本机与家庭局域网访问；如需远程管理请先在局域网内手动开启远程开关",
+                    t("console.auth.remote_disabled", lang=resolved_lang),
                     status_code=403,
                     code="CONSOLE_REMOTE_DISABLED",
                 )
@@ -280,15 +284,18 @@ class ConsoleAuthManager:
         *,
         remote_console_enabled: bool,
         require_csrf: bool = False,
+        lang: str | None = None,
     ) -> _SessionRecord:
+        resolved_lang = lang or resolve_request_lang(request)
         self.enforce_access_boundary(
             request,
             remote_console_enabled=remote_console_enabled,
+            lang=resolved_lang,
         )
         rec = self.get_session(request)
         if rec is None:
             raise ConsoleAuthError(
-                "尚未登录控制面板或会话已过期，请先输入管理员口令",
+                t("console.auth.unauthorized", lang=resolved_lang),
                 status_code=401,
                 code="CONSOLE_UNAUTHORIZED",
             )
@@ -299,7 +306,7 @@ class ConsoleAuthManager:
                 rec.csrf_token.encode("utf-8"),
             ):
                 raise ConsoleAuthError(
-                    "缺少或无效的跨站防护令牌（X-BotBod-CSRF）",
+                    t("console.auth.invalid_csrf", lang=resolved_lang),
                     status_code=403,
                     code="INVALID_CSRF_TOKEN",
                 )

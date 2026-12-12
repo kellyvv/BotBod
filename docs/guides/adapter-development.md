@@ -1,5 +1,7 @@
 # 北向云端智能体适配器开发指南
 
+> 语言：**简体中文** | [English](en/adapter-development.md)
+
 ## 一、架构边界与快速起步
 
 BotBod 的全部北向云端智能体与本机伴侣接入均以独立插件包形式放置在 `adapters/<bot-id>/` 目录下。开发者在扩展新智能体时必须遵守以下核心约束：
@@ -39,12 +41,12 @@ adapters/<bot-id>/
 
 从公共底座 `adapters/_sdk/` 继承 `BotAdapter` 抽象基类，实现全部标准化方法并统一映射至 `Adapter-ABI/1.0` 定义的异常码：
 
-1. `async def health_check(self) -> HealthStatus`：核查本地配置、签名密钥或本机套接字连通性，不得泄漏敏感密钥原文。
-2. `async def dispatch_turn(self, turn_ctx: TurnContext) -> DispatchAck`：承接由网关归一化的文本、语音转写结果或媒体引用，向云端智能体或本机伴侣派发新回合。
-3. `async def cancel_task(self, task_id: str) -> CancelAck`：通知远端或本机进程中止正在后台推进的长时任务并返回取消回执 `CancelAck`。
-4. `async def submit_approval(self, approval_id: str, decision: ApprovalDecisionInput) -> ApprovalAck`：向需要经入站通道同步回传结果的智能体提交物理按键审批裁决并返回 `ApprovalAck`。
-5. `async def subscribe_events(self, sink: EventSink) -> None`：持续监听云端或本机进程推送的状态进度、摘要卡片或终局答复并写入中枢事件总线。
-6. `async def open_voice_stream(self, session: VoiceSessionInput) -> VoiceStreamHandle`：对声明了 `realtime_voice: true` 的智能体建立全双工实时音频流桥接（基类默认抛出 `UNSUPPORTED_CAPABILITY`，仅开启实时语音能力时覆写；可按需覆写 `async def close(self) -> None` 释放连接资源）。
+1. `async def health_check() -> HealthStatus`：核查本地配置、签名密钥或本机套接字连通性，不得泄漏敏感密钥原文。
+2. `async def dispatch_turn(turn_ctx: TurnContext) -> DispatchAck`：承接由网关归一化的文本、语音转写结果或媒体引用，向云端智能体或本机伴侣派发新回合。
+3. `async def cancel_task(task_id: str) -> None`：通知远端或本机进程中止正在后台推进的长时任务。
+4. `async def submit_approval(approval_id: str, decision: ApprovalDecision) -> None`：向需要经入站通道同步回传结果的智能体提交物理按键审批裁决。
+5. `async def subscribe_events(sink: EventSink) -> None`：持续监听云端或本机进程推送的状态进度、摘要卡片或终局答复并写入中枢事件总线。
+6. `async def open_voice_stream(session: VoiceSession) -> VoiceStreamHandle`：对声明了 `realtime_voice: true` 的智能体建立全双工实时音频流桥接。
 
 ## 三、四大参考开发范式选型
 

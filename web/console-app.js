@@ -11,11 +11,13 @@ import {
 import { createConsoleApi, createConsoleStream } from "./console-api.js";
 import {
   initLanguage,
+  language,
   setLanguage,
   tr,
   translateConsole,
 } from "./console-i18n.js";
 import { DeviceSettingsSession } from "./device-settings.js";
+import { setLanguage as setFlasherLanguage } from "./i18n.js";
 
 const ESSENTIAL_SCHEMA_KEYS = new Set([
   "api_base",
@@ -262,6 +264,7 @@ const state = {
 };
 
 const api = createConsoleApi({
+  getLanguage: () => language(),
   onUnauthorized: () => {
     if (state.auth.authenticated) {
       state.auth.authenticated = false;
@@ -274,6 +277,7 @@ const api = createConsoleApi({
 });
 
 const streamClient = createConsoleStream({
+  getLanguage: () => language(),
   onEvent: (event) => {
     pushStreamEvent(event);
     if (state.activePage === "stream") renderStreamFeedOnly();
@@ -397,7 +401,8 @@ function inferStreamRole(raw) {
 function pushStreamEvent(raw) {
   if (!raw || typeof raw !== "object") return;
   const tsVal = raw.ts || raw.timestamp || (raw.timestamp_ms ? new Date(raw.timestamp_ms).toISOString() : new Date().toISOString());
-  const titlePart = raw.title ? `${raw.title}：` : "";
+  const titleSep = language() === "en" ? ": " : "：";
+  const titlePart = raw.title ? `${raw.title}${titleSep}` : "";
   const bodyPart = raw.text || raw.content || raw.summary || raw.message || "";
   const item = {
     id: raw.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -3086,11 +3091,19 @@ function renderVoicePage() {
   );
   whisperComputeSelect.value = m.whisper_compute_type || "int8";
 
+  const uiLang = language();
+  const defaultSttLang = uiLang === "zh-CN" ? "zh" : uiLang === "ja" ? "ja" : "en";
+  const defaultEdgeVoice =
+    uiLang === "zh-CN"
+      ? "zh-CN-XiaoxiaoNeural"
+      : uiLang === "ja"
+        ? "ja-JP-NanamiNeural"
+        : "en-US-AriaNeural";
   const sttLangInput = el("input", {
     id: "voice-stt-lang",
     type: "text",
     className: "input mono",
-    value: m.stt_language || "zh",
+    value: m.stt_language || defaultSttLang,
     placeholder: "zh / en / ja / auto",
   });
   const sttApiBaseInput = el("input", {
@@ -3132,8 +3145,8 @@ function renderVoicePage() {
     id: "voice-tts-voice",
     type: "text",
     className: "input mono",
-    value: m.tts_voice || m.voice || "zh-CN-XiaoxiaoNeural",
-    placeholder: "zh-CN-XiaoxiaoNeural",
+    value: m.tts_voice || m.voice || defaultEdgeVoice,
+    placeholder: defaultEdgeVoice,
   });
   const piperPathInput = el("input", {
     id: "voice-piper-path",
@@ -3324,7 +3337,7 @@ function renderVoicePage() {
           whisper_model: whisperModelSelect.value,
           whisper_device: whisperDeviceSelect.value,
           whisper_compute_type: whisperComputeSelect.value,
-          stt_language: sttLangInput.value.trim() || "zh",
+          stt_language: sttLangInput.value.trim() || defaultSttLang,
           stt_api_base: sttApiBaseInput.value.trim(),
           stt_model: sttModelInput.value.trim() || "whisper-1",
           stt_url: sttSelect.value === "http-legacy" ? sttLegacyUrlInput.value.trim() : "",
@@ -3367,7 +3380,7 @@ function renderVoicePage() {
       el("button", { type: "button", className: "btn sm", text: tr("voice.preset.bailian"), onClick: () => applyCloudPreset("aliyun-bailian") }),
       el("button", { type: "button", className: "btn sm", text: tr("voice.preset.openaiCloud"), onClick: () => applyCloudPreset("openai") }),
       el("button", { type: "button", className: "btn sm", text: tr("voice.preset.xai"), onClick: () => applyCloudPreset("xai") }),
-      el("button", { type: "button", className: "btn secondary sm", text: tr("voice.preset.recommended"), onClick: () => applyPreset({ stt: "faster-whisper", tts: "edge-tts", voice: "zh-CN-XiaoxiaoNeural", autoTts: true }) }),
+      el("button", { type: "button", className: "btn secondary sm", text: tr("voice.preset.recommended"), onClick: () => applyPreset({ stt: "faster-whisper", tts: "edge-tts", voice: defaultEdgeVoice, autoTts: true }) }),
       el("button", { type: "button", className: "btn secondary sm", text: tr("voice.preset.offline"), onClick: () => applyPreset({ stt: "faster-whisper", tts: "system-local", autoTts: true }) }),
       el("button", { type: "button", className: "btn secondary sm", text: tr("voice.preset.openai"), onClick: () => applyPreset({ stt: "openai-compatible", tts: "openai-compatible", autoTts: true }) }),
       el("button", { type: "button", className: "btn ghost sm", text: tr("voice.preset.stub"), onClick: () => applyPreset({ stt: "deterministic-local", tts: "deterministic-local", autoTts: true }) }),
@@ -4117,8 +4130,19 @@ function renderAll() {
 function bindGlobalControls() {
   for (const btn of document.querySelectorAll("[data-console-lang]")) {
     btn.addEventListener("click", () => {
-      setLanguage(btn.dataset.consoleLang, { storage: KNOWN_STORAGE });
+      setLanguage(btn.dataset.consoleLang, {
+        storage: KNOWN_STORAGE,
+        history: window.history,
+        location: window.location,
+      });
+      const activeLang = language();
+      setFlasherLanguage(activeLang);
+      streamClient.setLang(activeLang);
+      state.onboarding.bundle = null;
       renderAll();
+      if (state.auth.authenticated) {
+        void refreshAllData();
+      }
     });
   }
 
@@ -4178,7 +4202,12 @@ function bindGlobalControls() {
 }
 
 async function bootConsole() {
-  initLanguage({ storage: KNOWN_STORAGE, languages: navigator.languages || [navigator.language] });
+  initLanguage({
+    storage: KNOWN_STORAGE,
+    languages: navigator.languages || (navigator.language ? [navigator.language] : []),
+    search: window.location?.search ?? "",
+  });
+  setFlasherLanguage(language());
   translateConsole(document);
   bindGlobalControls();
 

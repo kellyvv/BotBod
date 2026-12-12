@@ -9,6 +9,7 @@
 #include "botbod_app_shared.h"
 #include "botbod_core.h"
 #include "botbod_disp.h"
+#include "botbod_i18n.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -165,22 +166,17 @@ void botbod_app_apply_setting_dnd(bool enabled) {
 }
 
 const char *botbod_app_get_lang(void) {
-    return atomic_load(&s_lang_en) ? "en" : "zh";
+    return botbod_i18n_get_code(botbod_i18n_get_lang());
 }
 
 bool botbod_app_set_lang(const char *lang) {
-    if (!lang) {
+    botbod_lang_t parsed = BOTBOD_LANG_ZH_CN;
+    if (!botbod_i18n_parse_code(lang, &parsed)) {
         return false;
     }
-    bool is_en = false;
-    if (strcmp(lang, "en") == 0) {
-        is_en = true;
-    } else if (strcmp(lang, "zh") == 0) {
-        is_en = false;
-    } else {
-        return false;
-    }
+    bool is_en = (parsed == BOTBOD_LANG_EN);
     atomic_store(&s_lang_en, is_en);
+    botbod_i18n_set_lang(parsed);
     botbod_ui_set_lang_en(is_en);
     return true;
 }
@@ -189,8 +185,10 @@ bool botbod_app_apply_setting_lang(const char *lang) {
     if (!botbod_app_set_lang(lang)) {
         return false;
     }
-    botbod_net_nvs_set_str("bb_lang", atomic_load(&s_lang_en) ? "en" : "zh");
+    botbod_net_nvs_set_str("bb_lang", botbod_app_get_lang());
     botbod_ui_menu_sync_settings();
+    /* 实时向已连接中枢上报设备语言变更，打通设备与中枢双向多语言闭环 */
+    botbod_net_report_lang(botbod_i18n_get_bcp47(botbod_i18n_get_lang()));
     return true;
 }
 
@@ -223,15 +221,14 @@ static void load_persisted_settings(void) {
     botbod_board_set_mic_gain(mg);
     atomic_store(&s_dnd_enabled, dnd != 0);
 
-    char saved_lang[8] = "";
-    if (botbod_net_nvs_get_str("bb_lang", saved_lang, sizeof(saved_lang)) &&
-        strcmp(saved_lang, "en") == 0) {
-        atomic_store(&s_lang_en, true);
-        botbod_ui_set_lang_en(true);
-    } else {
-        atomic_store(&s_lang_en, false);
-        botbod_ui_set_lang_en(false);
+    char saved_lang[16] = "";
+    botbod_lang_t init_lang = BOTBOD_DEFAULT_LANG_INIT;
+    if (botbod_net_nvs_get_str("bb_lang", saved_lang, sizeof(saved_lang))) {
+        (void)botbod_i18n_parse_code(saved_lang, &init_lang);
     }
+    atomic_store(&s_lang_en, init_lang == BOTBOD_LANG_EN);
+    botbod_i18n_set_lang(init_lang);
+    botbod_ui_set_lang_en(init_lang == BOTBOD_LANG_EN);
 
     char saved_avatar[BOTBOD_AVATAR_PACK_MAX] = "";
     botbod_net_nvs_get_str("bb_avatar", saved_avatar, sizeof(saved_avatar));
@@ -286,10 +283,8 @@ static void ui_and_input_task(void *arg) {
                     }
                     botbod_net_send_approval_decision(s_ui_decided_buf, btn_opt == 0, false, false);
                     botbod_app_set_mood(btn_opt == 0 ? 5u : 0u);
-                    bool is_en = (strcmp(botbod_app_get_lang(), "en") == 0);
-                    botbod_ui_show_toast(is_en
-                                             ? (btn_opt == 0 ? "Approved via Button" : "Denied via Button")
-                                             : (btn_opt == 0 ? "按键允许执行" : "按键拒绝执行"));
+                    botbod_ui_show_toast(bb_tr(btn_opt == 0 ? BB_STR_TOAST_BTN_APPROVED
+                                                            : BB_STR_TOAST_BTN_DENIED));
                 }
                 /* 点按上方 PWR 键（200 ms 防抖）：
                  * - 非主页子界面（含录音笔记卡、设置、智能体、快捷面板、历史对话、滑动确认条与 80 MHz 弹窗）：

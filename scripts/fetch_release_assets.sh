@@ -3,7 +3,7 @@
 set -euo pipefail
 
 REPO="${BOTBOD_REPO:-kellyvv/BotBod}"
-TAG="${BOTBOD_RELEASE_TAG:-v0.3.1}"
+TAG="${BOTBOD_RELEASE_TAG:-v0.3.2}"
 WITH_SF32=0
 WITH_SOURCES=0
 WITH_WARDROBE=0
@@ -36,7 +36,7 @@ while [ $# -gt 0 ]; do
 
 选项：
   --repo <owner/name>   指定 GitHub 仓库（默认：kellyvv/BotBod）
-  --tag <release-tag>   指定 Release 标签（默认：v0.3.1）
+  --tag <release-tag>   指定 Release 标签（默认：v0.3.2）
   --with-wardrobe       同时拉取 3 套 60 FPS 全身穿搭流（法式默剧装、亮黄小雨衣、雾蓝星空睡衣）至 var/wardrobe_outfits/
   --with-sf32           同时拉取立创·黄山派 SF32 388P 60 FPS 媒体流至 var/sf32/
   --with-sources        同时拉取 9 套原创角色底图压缩包并解压至 firmware/assets/src/

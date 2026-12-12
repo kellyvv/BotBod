@@ -13,13 +13,27 @@ import httpx
 CHANNEL_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "name": "reply_to_hardware",
-        "description": "将回复内容通过 BotBod 桌面硬件扬声器朗读出来，并完结当前硬件语音对话。",
+        "description": (
+            "Speak the reply aloud on the BotBod desktop hardware speaker "
+            "and complete the current hardware voice turn."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "text": {"type": "string", "description": "简短口语化的中文或英文回复文本"},
-                "message_id": {"type": "string", "description": "可选：来自通知 meta.message_id"},
-                "node_id": {"type": "string", "description": "可选：来自通知 meta.node_id"},
+                "text": {
+                    "type": "string",
+                    "description": (
+                        "Concise, natural spoken reply text matching the user's language"
+                    ),
+                },
+                "message_id": {
+                    "type": "string",
+                    "description": "Optional notification meta.message_id",
+                },
+                "node_id": {
+                    "type": "string",
+                    "description": "Optional notification meta.node_id",
+                },
                 "volume_pct": {"type": "integer", "minimum": 0, "maximum": 100, "default": 70},
             },
             "required": ["text"],
@@ -27,12 +41,12 @@ CHANNEL_TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
     {
         "name": "speak_to_hardware",
-        "description": "主动让 BotBod 物理硬件开口播报一段语音提示。",
+        "description": "Proactively speak a short voice prompt on the BotBod physical hardware.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "text": {"type": "string", "description": "要朗读的文本"},
-                "node_id": {"type": "string", "description": "可选：目标硬件编号"},
+                "text": {"type": "string", "description": "Text to speak aloud"},
+                "node_id": {"type": "string", "description": "Optional target hardware device ID"},
                 "volume_pct": {"type": "integer", "minimum": 0, "maximum": 100, "default": 70},
             },
             "required": ["text"],
@@ -40,20 +54,20 @@ CHANNEL_TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
     {
         "name": "show_card_on_hardware",
-        "description": "在 BotBod 物理硬件屏幕上推送一张带标题和正文的卡片。",
+        "description": "Push a titled text card to the BotBod physical hardware screen.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "title": {"type": "string", "description": "卡片标题"},
-                "body": {"type": "string", "description": "卡片正文"},
-                "node_id": {"type": "string", "description": "可选：目标硬件编号"},
+                "title": {"type": "string", "description": "Card title"},
+                "body": {"type": "string", "description": "Card body text"},
+                "node_id": {"type": "string", "description": "Optional target hardware device ID"},
             },
             "required": ["title", "body"],
         },
     },
     {
         "name": "read_hardware_inbox",
-        "description": "主动查看 BotBod 硬件语音收件箱中的未读消息。",
+        "description": "Read unread messages from the BotBod hardware voice inbox.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -132,9 +146,9 @@ class McpChannelBridge:
                         "experimental": {"claude/channel": {}},
                     },
                     "instructions": (
-                        "你已连接 BotBod 物理硬件反向语音信道。"
-                        "每当收到来自硬件用户的语音通知时，"
-                        "请用简短自然的口语调用 reply_to_hardware 直接播报回复。"
+                        "You are connected to the BotBod physical hardware reverse voice channel. "
+                        "Whenever a hardware voice notification arrives, reply in the user's "
+                        "language with a concise, natural spoken response via reply_to_hardware."
                     ),
                 },
             }

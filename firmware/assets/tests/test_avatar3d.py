@@ -883,11 +883,9 @@ def test_declarative_60fps_rigs_and_seven_avatars_complete() -> None:
         assert lp_out_dy <= 0.045
         assert hat_in_dy >= -0.070
         assert len(rig.clip_specs) == 7
-        # 若本地已拉取 Release 原画底图包，则逐张强制核验 13 张锚点图完整且无符号链接
-        if (char_dir / "master.png").exists():
-            for stem in required_anchors:
-                anchor = char_dir / f"{stem}.png"
-                assert anchor.is_file() and not anchor.is_symlink(), f"缺少锚点图: {anchor}"
+        for stem in required_anchors:
+            anchor = char_dir / f"{stem}.png"
+            assert anchor.is_file() and not anchor.is_symlink(), f"缺少锚点图: {anchor}"
 
     # 回归核验已有原创角色 lumi 与 mochi 仍零回归兼容加载，且默认道具行程不变
     for legacy_folder, legacy_id in (("lumi", "lumi-axolotl"), ("mochi", "mochi-plush")):

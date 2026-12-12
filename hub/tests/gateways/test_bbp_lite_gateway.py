@@ -1964,10 +1964,10 @@ async def test_downlink_pcm_60ms_slicing_and_streaming_pacing(
         monkeypatch.setattr(translator_mod.asyncio, "sleep", _fake_sleep)
         monkeypatch.delenv("BOTBOD_BBP_DOWNLINK_PACING_MS", raising=False)
 
-        # 1. 16 kHz 单声道 600 ms（19200 字节）-> 10 片 × 1920 字节，frame_ms=60
-        #    前 6 片零等待预缓冲，第 7..10 片（4 次）按默认 36 ms 节拍休眠
-        pcm_600ms_16k = _synth_pcm16le(duration_ms=600, sample_rate=16000)
-        assert len(pcm_600ms_16k) == 19200
+        # 1. 16 kHz 单声道 1200 ms（38400 字节）-> 20 片 × 1920 字节，frame_ms=60
+        #    前 16 片（960 ms）零等待公网抗抖预缓冲，第 17..20 片（4 次）按默认 12 ms 节拍休眠
+        pcm_1200ms_16k = _synth_pcm16le(duration_ms=1200, sample_rate=16000)
+        assert len(pcm_1200ms_16k) == 38400
         await translator.handle_outbound_event(
             HubEvent(
                 event_type="tts_audio",
@@ -1975,14 +1975,14 @@ async def test_downlink_pcm_60ms_slicing_and_streaming_pacing(
                 bot_id="grok-bot",
                 payload={
                     "mime_type": "audio/pcm",
-                    "chunk_b64": base64.b64encode(pcm_600ms_16k).decode("ascii"),
+                    "chunk_b64": base64.b64encode(pcm_1200ms_16k).decode("ascii"),
                     "final": True,
-                    "message_id": "pcm16k-600ms",
+                    "message_id": "pcm16k-1200ms",
                     "engine_id": "edge-tts",
                 },
             )
         )
-        assert len(sent_bytes) == 10
+        assert len(sent_bytes) == 20
         parsed_frames = [parse_bbp_audio_frame(raw) for raw in sent_bytes]
         for idx, frame in enumerate(parsed_frames):
             assert frame.header.codec == "pcm16le"
@@ -1990,11 +1990,11 @@ async def test_downlink_pcm_60ms_slicing_and_streaming_pacing(
             assert frame.header.channels == 1
             assert frame.header.frame_ms == 60
             assert len(frame.payload) == 1920
-            assert frame.header.flags.end_of_stream is (idx == 9)
-        assert [f.header.timestamp_ms for f in parsed_frames] == [idx * 60 for idx in range(10)]
-        assert b"".join(f.payload for f in parsed_frames) == pcm_600ms_16k
+            assert frame.header.flags.end_of_stream is (idx == 19)
+        assert [f.header.timestamp_ms for f in parsed_frames] == [idx * 60 for idx in range(20)]
+        assert b"".join(f.payload for f in parsed_frames) == pcm_1200ms_16k
         assert len(sleep_calls) == 4
-        assert all(math.isclose(val, 0.036, rel_tol=1e-6) for val in sleep_calls)
+        assert all(math.isclose(val, 0.012, rel_tol=1e-6) for val in sleep_calls)
 
         # 2. 环境变量 BOTBOD_BBP_DOWNLINK_PACING_MS=0 -> 零等待
         sent_bytes.clear()
@@ -2007,19 +2007,20 @@ async def test_downlink_pcm_60ms_slicing_and_streaming_pacing(
                 bot_id="grok-bot",
                 payload={
                     "mime_type": "audio/pcm",
-                    "chunk_b64": base64.b64encode(pcm_600ms_16k).decode("ascii"),
+                    "chunk_b64": base64.b64encode(pcm_1200ms_16k).decode("ascii"),
                     "final": True,
                     "message_id": "pcm16k-zero-pace",
                     "engine_id": "edge-tts",
                 },
             )
         )
-        assert len(sent_bytes) == 10
+        assert len(sent_bytes) == 20
         assert sleep_calls == []
 
-        # 3. stub 合成或短于 8 片自动零延迟（即使未设置环境变量）
+        # 3. stub 合成或短于 1000 ms 短句自动零延迟（即使未设置环境变量）
         monkeypatch.delenv("BOTBOD_BBP_DOWNLINK_PACING_MS", raising=False)
         sleep_calls.clear()
+        pcm_600ms_16k = _synth_pcm16le(duration_ms=600, sample_rate=16000)
         await translator.handle_outbound_event(
             HubEvent(
                 event_type="tts_audio",

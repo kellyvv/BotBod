@@ -237,16 +237,22 @@ test("切换语言会同步更新全部页面元素、标题与 html lang 属性
   setLanguage("en");
 });
 
-test("浏览器语言自动识别与本地存储持久化（含异常容错）", () => {
+test("浏览器语言自动识别与本地存储持久化（含旧键平滑迁移与异常容错）", () => {
   const store = new Map();
   const storage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) };
-  assert.equal(STORAGE_KEY, "botbod-flasher-language");
+  assert.equal(STORAGE_KEY, "botbod.ui.lang");
   assert.equal(initLanguage({ storage, languages: ["zh-CN", "en"] }), "zh-CN");
   assert.equal(initLanguage({ storage, languages: ["zh-TW"] }), "zh-CN");
   assert.equal(initLanguage({ storage, languages: ["ja-JP", "en"] }), "ja");
   assert.equal(initLanguage({ storage, languages: ["en-US", "zh-CN"] }), "en");
   assert.equal(initLanguage({ storage, languages: ["fr-FR"] }), "en");
   assert.equal(store.size, 0);
+
+  // 旧存储键自动迁移写入跨页共享键 botbod.ui.lang
+  store.set("botbod-flasher-language", "ja");
+  assert.equal(initLanguage({ storage, languages: ["en-US"] }), "ja");
+  assert.equal(store.get(STORAGE_KEY), "ja");
+  store.clear();
 
   setLanguage("zh-CN", { storage });
   assert.equal(store.get(STORAGE_KEY), "zh-CN");
@@ -258,6 +264,10 @@ test("浏览器语言自动识别与本地存储持久化（含异常容错）",
   assert.equal(setLanguage("fr", { storage }), "ja");
   store.set(STORAGE_KEY, "__proto__");
   assert.equal(initLanguage({ storage, languages: [] }), "en");
+
+  // URL ?lang= 参数最高优先级覆盖
+  setLanguage("zh-CN", { storage });
+  assert.equal(initLanguage({ storage, languages: ["zh-CN"], search: "?lang=en-US" }), "en");
 
   const broken = { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); } };
   assert.equal(initLanguage({ storage: broken, languages: ["zh"] }), "zh-CN");

@@ -922,17 +922,38 @@ bool botbod_serial_handle_line(const char *line, char *reply_buf,
 
     if (strncmp(cmd, "lang=", 5) == 0) {
         const char *raw = cmd + 5;
-        if (strcmp(raw, "zh") != 0 && strcmp(raw, "en") != 0) {
+        /* 支持标准 BCP-47 代码（如 zh/zh-CN/zh_Hans/en/en-US/EN_gb），归一化为固件短码 */
+        char norm[16] = "";
+        size_t rlen = strlen(raw);
+        if (rlen >= 2u && rlen < sizeof(norm)) {
+            char c0 = (char)tolower((unsigned char)raw[0]);
+            char c1 = (char)tolower((unsigned char)raw[1]);
+            bool sep_ok = (rlen == 2u || raw[2] == '-' || raw[2] == '_');
+            bool chars_ok = true;
+            for (size_t k = 0u; k < rlen; ++k) {
+                unsigned char ch = (unsigned char)raw[k];
+                if (!isalnum(ch) && ch != '-' && ch != '_') {
+                    chars_ok = false;
+                    break;
+                }
+            }
+            if (chars_ok && sep_ok && c0 == 'z' && c1 == 'h') {
+                copy_cstr_bounded(norm, sizeof(norm), "zh");
+            } else if (chars_ok && sep_ok && c0 == 'e' && c1 == 'n') {
+                copy_cstr_bounded(norm, sizeof(norm), "en");
+            }
+        }
+        if (norm[0] == '\0') {
             snprintf(reply_buf, reply_cap, "cmd lang=%s -> error", raw);
             prov_unlock();
             return true;
         }
-        if (ops && ops->on_lang_set && !ops->on_lang_set(raw)) {
+        if (ops && ops->on_lang_set && !ops->on_lang_set(norm)) {
             snprintf(reply_buf, reply_cap, "cmd lang=%s -> error", raw);
             prov_unlock();
             return true;
         }
-        copy_cstr_bounded(s_fb_lang, sizeof(s_fb_lang), raw);
+        copy_cstr_bounded(s_fb_lang, sizeof(s_fb_lang), norm);
         if (ops && ops->nvs_set_str) {
             ops->nvs_set_str(BOTBOD_NVS_KEY_LANG, s_fb_lang);
         }
@@ -1148,11 +1169,12 @@ botbod_activate_result_t botbod_activate_step(uint32_t *out_backoff_ms) {
     return BOTBOD_ACT_RETRY_BACKOFF;
 }
 
-bool botbod_portal_apply_form(const botbod_portal_form_t *form,
-                              char *err_buf, size_t err_cap) {
+bool botbod_portal_apply_form_lang(const botbod_portal_form_t *form, bool is_en,
+                                   char *err_buf, size_t err_cap) {
     if (!form || form->ssid[0] == '\0') {
         if (err_buf && err_cap > 0u) {
-            snprintf(err_buf, err_cap, "配网表单缺少 Wi-Fi 名称");
+            snprintf(err_buf, err_cap, "%s",
+                     is_en ? "Wi-Fi SSID is required" : "配网表单缺少 Wi-Fi 名称");
         }
         return false;
     }
@@ -1161,7 +1183,8 @@ bool botbod_portal_apply_form(const botbod_portal_form_t *form,
     if (!ops || !ops->nvs_set_str) {
         prov_unlock();
         if (err_buf && err_cap > 0u) {
-            snprintf(err_buf, err_cap, "设备存储未就绪");
+            snprintf(err_buf, err_cap, "%s",
+                     is_en ? "Device storage is not ready" : "设备存储未就绪");
         }
         return false;
     }
@@ -1170,7 +1193,8 @@ bool botbod_portal_apply_form(const botbod_portal_form_t *form,
         !ops->nvs_set_str(BOTBOD_NVS_KEY_WIFI_PASS, form->password)) {
         prov_unlock();
         if (err_buf && err_cap > 0u) {
-            snprintf(err_buf, err_cap, "保存 Wi-Fi 配置失败");
+            snprintf(err_buf, err_cap, "%s",
+                     is_en ? "Failed to save Wi-Fi settings" : "保存 Wi-Fi 配置失败");
         }
         return false;
     }
@@ -1179,7 +1203,8 @@ bool botbod_portal_apply_form(const botbod_portal_form_t *form,
     if (hub_to_save[0] != '\0' && !ops->nvs_set_str(BOTBOD_NVS_KEY_HUB_URL, hub_to_save)) {
         prov_unlock();
         if (err_buf && err_cap > 0u) {
-            snprintf(err_buf, err_cap, "保存中枢地址失败");
+            snprintf(err_buf, err_cap, "%s",
+                     is_en ? "Failed to save Hub URL" : "保存中枢地址失败");
         }
         return false;
     }
@@ -1189,7 +1214,8 @@ bool botbod_portal_apply_form(const botbod_portal_form_t *form,
             !ops->nvs_set_str(BOTBOD_NVS_KEY_SDK_TOKEN, form->sdk_token)) {
             prov_unlock();
             if (err_buf && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "保存配网令牌失败");
+                snprintf(err_buf, err_cap, "%s",
+                         is_en ? "Failed to save provisioning token" : "保存配网令牌失败");
             }
             return false;
         }
@@ -1200,7 +1226,8 @@ bool botbod_portal_apply_form(const botbod_portal_form_t *form,
             !ops->nvs_set_str(BOTBOD_NVS_KEY_DEVICE_ID, form->device_id)) {
             prov_unlock();
             if (err_buf && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "保存设备编号失败");
+                snprintf(err_buf, err_cap, "%s",
+                         is_en ? "Failed to save device ID" : "保存设备编号失败");
             }
             return false;
         }
@@ -1237,4 +1264,9 @@ bool botbod_portal_apply_form(const botbod_portal_form_t *form,
         kick_fn();
     }
     return true;
+}
+
+bool botbod_portal_apply_form(const botbod_portal_form_t *form,
+                              char *err_buf, size_t err_cap) {
+    return botbod_portal_apply_form_lang(form, false, err_buf, err_cap);
 }

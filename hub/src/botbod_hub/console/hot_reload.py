@@ -28,6 +28,7 @@ from botbod_hub.core.plugin_loader import (
     _instantiate_plugin_from_dir,
     is_hub_version_compatible,
 )
+from botbod_hub.i18n import normalize_lang, t
 from botbod_hub.media.config import MediaConfig
 from botbod_hub.network.mdns import MdnsBroadcaster, detect_lan_ipv4
 from botbod_hub.northbridge import (
@@ -35,6 +36,7 @@ from botbod_hub.northbridge import (
     build_recipe_manifest,
     discover_local_bots,
     get_default_recipe_registry,
+    get_driver_metadata,
     instantiate_northbridge_adapter,
     sniff_bot_url,
 )
@@ -118,21 +120,23 @@ def _sanitize_schema_for_console(bot_id: str, raw_schema: Mapping[str, Any]) -> 
     return schema_copy
 
 
-def _probe_unix_socket(socket_path: str, timeout_s: float = 1.0) -> tuple[bool, str]:
+def _probe_unix_socket(
+    socket_path: str, timeout_s: float = 1.0, *, lang: str = "zh-CN"
+) -> tuple[bool, str]:
     """无侵入探测本机 Unix 域套接字是否可达。"""
     cleaned = socket_path.strip()
     if not cleaned:
-        return False, "未配置本机伴侣套接字路径"
+        return False, t("console.bot.unix_socket_unconfigured", lang=lang)
     path_obj = Path(cleaned).expanduser()
     if not path_obj.exists():
-        return False, f"本机套接字不存在：{cleaned}"
+        return False, t("console.bot.unix_socket_missing", lang=lang, path=cleaned)
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout_s)
     try:
         sock.connect(str(path_obj))
-        return True, f"本机伴侣套接字在线：{cleaned}"
+        return True, t("console.bot.unix_socket_online", lang=lang, path=cleaned)
     except OSError as exc:
-        return False, f"本机套接字暂未就绪：{exc}"
+        return False, t("console.bot.unix_socket_not_ready", lang=lang, error=exc)
     finally:
         sock.close()
 
@@ -243,9 +247,9 @@ class ConsoleOrchestrator:
             "bbp_lite_ws_url": f"{ws_scheme}://{host_part}/ws/bbp-lite/v1",
         }
 
-    def get_mdns_status(self) -> dict[str, Any]:
+    def get_mdns_status(self, *, lang: str = "zh-CN") -> dict[str, Any]:
         if self._mdns is not None:
-            return self._mdns.status().to_dict()
+            return self._mdns.status(lang=lang).to_dict()
         endpoints = self.build_network_endpoints()
         return {
             "enabled": False,
@@ -256,10 +260,10 @@ class ConsoleOrchestrator:
             "port": self.config.http_port,
             "mdns_url": endpoints["mdns_url"],
             "lan_url": endpoints["lan_url"],
-            "detail": "局域网 mDNS 广播器未挂载",
+            "detail": t("console.tunnel.mdns_not_mounted", lang=lang),
         }
 
-    def get_tunnel_status(self) -> dict[str, Any]:
+    def get_tunnel_status(self, *, lang: str = "zh-CN") -> dict[str, Any]:
         """聚合托管隧道进程状态、持久化公网配置、局域网 mDNS 与派生端点。"""
         state_net = self._store.get_state_copy()["network"]
         mgr_st = self._tunnel.get_status()
@@ -290,10 +294,7 @@ class ConsoleOrchestrator:
             and (stale_ephemeral or self._stale_ephemeral_tunnel_cleared)
         ):
             if effective_mode == "quick_tunnel" or stale_ephemeral:
-                last_error = (
-                    "上次临时隧道已随中枢重启失效，当前未运行，"
-                    "请重新开启临时隧道或配置固定域名隧道"
-                )
+                last_error = t("console.tunnel.ephemeral_expired", lang=lang)
         return {
             "mode": effective_mode,
             "state": effective_state,
@@ -311,7 +312,7 @@ class ConsoleOrchestrator:
             "cloudflared_path": str(mgr_st.get("cloudflared_path") or ""),
             "install_hint": str(mgr_st.get("install_hint") or ""),
             "last_error": last_error,
-            "mdns": self.get_mdns_status(),
+            "mdns": self.get_mdns_status(lang=lang),
             "endpoints": endpoints,
         }
 
@@ -322,6 +323,7 @@ class ConsoleOrchestrator:
         public_base_url: str | None = None,
         tunnel_token: str | None = None,
         wait_timeout_s: float = 12.0,
+        lang: str = "zh-CN",
     ) -> dict[str, Any]:
         """一键启动免费临时隧道或固定令牌隧道，仅在启动有效时落盘更新公网配置。"""
         clean_mode = mode.strip().lower()
@@ -354,15 +356,17 @@ class ConsoleOrchestrator:
                 public_base_url=detected,
                 tunnel_token=clean_token if clean_token else None,
             )
-        return self.get_tunnel_status()
+        return self.get_tunnel_status(lang=lang)
 
-    async def stop_public_tunnel(self, *, reset_to_lan: bool = False) -> dict[str, Any]:
+    async def stop_public_tunnel(
+        self, *, reset_to_lan: bool = False, lang: str = "zh-CN"
+    ) -> dict[str, Any]:
         """优雅停止一键托管的公网隧道进程并按需切回纯局域网模式。"""
         self._stale_ephemeral_tunnel_cleared = False
         await self._tunnel.stop(reset_to_lan=reset_to_lan)
         if reset_to_lan:
             self._store.update_network(mode="lan", public_base_url="")
-        return self.get_tunnel_status()
+        return self.get_tunnel_status(lang=lang)
 
     def _sync_static_mcp_token(
         self,
@@ -388,11 +392,15 @@ class ConsoleOrchestrator:
         bot_id: str | None = None,
         rotate_static: bool = False,
         ttl_s: int = 86400,
+        lang: str = "zh-CN",
     ) -> dict[str, Any]:
-        """生成带实时公网/局域网 /mcp 地址与可用令牌的一键 Bot 接入话术包。"""
+        """生成带实时公网/局域网 /mcp 地址与可用令牌的一键 Bot 接入话术包（中英双语）。"""
+        resolved_lang = normalize_lang(lang, default="zh-CN")
         clean_mode = token_mode.strip().lower()
         if clean_mode not in {"static", "jwt"}:
-            raise ValueError(f"不支持的令牌模式：{token_mode}")
+            raise ValueError(
+                t("console.bot.unsupported_token_mode", lang=resolved_lang, token_mode=token_mode)
+            )
 
         clean_target = target.strip().lower()
         target_default_bots = {
@@ -436,6 +444,7 @@ class ConsoleOrchestrator:
             expires_in=expires_in,
             bot_id=eff_bot,
             is_public_url=is_public,
+            lang=resolved_lang,
         )
 
     def scan_builtin_manifests(self) -> dict[str, tuple[AdapterManifest, Path]]:
@@ -462,17 +471,19 @@ class ConsoleOrchestrator:
                 found[manifest.id] = (manifest, child)
         return found
 
-    def get_northbridge_recipes_catalog(self) -> dict[str, Any]:
-        """返回下一代北桥 5 大协议驱动与全部声明式 YAML 配方目录。"""
-        return get_default_recipe_registry().build_catalog_payload()
+    def get_northbridge_recipes_catalog(self, *, lang: str = "zh-CN") -> dict[str, Any]:
+        """返回下一代北桥 5 大协议驱动与全部声明式 YAML 配方目录（支持中英文渲染）。"""
+        return get_default_recipe_registry().build_catalog_payload(lang=lang)
 
-    async def discover_local_bots(self) -> dict[str, Any]:
+    async def discover_local_bots(self, *, lang: str = "zh-CN") -> dict[str, Any]:
         """静默扫描本机已安装的自主 CLI 代理与常见本地 Bot 端口服务。"""
-        return await discover_local_bots()
+        return await discover_local_bots(lang=lang)
 
-    async def sniff_bot_url(self, url: str, *, api_key: str = "") -> dict[str, Any]:
+    async def sniff_bot_url(
+        self, url: str, *, api_key: str = "", lang: str = "zh-CN"
+    ) -> dict[str, Any]:
         """智能地址嗅探（Paste Anything）：贴任意 URL 自动识别协议与配方。"""
-        return await sniff_bot_url(url, api_key=api_key)
+        return await sniff_bot_url(url, api_key=api_key, lang=lang)
 
     def scan_all_manifests(self) -> dict[str, tuple[AdapterManifest, Path]]:
         """聚合磁盘内置适配器清单、传统模板自定义 Bot 与下一代北桥声明式配方 Bot 清单。"""
@@ -510,8 +521,9 @@ class ConsoleOrchestrator:
             found[custom_id] = (custom_manifest, tpl_dir)
         return found
 
-    def list_bot_cards(self) -> dict[str, Any]:
+    def list_bot_cards(self, *, lang: str = "zh-CN") -> dict[str, Any]:
         """构造给前端“我的 Bot”页签的完整脱敏卡片清单及可新增自定义 Bot 模板清单。"""
+        resolved_lang = normalize_lang(lang, default="zh-CN")
         builtin_manifests = self.scan_builtin_manifests()
         manifests = self.scan_all_manifests()
         custom_bots = self._store.list_custom_bots()
@@ -554,23 +566,57 @@ class ConsoleOrchestrator:
             sub_err = self.core.router.subscription_errors.get(bot_id)
             health_ok = loaded and not sub_err
             health_detail = (
-                "已加载就绪"
+                t("console.bot.health_ready", lang=resolved_lang)
                 if health_ok
-                else (sub_err or ("未启用" if not enabled else "待配置或未就绪"))
+                else (
+                    sub_err
+                    or (
+                        t("console.bot.health_disabled", lang=resolved_lang)
+                        if not enabled
+                        else t("console.bot.health_pending", lang=resolved_lang)
+                    )
+                )
             )
             custom_meta = custom_bots.get(bot_id)
             recipe_id = str(custom_meta.get("recipe_id") or "") if custom_meta else ""
             driver_id = str(custom_meta.get("driver") or "") if custom_meta else ""
             driver_label = (
-                str(DRIVER_METADATA[driver_id]["short_label"])
+                str(get_driver_metadata(driver_id, lang=resolved_lang)["short_label"])
                 if driver_id in DRIVER_METADATA
-                else ("内置兼容" if not custom_meta else "传统模板")
+                else (
+                    t("console.bot.driver_builtin", lang=resolved_lang)
+                    if not custom_meta
+                    else t("console.bot.driver_legacy", lang=resolved_lang)
+                )
             )
+            def _localize_builtin_field(
+                target_id: str,
+                field: str,
+                fallback_val: str,
+                *,
+                is_custom_bot: bool = False,
+            ) -> str:
+                if is_custom_bot:
+                    return fallback_val
+                key = f"console.builtin_bot.{target_id}.{field}"
+                translated = t(key, lang=resolved_lang)
+                return fallback_val if translated == key else translated
+
             cards.append(
                 {
                     "bot_id": bot_id,
-                    "display_name": manifest.display_name,
-                    "description": manifest.description,
+                    "display_name": _localize_builtin_field(
+                        bot_id,
+                        "name",
+                        manifest.display_name,
+                        is_custom_bot=custom_meta is not None,
+                    ),
+                    "description": _localize_builtin_field(
+                        bot_id,
+                        "description",
+                        manifest.description,
+                        is_custom_bot=custom_meta is not None,
+                    ),
                     "version": manifest.version,
                     "maturity": manifest.maturity.value,
                     "is_custom": custom_meta is not None,
@@ -597,11 +643,21 @@ class ConsoleOrchestrator:
         for tid in sorted(builtin_manifests.keys()):
             if tid not in ordered_tpl_ids and tid != "local-companion":
                 ordered_tpl_ids.append(tid)
+
+        def _localize_tpl_field(tid: str, field: str, fallback_val: str) -> str:
+            key = f"console.builtin_bot.{tid}.{field}"
+            translated = t(key, lang=resolved_lang)
+            return fallback_val if translated == key else translated
+
         templates = [
             {
                 "template_id": tid,
-                "display_name": builtin_manifests[tid][0].display_name,
-                "description": builtin_manifests[tid][0].description,
+                "display_name": _localize_tpl_field(
+                    tid, "name", builtin_manifests[tid][0].display_name
+                ),
+                "description": _localize_tpl_field(
+                    tid, "description", builtin_manifests[tid][0].description
+                ),
                 "config_schema": _sanitize_schema_for_console(
                     tid, builtin_manifests[tid][0].config_schema
                 ),
@@ -614,7 +670,7 @@ class ConsoleOrchestrator:
             "voice_aliases": state["routing"].get("voice_aliases") or {},
             "bots": cards,
             "templates": templates,
-            "northbridge": self.get_northbridge_recipes_catalog(),
+            "northbridge": self.get_northbridge_recipes_catalog(lang=resolved_lang),
         }
 
     def _load_single_adapter(
@@ -625,6 +681,7 @@ class ConsoleOrchestrator:
         plugin_dir: Path,
         merged_cfg: Mapping[str, Any],
         is_custom: bool,
+        lang: str = "zh-CN",
     ) -> tuple[Any | None, AdapterManifest, str | None]:
         """统一实例化内置插件、传统模板自定义 Bot 或下一代北桥声明式配方引擎。"""
         if is_custom:
@@ -642,12 +699,18 @@ class ConsoleOrchestrator:
                         if val is None or (isinstance(val, str) and not val.strip()):
                             val = field.default
                         if val is None or (isinstance(val, str) and not val.strip()):
-                            missing_labels.append(field.label or field.key)
+                            loc_field = recipe._localize_field_dict(field, lang=lang)
+                            missing_labels.append(str(loc_field.get("label") or field.key))
                     if missing_labels:
+                        sep = ", " if normalize_lang(lang) == "en" else "、"
                         return (
                             None,
                             manifest,
-                            f"缺少必填配置项：{'、'.join(missing_labels)}，请补全后保存启用",
+                            t(
+                                "console.bot.missing_required_fields",
+                                lang=lang,
+                                fields=sep.join(missing_labels),
+                            ),
                         )
                 try:
                     instance = instantiate_northbridge_adapter(
@@ -701,7 +764,9 @@ class ConsoleOrchestrator:
         rec = load_res.loaded.get(bot_id)
         if rec is None:
             skip_reason = (
-                load_res.skipped[0].reason if load_res.skipped else "适配器初始化参数未就绪"
+                load_res.skipped[0].reason
+                if load_res.skipped
+                else t("console.bots.adapter_params_not_ready")
             )
             return None, manifest, str(skip_reason)
         return rec.proxy.adapter, rec.manifest, None
@@ -717,16 +782,16 @@ class ConsoleOrchestrator:
         enabled: bool = True,
         raw_config: Mapping[str, Any] | None = None,
         make_default: bool = False,
+        lang: str = "zh-CN",
     ) -> dict[str, Any]:
         """通过控制台基于下一代北桥配方或传统模板创建新的 Bot 实例并立即热生效。"""
+        resolved_lang = normalize_lang(lang, default="zh-CN")
         clean_id = bot_id.strip().lower()
         if not _CUSTOM_BOT_ID_RE.fullmatch(clean_id):
-            raise ValueError(
-                "自定义 Bot 标识仅支持小写字母、数字与连字符，长度 3..64 位（如 my-openclaw）"
-            )
+            raise ValueError(t("console.bot.invalid_custom_id", lang=resolved_lang))
         builtin = self.scan_builtin_manifests()
         if clean_id in builtin or clean_id in self._store.list_custom_bots():
-            raise ValueError(f"Bot 标识 {clean_id} 已存在，请更换其他名称")
+            raise ValueError(t("console.bot.id_exists", lang=resolved_lang, bot_id=clean_id))
 
         # 优先判定是否为下一代北桥声明式配方
         recipe_reg = get_default_recipe_registry()
@@ -741,12 +806,19 @@ class ConsoleOrchestrator:
         if resolved_recipe_id:
             recipe = recipe_reg.get(resolved_recipe_id)
             if recipe is None:
-                raise ValueError(f"未找到北桥声明式配方：{resolved_recipe_id}")
+                raise ValueError(
+                    t(
+                        "console.bot.recipe_not_found",
+                        lang=resolved_lang,
+                        recipe_id=resolved_recipe_id,
+                    )
+                )
+            cat_info = recipe.to_catalog_dict(lang=resolved_lang)
             self._store.register_custom_bot(
                 clean_id,
                 template_id=f"recipe:{recipe.id}",
-                display_name=display_name.strip() or recipe.name,
-                description=description.strip() or recipe.description,
+                display_name=display_name.strip() or str(cat_info["name"]),
+                description=description.strip() or str(cat_info["description"]),
                 recipe_id=recipe.id,
                 driver=recipe.driver,
             )
@@ -755,10 +827,17 @@ class ConsoleOrchestrator:
                 enabled=enabled,
                 raw_config=dict(raw_config or {}),
                 make_default=make_default,
+                lang=resolved_lang,
             )
 
         if clean_tpl not in builtin or clean_tpl == "local-companion":
-            raise ValueError(f"不支持的 Bot 模板类型：{template_id}")
+            raise ValueError(
+                t(
+                    "console.bot.unsupported_template",
+                    lang=resolved_lang,
+                    template_id=template_id,
+                )
+            )
 
         self._store.register_custom_bot(
             clean_id,
@@ -771,13 +850,16 @@ class ConsoleOrchestrator:
             enabled=enabled,
             raw_config=dict(raw_config or {}),
             make_default=make_default,
+            lang=resolved_lang,
         )
 
-    async def delete_custom_bot(self, bot_id: str) -> dict[str, Any]:
+    async def delete_custom_bot(self, bot_id: str, *, lang: str = "zh-CN") -> dict[str, Any]:
         """删除控制台新增的自定义 Bot（内置适配器受保护禁止删除）。"""
         clean_id = bot_id.strip()
         if clean_id not in self._store.list_custom_bots():
-            raise ValueError(f"仅允许删除在控制台新增的自定义 Bot，内置适配器 {clean_id} 不可删除")
+            raise ValueError(
+                t("console.bot.cannot_delete_builtin", lang=lang, bot_id=clean_id)
+            )
         await self.core.router.unload_adapter(clean_id)
         self._store.delete_custom_bot(clean_id)
         return {"ok": True, "bot_id": clean_id}
@@ -790,11 +872,13 @@ class ConsoleOrchestrator:
         raw_config: Mapping[str, Any],
         make_default: bool = False,
         clear_secrets: list[str] | None = None,
+        lang: str = "zh-CN",
     ) -> dict[str, Any]:
         """校验并持久化单个 Bot 配置，并执行单插件热加载或卸载。"""
+        resolved_lang = normalize_lang(lang, default="zh-CN")
         manifests = self.scan_all_manifests()
         if bot_id not in manifests:
-            raise KeyError(f"未找到适配器 {bot_id}")
+            raise KeyError(t("console.common.bot_not_found", lang=resolved_lang, bot_id=bot_id))
 
         manifest, plugin_dir = manifests[bot_id]
         if bot_id == "local-companion":
@@ -802,7 +886,11 @@ class ConsoleOrchestrator:
                 val = raw_config.get(forbidden)
                 if isinstance(val, str) and val.strip():
                     raise ValueError(
-                        f"出于安全隔离要求，本地伴侣套接字插件严禁传入 {forbidden} 凭据字段"
+                        t(
+                            "console.bot.local_companion_forbidden_field",
+                            lang=resolved_lang,
+                            field=forbidden,
+                        )
                     )
 
         write_only_paths = _extract_write_only_paths(manifest.config_schema)
@@ -863,6 +951,7 @@ class ConsoleOrchestrator:
                 plugin_dir=plugin_dir,
                 merged_cfg=merged_cfg,
                 is_custom=is_custom,
+                lang=resolved_lang,
             )
             if adapter_obj is not None:
                 self._bind_adapter_secret_persister(bot_id, adapter_obj)
@@ -890,7 +979,7 @@ class ConsoleOrchestrator:
             self.core.router.set_default_bot(bot_id)
             self._store.update_routing(default_bot_id=bot_id)
 
-        cards = self.list_bot_cards()["bots"]
+        cards = self.list_bot_cards(lang=resolved_lang)["bots"]
         updated_card = next((c for c in cards if c["bot_id"] == bot_id), None)
         return {
             "ok": reload_error is None,
@@ -899,12 +988,13 @@ class ConsoleOrchestrator:
             "error": reload_error,
         }
 
-    async def test_bot_connection(self, bot_id: str) -> dict[str, Any]:
-        """对指定 Bot 执行安全连通性自检并返回耗时与中文诊断详情。"""
+    async def test_bot_connection(self, bot_id: str, *, lang: str = "zh-CN") -> dict[str, Any]:
+        """对指定 Bot 执行安全连通性自检并返回耗时与本地化诊断详情。"""
+        resolved_lang = normalize_lang(lang, default="zh-CN")
         start = time.monotonic()
         manifests = self.scan_all_manifests()
         if bot_id not in manifests:
-            raise KeyError(f"未找到适配器 {bot_id}")
+            raise KeyError(t("console.common.bot_not_found", lang=resolved_lang, bot_id=bot_id))
 
         if bot_id == "local-companion":
             merged = self._store.build_merged_adapter_config(bot_id)
@@ -913,7 +1003,7 @@ class ConsoleOrchestrator:
                 or os.environ.get("BOTBOD_LOCAL_COMPANION_SOCKET_PATH")
                 or "/run/botbod-companion/companion.sock"
             )
-            ok, detail = await asyncio.to_thread(_probe_unix_socket, sock_path)
+            ok, detail = await asyncio.to_thread(_probe_unix_socket, sock_path, lang=resolved_lang)
             return {
                 "ok": ok,
                 "bot_id": bot_id,
@@ -927,7 +1017,7 @@ class ConsoleOrchestrator:
                 "ok": False,
                 "bot_id": bot_id,
                 "latency_ms": int((time.monotonic() - start) * 1000),
-                "detail": "适配器尚未启用或未完成有效配置，请先填写必填项并保存启用",
+                "detail": t("console.bot.test_not_loaded", lang=resolved_lang),
             }
 
         try:
@@ -936,11 +1026,19 @@ class ConsoleOrchestrator:
             ok = bool(status_obj and getattr(status_obj, "healthy", False))
             detail = str(
                 getattr(status_obj, "detail", "")
-                or ("连通性健康检查通过" if ok else "上游暂不可达")
+                or (
+                    t("console.bot.test_ok", lang=resolved_lang)
+                    if ok
+                    else t("console.bot.test_unreachable", lang=resolved_lang)
+                )
             )
         except Exception as exc:  # noqa: BLE001
             ok = False
-            detail = f"健康探测异常：{mask_secrets(str(exc))}"
+            detail = t(
+                "console.bot.test_error",
+                lang=resolved_lang,
+                error=mask_secrets(str(exc)),
+            )
 
         return {
             "ok": ok,
@@ -953,23 +1051,30 @@ class ConsoleOrchestrator:
         self,
         bot_id: str,
         *,
-        prompt: str = "你好！请用一句简短友好的中文向你的桌面硬件主人打个招呼。",
+        prompt: str | None = None,
         speak_on_device: bool = True,
         node_id: str | None = None,
         timeout_s: float = 12.0,
+        lang: str = "zh-CN",
     ) -> dict[str, Any]:
         """一键连接并让 Bot 回复打招呼，随后推送至硬件或浏览器发声完成 10 秒端到端闭环。"""
+        resolved_lang = normalize_lang(lang, default="zh-CN")
+        effective_prompt = (
+            prompt.strip()
+            if isinstance(prompt, str) and prompt.strip()
+            else t("console.common.default_greet_prompt", lang=resolved_lang)
+        )
         start = time.monotonic()
         manifests = self.scan_all_manifests()
         if bot_id not in manifests:
-            raise KeyError(f"未找到适配器 {bot_id}")
+            raise KeyError(t("console.common.bot_not_found", lang=resolved_lang, bot_id=bot_id))
         if bot_id not in self.core.router.loaded_plugins:
             return {
                 "ok": False,
                 "bot_id": bot_id,
                 "latency_ms": int((time.monotonic() - start) * 1000),
                 "reply_text": "",
-                "detail": "该 Bot 尚未启用或加载失败，请检查必填项并先保存启用",
+                "detail": t("console.bot.greet_not_loaded", lang=resolved_lang),
             }
 
         custom_meta = self._store.list_custom_bots().get(bot_id) or {}
@@ -988,10 +1093,10 @@ class ConsoleOrchestrator:
                     bot_id=bot_id,
                     session_id=sess_id,
                     modality=TurnModality.TEXT,
-                    text=prompt,
+                    text=effective_prompt,
                 )
             )
-            reply_text = "测试语音已写入双向 MCP 语音信箱，请让远端客户端读取并回复。"
+            reply_text = t("console.bot.greet_mcp_inbox_reply", lang=resolved_lang)
             tts_info: dict[str, Any] | None = None
             try:
                 online_devs = [d for d in self.list_devices_view() if d.get("online")]
@@ -1000,6 +1105,7 @@ class ConsoleOrchestrator:
                     text=reply_text,
                     target=target_mode,
                     node_id=node_id,
+                    lang=resolved_lang,
                 )
             except Exception:  # noqa: BLE001
                 tts_info = None
@@ -1008,7 +1114,7 @@ class ConsoleOrchestrator:
                 "bot_id": bot_id,
                 "latency_ms": int((time.monotonic() - start) * 1000),
                 "reply_text": reply_text,
-                "detail": "已写入双向 MCP 语音信箱并播报引导提示",
+                "detail": t("console.bot.greet_mcp_inbox_detail", lang=resolved_lang),
                 "tts": tts_info,
             }
 
@@ -1033,7 +1139,7 @@ class ConsoleOrchestrator:
                     bot_id=bot_id,
                     session_id=sess_id,
                     modality=TurnModality.TEXT,
-                    text=prompt,
+                    text=effective_prompt,
                 )
             )
             deadline = time.monotonic() + max(1.0, min(30.0, float(timeout_s)))
@@ -1058,7 +1164,10 @@ class ConsoleOrchestrator:
                         ).strip()
                     break
                 elif ev.event_type == "task_error":
-                    error_msg = str(ev.payload.get("message") or "智能体返回错误")
+                    error_msg = str(
+                        ev.payload.get("message")
+                        or t("console.bot.greet_agent_error_fallback", lang=resolved_lang)
+                    )
                     break
         except Exception as exc:  # noqa: BLE001
             error_msg = mask_secrets(str(exc))
@@ -1073,7 +1182,11 @@ class ConsoleOrchestrator:
                 "bot_id": bot_id,
                 "latency_ms": latency_ms,
                 "reply_text": "",
-                "detail": f"打招呼测试未通过：{mask_secrets(error_msg)}",
+                "detail": t(
+                    "console.bot.greet_failed",
+                    lang=resolved_lang,
+                    error=mask_secrets(error_msg),
+                ),
             }
         if not reply_text:
             return {
@@ -1081,10 +1194,7 @@ class ConsoleOrchestrator:
                 "bot_id": bot_id,
                 "latency_ms": latency_ms,
                 "reply_text": "",
-                "detail": (
-                    "已成功发送问候，但在限定时间内未收到回复"
-                    "（如为异步 IM 机器人请检查聊天软件）"
-                ),
+                "detail": t("console.bot.greet_timeout", lang=resolved_lang),
             }
 
         tts_info = None
@@ -1095,6 +1205,7 @@ class ConsoleOrchestrator:
                 text=reply_text[:240],
                 target=target_mode,
                 node_id=node_id,
+                lang=resolved_lang,
             )
         except Exception:  # noqa: BLE001
             tts_info = None
@@ -1104,7 +1215,7 @@ class ConsoleOrchestrator:
             "bot_id": bot_id,
             "latency_ms": latency_ms,
             "reply_text": reply_text,
-            "detail": f"智能体已回复（耗时 {latency_ms} ms）并完成语音播报验收",
+            "detail": t("console.bot.greet_ok", lang=resolved_lang, latency_ms=latency_ms),
             "tts": tts_info,
         }
 
@@ -1439,11 +1550,15 @@ class ConsoleOrchestrator:
         node_id: str | None = None,
         voice_id: str | None = None,
         volume_pct: int = 75,
+        lang: str = "zh-CN",
     ) -> dict[str, Any]:
         """执行一键语音试听：支持网页试听、直接推送至在线物理硬件发声或双端同步试听。"""
+        resolved_lang = normalize_lang(lang, default="zh-CN")
         clean_target = target.strip().lower()
         if clean_target not in {"browser", "device", "both"}:
-            raise ValueError(f"不支持的试听目标：{target}")
+            raise ValueError(
+                t("console.media.unsupported_target", lang=resolved_lang, target=target)
+            )
 
         eff_voice = (voice_id or "").strip() or None
         live_mode = "stub" if self.core.media.config.stub_enabled else "live"
@@ -1461,9 +1576,10 @@ class ConsoleOrchestrator:
                         "target": clean_target,
                         "byte_length": 0,
                         "mode": live_mode,
-                        "detail": (
-                            f"目标硬件 {chosen_node} 当前不在线或未注册，"
-                            "请先确认硬件已连上中枢"
+                        "detail": t(
+                            "console.media.device_offline",
+                            lang=resolved_lang,
+                            node_id=chosen_node,
                         ),
                     }
                 target_node_id = chosen_node
@@ -1474,10 +1590,7 @@ class ConsoleOrchestrator:
                         "target": clean_target,
                         "byte_length": 0,
                         "mode": live_mode,
-                        "detail": (
-                            "当前没有在线物理硬件，请先为设备配网连入中枢，"
-                            "或切至「网页试听」"
-                        ),
+                        "detail": t("console.media.no_online_device", lang=resolved_lang),
                     }
                 target_node_id = str(online_list[0]["node_id"])
 
@@ -1488,7 +1601,7 @@ class ConsoleOrchestrator:
                 urgency="normal",
                 volume_pct=max(0, min(100, int(volume_pct))),
                 voice_id=eff_voice,
-                user_request="控制台一键真机试听",
+                user_request="console_test_tts",
             )
             device_result = {
                 "delivered": bool(speak_res.get("delivered")),
@@ -1514,13 +1627,20 @@ class ConsoleOrchestrator:
 
         detail_parts: list[str] = []
         if clean_target in {"browser", "both"}:
-            detail_parts.append(f"网页合成成功（引擎：{engine_id}）")
+            detail_parts.append(
+                t("console.media.browser_ok", lang=resolved_lang, engine_id=engine_id)
+            )
         if device_result is not None:
             detail_parts.append(
-                f"已推送至在线硬件 {device_result['node_id']} 发声与字幕显示"
-                f"（音量 {device_result['applied_volume_pct']}%）"
+                t(
+                    "console.media.device_ok",
+                    lang=resolved_lang,
+                    node_id=device_result["node_id"],
+                    volume_pct=device_result["applied_volume_pct"],
+                )
             )
 
+        sep = t("console.media.separator", lang=resolved_lang)
         resp_payload: dict[str, Any] = {
             "ok": True,
             "target": clean_target,
@@ -1528,7 +1648,8 @@ class ConsoleOrchestrator:
             "mime_type": mime_type,
             "engine_id": engine_id,
             "mode": live_mode,
-            "detail": "；".join(detail_parts) or "语音合成试音通道正常",
+            "detail": sep.join(detail_parts)
+            or t("console.media.default_ok", lang=resolved_lang),
         }
         if device_result is not None:
             resp_payload["device_delivery"] = device_result
@@ -1740,9 +1861,13 @@ class ConsoleOrchestrator:
         board_id: str | None = None,
         device_id: str | None = None,
         default_bot_id: str | None = None,
+        lang: str = "zh-CN",
     ) -> dict[str, Any]:
         """为新硬件铸造受中枢核验的配网凭据（bbsdk_ / bbdt_），支持绑定真实设备 ID 与默认 Bot。"""
-        clean_name = device_name.strip() or "我的 BotBod 设备"
+        resolved_lang = normalize_lang(lang, default="zh-CN")
+        clean_name = (
+            device_name.strip() or t("console.common.default_device_name", lang=resolved_lang)
+        )
         if device_id and device_id.strip():
             resolved_device_id = device_id.strip()
         else:
@@ -1802,7 +1927,9 @@ class ConsoleOrchestrator:
             result["lan_url"] = endpoints["lan_url"]
             result["recommended_hub_url"] = "auto"
         else:
-            raise ValueError(f"不支持的硬件配网模式：{mode}")
+            raise ValueError(
+                t("console.device.unsupported_provision_mode", lang=resolved_lang, mode=mode)
+            )
 
         self._store.record_pending_device(
             device_id=resolved_device_id,
@@ -1836,6 +1963,11 @@ class ConsoleOrchestrator:
                     "camera_authorized": bool(dumped.get("camera_authorized", False)),
                     "battery_pct": dumped.get("battery_pct"),
                     "last_seen_ms": dumped.get("last_seen_at_ms"),
+                    "lang": (
+                        self.core.get_node_lang(nid)
+                        if hasattr(self.core, "get_node_lang")
+                        else "zh-CN"
+                    ),
                     "capabilities": dumped.get("capabilities") or {},
                 }
             )
@@ -1862,8 +1994,9 @@ class ConsoleOrchestrator:
             )
         return out
 
-    async def run_diagnostics(self) -> dict[str, Any]:
-        """执行 6 项一键全链路健康体检并返回面向普通用户的中文修复指引。"""
+    async def run_diagnostics(self, *, lang: str = "zh-CN") -> dict[str, Any]:
+        """执行 6 项一键全链路健康体检并返回面向普通用户的双语修复指引。"""
+        resolved_lang = normalize_lang(lang, default="zh-CN")
         checks: list[dict[str, Any]] = []
         state = self._store.get_state_copy()
         endpoints = self.build_network_endpoints()
@@ -1876,28 +2009,31 @@ class ConsoleOrchestrator:
         checks.append(
             {
                 "id": "secrets",
-                "title": "安全密钥与加密底座",
+                "title": t("console.diagnostics.secrets.title", lang=resolved_lang),
                 "status": "pass" if keys_ready else "fail",
-                "summary": "自主配网签名与物理服务鉴权密钥已就绪"
-                if keys_ready
-                else "缺少核心安全密钥，请启用自动自举或补充运行密钥",
+                "summary": (
+                    t("console.diagnostics.secrets.pass", lang=resolved_lang)
+                    if keys_ready
+                    else t("console.diagnostics.secrets.fail", lang=resolved_lang)
+                ),
                 "action_tab": "wizard",
             }
         )
 
         # 2. 网络与公网回调隧道检查
-        tunnel_view = self.get_tunnel_status()
+        tunnel_view = self.get_tunnel_status(lang=resolved_lang)
         net_mode = str(tunnel_view.get("mode") or state["network"].get("mode", "lan"))
         pub_url = str(tunnel_view.get("public_base_url") or "").strip()
         if net_mode == "lan":
             checks.append(
                 {
                     "id": "network",
-                    "title": "网络与公网回调通道",
+                    "title": t("console.diagnostics.network.title", lang=resolved_lang),
                     "status": "warn",
-                    "summary": (
-                        f"当前为仅局域网模式（{endpoints['local_base_url']}），"
-                        "需要回调的云端 Bot 需开启公网隧道"
+                    "summary": t(
+                        "console.diagnostics.network.lan",
+                        lang=resolved_lang,
+                        local_base_url=endpoints["local_base_url"],
                     ),
                     "action_tab": "wizard",
                 }
@@ -1906,11 +2042,11 @@ class ConsoleOrchestrator:
             checks.append(
                 {
                     "id": "network",
-                    "title": "网络与公网回调通道",
+                    "title": t("console.diagnostics.network.title", lang=resolved_lang),
                     "status": "fail",
                     "summary": (
                         tunnel_view.get("last_error")
-                        or "临时公网隧道当前未运行，请重新开启或切换为固定域名隧道"
+                        or t("console.diagnostics.network.quick_stopped", lang=resolved_lang)
                     ),
                     "action_tab": "wizard",
                 }
@@ -1919,9 +2055,13 @@ class ConsoleOrchestrator:
             checks.append(
                 {
                     "id": "network",
-                    "title": "网络与公网回调通道",
+                    "title": t("console.diagnostics.network.title", lang=resolved_lang),
                     "status": "pass",
-                    "summary": f"已配置 HTTPS 公网入口：{pub_url}",
+                    "summary": t(
+                        "console.diagnostics.network.https_ok",
+                        lang=resolved_lang,
+                        public_url=pub_url,
+                    ),
                     "action_tab": "wizard",
                 }
             )
@@ -1929,9 +2069,9 @@ class ConsoleOrchestrator:
             checks.append(
                 {
                     "id": "network",
-                    "title": "网络与公网回调通道",
+                    "title": t("console.diagnostics.network.title", lang=resolved_lang),
                     "status": "fail",
-                    "summary": "已选择公网隧道模式，但尚未填写有效的 https:// 公网域名",
+                    "summary": t("console.diagnostics.network.missing_https", lang=resolved_lang),
                     "action_tab": "wizard",
                 }
             )
@@ -1945,9 +2085,9 @@ class ConsoleOrchestrator:
             checks.append(
                 {
                     "id": "media",
-                    "title": "语音识别与合成能力",
+                    "title": t("console.diagnostics.media.title", lang=resolved_lang),
                     "status": "pass",
-                    "summary": "内置离线演示语音模式运行正常，可在「语音引擎」随时切换开源语音引擎",
+                    "summary": t("console.diagnostics.media.stub_ok", lang=resolved_lang),
                     "action_tab": "voice",
                 }
             )
@@ -1963,45 +2103,85 @@ class ConsoleOrchestrator:
                 "grok-voice",
             }
             if stt_eng == "faster-whisper" and not caps.get("faster_whisper_installed"):
-                media_warns.append("未安装 faster-whisper")
+                media_warns.append(
+                    t("console.diagnostics.media.warn_faster_whisper", lang=resolved_lang)
+                )
             elif stt_eng in cloud_direct and not media_view.get("stt_api_key_configured"):
-                media_warns.append(f"云端 STT（{stt_eng}）尚未填写 API 密钥")
+                media_warns.append(
+                    t(
+                        "console.diagnostics.media.warn_cloud_stt_key",
+                        lang=resolved_lang,
+                        engine=stt_eng,
+                    )
+                )
             elif stt_eng in {"openai-compatible", "openai-stt"} and not media_view.get(
                 "stt_api_base"
             ):
-                media_warns.append("STT 兼容接口地址未填写")
+                media_warns.append(
+                    t("console.diagnostics.media.warn_stt_base", lang=resolved_lang)
+                )
             elif stt_eng == "http-legacy" and not media_view.get("stt_url"):
-                media_warns.append("自定义 STT 地址（stt_url）未填写")
+                media_warns.append(
+                    t("console.diagnostics.media.warn_stt_url", lang=resolved_lang)
+                )
 
             if tts_eng == "edge-tts":
                 if not caps.get("edge_tts_installed"):
-                    media_warns.append("未安装 edge-tts")
+                    media_warns.append(
+                        t("console.diagnostics.media.warn_edge_tts", lang=resolved_lang)
+                    )
                 if not caps.get("ffmpeg_available"):
-                    media_warns.append("未检测到 ffmpeg 转码工具")
+                    media_warns.append(
+                        t("console.diagnostics.media.warn_ffmpeg", lang=resolved_lang)
+                    )
             elif tts_eng in {"system-local", "local-tts", "macos-say"} and not caps.get(
                 "system_tts_available"
             ):
-                media_warns.append("未检测到本机离线 TTS（piper / say / espeak-ng）")
+                media_warns.append(
+                    t("console.diagnostics.media.warn_system_tts", lang=resolved_lang)
+                )
             elif tts_eng == "piper" and not media_view.get("piper_model_path"):
-                media_warns.append("未填写 Piper 本地 ONNX 模型路径")
+                media_warns.append(
+                    t("console.diagnostics.media.warn_piper_model", lang=resolved_lang)
+                )
             elif tts_eng in cloud_direct and not media_view.get("tts_api_key_configured"):
-                media_warns.append(f"云端 TTS（{tts_eng}）尚未填写 API 密钥")
+                media_warns.append(
+                    t(
+                        "console.diagnostics.media.warn_cloud_tts_key",
+                        lang=resolved_lang,
+                        engine=tts_eng,
+                    )
+                )
             elif tts_eng in {"openai-compatible", "openai-tts"} and not media_view.get(
                 "tts_api_base"
             ):
-                media_warns.append("TTS 兼容接口地址未填写")
+                media_warns.append(
+                    t("console.diagnostics.media.warn_tts_base", lang=resolved_lang)
+                )
             elif tts_eng == "http-legacy" and not media_view.get("tts_url"):
-                media_warns.append("自定义 TTS 地址（tts_url）未填写")
+                media_warns.append(
+                    t("console.diagnostics.media.warn_tts_url", lang=resolved_lang)
+                )
 
+            warn_sep = t("console.media.separator", lang=resolved_lang)
             checks.append(
                 {
                     "id": "media",
-                    "title": "语音识别与合成能力",
+                    "title": t("console.diagnostics.media.title", lang=resolved_lang),
                     "status": "pass" if not media_warns else "warn",
                     "summary": (
-                        f"语音引擎就绪（STT: {stt_eng} · TTS: {tts_eng}）"
+                        t(
+                            "console.diagnostics.media.ready",
+                            lang=resolved_lang,
+                            stt_engine=stt_eng,
+                            tts_engine=tts_eng,
+                        )
                         if not media_warns
-                        else f"语音引擎需完善：{'；'.join(media_warns)}"
+                        else t(
+                            "console.diagnostics.media.incomplete",
+                            lang=resolved_lang,
+                            warnings=warn_sep.join(media_warns),
+                        )
                     ),
                     "action_tab": "voice",
                 }
@@ -2012,14 +2192,21 @@ class ConsoleOrchestrator:
         checks.append(
             {
                 "id": "bots",
-                "title": "已连接云端智能体",
+                "title": t("console.diagnostics.bots.title", lang=resolved_lang),
                 "status": "pass" if loaded_count > 0 else "warn",
                 "summary": (
-                    f"当前已就绪 {loaded_count} 个智能体，"
-                    f"默认主力：{self.core.router.default_bot_id or '未指定'}"
-                )
-                if loaded_count > 0
-                else "尚未启用任何智能体，请前往“我的 Bot”卡片页完成至少一项绑定",
+                    t(
+                        "console.diagnostics.bots.ready",
+                        lang=resolved_lang,
+                        count=loaded_count,
+                        default_bot=(
+                            self.core.router.default_bot_id
+                            or t("console.diagnostics.bots.unset", lang=resolved_lang)
+                        ),
+                    )
+                    if loaded_count > 0
+                    else t("console.diagnostics.bots.empty", lang=resolved_lang)
+                ),
                 "action_tab": "bots",
             }
         )
@@ -2030,11 +2217,18 @@ class ConsoleOrchestrator:
         checks.append(
             {
                 "id": "devices",
-                "title": "物理硬件终端在线态",
+                "title": t("console.diagnostics.devices.title", lang=resolved_lang),
                 "status": "pass" if online_cnt > 0 else "warn",
-                "summary": f"共登记 {len(devices)} 台设备，当前 {online_cnt} 台在线"
-                if devices
-                else "尚未绑定任何硬件设备，可在“我的硬件”一键刷机或通过 BBP-Lite 直连轻量终端",
+                "summary": (
+                    t(
+                        "console.diagnostics.devices.summary",
+                        lang=resolved_lang,
+                        total=len(devices),
+                        online=online_cnt,
+                    )
+                    if devices
+                    else t("console.diagnostics.devices.empty", lang=resolved_lang)
+                ),
                 "action_tab": "devices",
             }
         )
@@ -2044,17 +2238,29 @@ class ConsoleOrchestrator:
             verify_res = self.core.ledger.verify()
             ledger_ok = bool(verify_res.ok)
             ledger_summary = (
-                f"防篡改审计哈希链校验通过（共核验 {verify_res.row_count} 条记录）"
+                t(
+                    "console.diagnostics.audit.pass",
+                    lang=resolved_lang,
+                    count=verify_res.row_count,
+                )
                 if ledger_ok
-                else f"审计账本校验发现异常：{verify_res.reason}"
+                else t(
+                    "console.diagnostics.audit.fail",
+                    lang=resolved_lang,
+                    reason=verify_res.reason,
+                )
             )
         except Exception as exc:  # noqa: BLE001
             ledger_ok = False
-            ledger_summary = f"审计账本校验失败：{mask_secrets(str(exc))}"
+            ledger_summary = t(
+                "console.diagnostics.audit.error",
+                lang=resolved_lang,
+                error=mask_secrets(str(exc)),
+            )
         checks.append(
             {
                 "id": "audit",
-                "title": "防篡改审计账本完整性",
+                "title": t("console.diagnostics.audit.title", lang=resolved_lang),
                 "status": "pass" if ledger_ok else "fail",
                 "summary": ledger_summary,
                 "action_tab": "security",

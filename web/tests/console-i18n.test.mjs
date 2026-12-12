@@ -75,19 +75,25 @@ test("console.html 与 console-app.js 引用的全部静态翻译键均存在于
   }
 });
 
-test("浏览器语言自动识别默认回落简体中文，并支持存储持久化与异常容错", () => {
+test("浏览器语言自动识别默认回落英文国际兜底，并支持旧键平滑迁移、共享持久化与异常容错", () => {
   const store = new Map();
   const storage = {
     getItem: (k) => store.get(k) ?? null,
     setItem: (k, v) => store.set(k, String(v)),
   };
 
-  assert.equal(STORAGE_KEY, "botbod-console-language");
+  assert.equal(STORAGE_KEY, "botbod.ui.lang");
   assert.equal(initLanguage({ storage, languages: ["zh-TW", "en"] }), "zh-CN");
   assert.equal(initLanguage({ storage, languages: ["en-US", "zh-CN"] }), "en");
   assert.equal(initLanguage({ storage, languages: ["ja-JP"] }), "ja");
-  assert.equal(initLanguage({ storage, languages: ["fr-FR"] }), "zh-CN");
-  assert.equal(initLanguage({ storage, languages: [] }), "zh-CN");
+  assert.equal(initLanguage({ storage, languages: ["fr-FR"] }), "en");
+  assert.equal(initLanguage({ storage, languages: [] }), "en");
+
+  // 首次读取兼容旧存储键 botbod-console-language 并自动迁移至 botbod.ui.lang
+  store.set("botbod-console-language", "zh-CN");
+  assert.equal(initLanguage({ storage, languages: ["en-US"] }), "zh-CN");
+  assert.equal(store.get(STORAGE_KEY), "zh-CN");
+  store.clear();
 
   setLanguage("en", { storage });
   assert.equal(store.get(STORAGE_KEY), "en");
@@ -98,13 +104,17 @@ test("浏览器语言自动识别默认回落简体中文，并支持存储持�
   setLanguage("ja", { storage });
   assert.equal(tr("top.devicesOnline", { online: 2, total: 3 }), "オンライン実機 2/3");
 
+  // URL ?lang= 参数优先覆盖存储偏好
+  assert.equal(initLanguage({ storage, languages: ["ja-JP"], search: "?lang=zh_CN" }), "zh-CN");
+
   // 非法语言忽略，损坏存储不抛异常
+  setLanguage("ja", { storage });
   assert.equal(setLanguage("de-DE", { storage }), "ja");
   const broken = {
     getItem() { throw new Error("denied"); },
     setItem() { throw new Error("denied"); },
   };
-  assert.equal(initLanguage({ storage: broken, languages: [] }), "zh-CN");
+  assert.equal(initLanguage({ storage: broken, languages: [] }), "en");
   assert.equal(setLanguage("zh-CN", { storage: broken }), "zh-CN");
 });
 

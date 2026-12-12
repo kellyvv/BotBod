@@ -45,10 +45,12 @@ WARDROBE_DEVICE_TARGETED_TOOLS: frozenset[str] = frozenset({WARDROBE_TOOL_NAME})
 WARDROBE_OPTIONAL_NODE_TOOLS: frozenset[str] = frozenset({WARDROBE_TOOL_NAME})
 
 WARDROBE_INPUT_SCHEMA: dict[str, Any] = {
-    "title": "botbod_set_wardrobe 入参契约",
+    "title": "botbod_set_wardrobe Input Contract",
     "description": (
-        "无线切换物理终端 60 FPS 全身一体化服装、按描述后台 AI 定制全新造型、"
-        "控制程序化氛围粒子或自动穿搭开关（需 physical:ui 作用域，严禁夹带远程开麦参数）。"
+        "Wirelessly switch 60 FPS full-body avatar outfits on a physical BotBod device, "
+        "commission a custom AI outfit from a text prompt, control procedural ambient effects, "
+        "or toggle auto-wardrobe rules (requires physical:ui scope; "
+        "remote microphone parameters forbidden)."
     ),
     "type": "object",
     "properties": {
@@ -56,14 +58,16 @@ WARDROBE_INPUT_SCHEMA: dict[str, Any] = {
             "type": "string",
             "minLength": 1,
             "maxLength": 128,
-            "description": "可选：目标物理设备编号；缺省自动选择当前在线设备。",
+            "description": (
+                "Optional target physical device ID; defaults to the active online device."
+            ),
         },
         "outfit_id": {
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9_-]{0,47}$",
             "description": (
-                "可选：全身套装编号（如 default / french_mime / raincoat / pajamas "
-                "或用户已入库的 AI 定制套装编号）。"
+                "Optional full-body outfit ID (e.g. default / french_mime / raincoat / pajamas "
+                "or a saved custom AI outfit ID)."
             ),
         },
         "custom_prompt": {
@@ -71,30 +75,38 @@ WARDROBE_INPUT_SCHEMA: dict[str, Any] = {
             "minLength": 2,
             "maxLength": 120,
             "description": (
-                "可选：衣橱中尚无该造型时，提交中英文服装描述由 AI 工坊后台现做并无线推送。"
+                "Optional outfit description to generate and wirelessly push a new AI outfit "
+                "when the requested look is not yet in the wardrobe."
             ),
         },
         "effect": {
             "type": "string",
             "enum": sorted(WARDROBE_EFFECT_IDS),
-            "description": "可选：极简纯程序化氛围粒子（none/snow/rain/sparkles/sakura/bubbles）。",
+            "description": (
+                "Optional procedural ambient effect (none/snow/rain/sparkles/sakura/bubbles)."
+            ),
         },
         "auto_enabled": {
             "type": "boolean",
-            "description": "可选：开启或关闭每日/昼夜/天气自动换装调度总开关。",
+            "description": (
+                "Optional master switch for daily, day/night, and weather auto-wardrobe rules."
+            ),
         },
         "clear_all": {
             "type": "boolean",
-            "description": "设为 true 时无损切回原版软绒白造型并关闭氛围粒子。",
+            "description": (
+                "When true, restores the default classic plush outfit and disables ambient effects."
+            ),
         },
     },
     "additionalProperties": False,
 }
 
 WARDROBE_OUTPUT_SCHEMA: dict[str, Any] = {
-    "title": "botbod_set_wardrobe 出参契约",
+    "title": "botbod_set_wardrobe Output Contract",
     "description": (
-        "返回实际生效或已派发的全身衣橱状态、动作模式、定制任务号及防篡改审计账本哈希。"
+        "Returns the applied or dispatched wardrobe state, action mode, custom job ID, "
+        "and tamper-evident audit ledger hash."
     ),
     "type": "object",
     "required": ["applied", "mode", "node_id", "wardrobe", "summary", "audit_entry_hash"],
@@ -135,15 +147,16 @@ WARDROBE_OUTPUT_SCHEMA: dict[str, Any] = {
 
 WARDROBE_MCP_TOOL_SPEC: dict[str, Any] = {
     "name": WARDROBE_TOOL_NAME,
-    "title": "物理终端全身一体化 60 FPS 衣橱",
+    "title": "Physical Device 60 FPS Full-Body Wardrobe",
     "description": (
-        "无线推送 60 FPS 全身一体化服装（附魔法星光变身转场与硬件双槽叠化）、"
-        "发起 AI 后台定制无限新衣或调节微雪/细雨/星光氛围粒子（需 physical:ui 作用域）。"
+        "Wirelessly push 60 FPS full-body avatar outfits with hardware dual-slot crossfade, "
+        "launch background AI custom outfit generation, or adjust ambient effects "
+        "(requires physical:ui scope)."
     ),
     "inputSchema": WARDROBE_INPUT_SCHEMA,
     "outputSchema": WARDROBE_OUTPUT_SCHEMA,
     "annotations": {
-        "title": "全身一体化 60 FPS 衣橱",
+        "title": "60 FPS Full-Body Wardrobe",
         "readOnlyHint": False,
         "destructiveHint": False,
         "idempotentHint": False,

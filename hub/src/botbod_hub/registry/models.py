@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from botbod_hub.i18n import normalize_lang
 from botbod_hub.registry.errors import (
     RegistryErrorCode,
     RegistryValidationError,
@@ -1416,6 +1417,16 @@ class DeviceRegistrationInput(BaseModel):
                 field="capabilities",
                 node_id=node_id,
             )
+        raw_reported_lang = (
+            body.get("lang")
+            or body.get("locale")
+            or raw_meta.get("lang")
+            or raw_meta.get("locale")
+            or raw_caps.get("lang")
+            or raw_caps.get("locale")
+        )
+        if isinstance(raw_reported_lang, str) and raw_reported_lang.strip():
+            extra_metadata["lang"] = normalize_lang(raw_reported_lang)
         for req_cap in ("buttons", "sensors", "camera", "offline_queue"):
             if not isinstance(raw_caps.get(req_cap), bool):
                 raise RegistryValidationError(

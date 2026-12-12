@@ -7,6 +7,8 @@ on:
       - "firmware/**"
       - "companion/**"
       - "web/**"
+      - "console-ui/**"
+      - "console-dist/**"
       - "deploy/**"
       - ".github/workflows/firmware-web.yml"
   push:
@@ -15,6 +17,8 @@ on:
       - "firmware/**"
       - "companion/**"
       - "web/**"
+      - "console-ui/**"
+      - "console-dist/**"
       - "deploy/**"
       - ".github/workflows/firmware-web.yml"
 
@@ -69,6 +73,9 @@ jobs:
           if [ -f "web/test_make_manifest.py" ]; then
             python -m pytest web/test_make_manifest.py -v
           fi
+          if [ -f "web/test_build_avatar_gallery.py" ]; then
+            python -m pytest web/test_build_avatar_gallery.py -v
+          fi
           if [ -d "deploy/tests" ] && find deploy/tests \( -name "test_*.py" -o -name "*_test.py" \) | grep -q .; then
             python -m pytest deploy/tests -v
           fi
@@ -107,3 +114,41 @@ jobs:
             exit 0
           fi
           find web/tests -type f -name "*.test.mjs" -print0 | xargs -0 node --test
+
+  console-ui-build-sync:
+    name: React 主控制台类型检查与 console-dist 产物同步门控（Node 22）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: 安装 Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "console-ui/package-lock.json"
+
+      - name: 安装主控制台依赖并执行类型检查与生产构建
+        working-directory: console-ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: 校验 console-dist 已同步最新生产产物
+        run: |
+          if ! git diff --quiet -- console-dist; then
+            echo "[失败] console-dist/ 与 console-ui/src/ 不同步，请重新运行 cd console-ui && npm run build 后提交" >&2
+            git status --short -- console-dist
+            exit 1
+          fi
+          if [ -n "$(git ls-files --others --exclude-standard -- console-dist)" ]; then
+            echo "[失败] console-dist/ 存在未跟踪的全新构建产物，请一并提交同步" >&2
+            git status --short -- console-dist
+            exit 1
+          fi

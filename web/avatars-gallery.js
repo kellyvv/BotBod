@@ -1,8 +1,17 @@
 // BotBod 466x466 60 FPS 角色画廊与 Web Serial 受 NVS 保护热刷控制器
 // 严格遵循纯文本安全节点构建、先过清单门控再启用烧录按钮的双重防护机制。
 
+import {
+  AVATAR_LOCALE_META,
+  STRINGS as GALLERY_STRINGS,
+  getAvatarLocaleMeta,
+  initLanguage as initGalleryLanguage,
+  pickText,
+  setLanguage as setGalleryLanguage,
+  translateGallery,
+} from "./avatars-i18n.js";
 import { installFlasherHooks } from "./flasher-hooks.js";
-import { message, setLanguage } from "./i18n.js";
+import { message, setLanguage as setFlasherLanguage } from "./i18n.js";
 import { validateManifest } from "./manifest-validator.js";
 
 export const DEFAULT_CATALOG_PATH = "firmware/botbod-waveshare-s3-175c/avatars/catalog.json";
@@ -12,117 +21,8 @@ export const FULL_INSTALL_MODE = "full";
 const FLASH_THROUGHPUT_MIB_PER_SEC = 0.148;
 const HOOKS_INSTALLED_FLAG = Symbol.for("botbod.avatarGallery.flasherHooksInstalled");
 
-export const GALLERY_TEXT = {
-  "zh-CN": {
-    pageTitle: "BotBod 60 FPS 角色画廊 · 一键热刷换装",
-    brandTitle: "BotBod 60 FPS 角色画廊",
-    brandSub: "微雪 ESP32-S3-Touch-AMOLED-1.75C 圆屏媒体流一键热刷",
-    navFlasher: "完整固件刷机台",
-    navConsole: "统一控制台",
-    heroKicker: "466×466 AMOLED · 原生 60 FPS · BC1 块级差分流",
-    heroTitle: "点一下，免重编为你的 BotBod 热刷全新 60 FPS 灵魂",
-    heroDesc: "全部角色均已通过纯黑居中归一化、分层柔体骨骼与三段式无缝衔接渲染、MMU 零拷贝热点前置及固件同源 C11 全帧零误差校验。支持直接通过浏览器 Web Serial 仅热刷 0xC20000 媒体分区。",
-    filterAll: "全部角色",
-    filterClassic7: "经典七重奏",
-    filterBotbod: "BotBod 原创",
-    searchPlaceholder: "搜索角色名或标签…",
-    modeMedia: "极速热刷形象（推荐）",
-    modeFull: "首次完整安装（固件+形象）",
-    hintMedia: "极速热刷模式：仅向 0xC20000 媒体分区写入所选 .bbdv 文件（微雪 1.75C 在 921600 波特率下实测约 35~100 秒，依角色包体大小而定；浏览器若以较低波特率握手耗时会更长），绝不擦除已烧录固件、Wi-Fi 与 NVS 配对配置。",
-    hintFull: "首次完整安装模式：按五分片真实偏移烧录引导、分区表、OTA、固件与所选角色媒体包，严格跳过 NVS [0x11000, 0x1D000) 保护区间。",
-    btnPreview: "7 态预览",
-    btnFlashMedia: "热刷此角色",
-    btnFlashFull: "完整烧录此角色",
-    btnChecking: "安全校验中…",
-    btnBlocked: "清单校验未通过",
-    stagePreviewLabel: "查看 7 态三段式预览：",
-    unsupported: "请使用桌面端 Chrome 或 Edge（支持 Web Serial）",
-    notAllowed: "Web Serial 需在 https 或 localhost 安全上下文运行",
-    verifiedBadge: "C11 全帧 0 误差",
-    mmuLabel: "MMU 零拷贝",
-    framesUnit: "帧",
-    estPrefix: "热刷约 ",
-    estSuffix: " 秒",
-    fullEstPrefix: "完整安装约 ",
-    fullEstSuffix: " 秒",
-    fullEstFwPrefix: "含 ",
-    fullEstFwSuffix: " MiB 固件",
-    fullEstFallback: "含完整固件五分片",
-    emptySearch: "没有匹配该筛选条件的角色，请清空关键词重试。",
-    loadFailed: "无法加载角色目录，请确认通过本地或静态 HTTP 服务访问（勿用 file:// 直接打开）：",
-    manifestBlocked: "清单安全校验已拦截以下角色（对应按钮已锁定禁用）：",
-    flashErasing: "正在擦除闪存，请勿拔出 USB 线…",
-    flashConnected: "已连接开发板，正在烧录：",
-    flashDone: "烧录完成！若板卡未自动重启，请轻按复位或重插 USB，开机即享 60 FPS 新形象。",
-    modalClose: "关闭预览",
-    modalSheetTitle: "7 态三段式 60 FPS 实拍连拍（起势 / 循环 / 收势）",
-    metricSize: "媒体流体积",
-    metricPeak: "单帧峰值",
-    metricMmu: "MMU 热点命中",
-    metricVerify: "C11 逐帧核验",
-    metricOffset: "目标分区偏移",
-    metricSha: "SHA-256 校验",
-    cliHeading: "也支持命令行纯热刷换装（连接 USB 后单条命令直刷，无需压测等待）",
-    footerNote: "提示：请先关闭其他占用串口的终端工具再点击热刷；所有清单均须先通过 NVS 区间 [0x11000, 0x1D000) 预检门控后方可解锁烧录。",
-  },
-  en: {
-    pageTitle: "BotBod 60 FPS Avatar Gallery · Instant Hot-Flash",
-    brandTitle: "BotBod 60 FPS Avatar Gallery",
-    brandSub: "One-click BBDV01 hot-flash for Waveshare ESP32-S3-Touch-AMOLED-1.75C",
-    navFlasher: "Full Web Flasher",
-    navConsole: "BotBod Console",
-    heroKicker: "466×466 AMOLED · Native 60 FPS · BC1 Block Delta Stream",
-    heroTitle: "One-click 60 FPS avatar hot-swap for your BotBod",
-    heroDesc: "Every character is normalized on pitch-black AMOLED canvas, rendered with 3-stage seamless loops, MMU hot-intro placement, and bit-exact C11 host decoder verification. Hot-flash only the 0xC20000 media partition straight from Chrome or Edge.",
-    filterAll: "All Avatars",
-    filterClassic7: "Classic 7 Set",
-    filterBotbod: "BotBod Originals",
-    searchPlaceholder: "Search avatar or tag…",
-    modeMedia: "Hot-Flash Avatar Only",
-    modeFull: "Full Install (FW + Avatar)",
-    hintMedia: "Hot-flash mode writes only the selected .bbdv stream to 0xC20000 (~35–100 s measured at 921600 baud depending on pack size; lower browser baud rates take longer). Existing firmware, Wi-Fi and NVS pairing stay untouched.",
-    hintFull: "Full install mode writes all 5 partition-offset images (bootloader, partition table, OTA, app, and avatar) while strictly protecting NVS [0x11000, 0x1D000).",
-    btnPreview: "7-State Sheet",
-    btnFlashMedia: "Hot-Flash Avatar",
-    btnFlashFull: "Install Full Pack",
-    btnChecking: "Verifying…",
-    btnBlocked: "Manifest Blocked",
-    stagePreviewLabel: "Inspect 7-state preview for ",
-    unsupported: "Use desktop Chrome or Edge for Web Serial",
-    notAllowed: "Web Serial requires https or localhost",
-    verifiedBadge: "C11 0-Error Verified",
-    mmuLabel: "MMU Zero-Copy",
-    framesUnit: "frames",
-    estPrefix: "~",
-    estSuffix: "s hot-flash",
-    fullEstPrefix: "~",
-    fullEstSuffix: "s full",
-    fullEstFwPrefix: "incl. ",
-    fullEstFwSuffix: " MiB FW",
-    fullEstFallback: "full 5-part install",
-    emptySearch: "No avatars match your filter.",
-    loadFailed: "Could not load avatar catalog. Serve web/ over http://localhost instead of file:// — ",
-    manifestBlocked: "Manifest safety check blocked flashing for: ",
-    flashErasing: "Erasing flash, keep USB connected…",
-    flashConnected: "Connected to board, flashing: ",
-    flashDone: "Flash finished! Reboot or replug USB if needed to enjoy your new 60 FPS avatar.",
-    modalClose: "Close",
-    modalSheetTitle: "7-State Three-Stage 60 FPS Contact Sheet (Intro / Loop / Outro)",
-    metricSize: "Stream Size",
-    metricPeak: "Peak Frame",
-    metricMmu: "MMU Hot Frames",
-    metricVerify: "C11 Verification",
-    metricOffset: "Partition Offset",
-    metricSha: "SHA-256",
-    cliHeading: "Prefer terminal hot-flash over USB? Flash directly without running benchmarks:",
-    footerNote: "Close any serial monitor before clicking flash. Every manifest must pass strict NVS [0x11000, 0x1D000) pre-validation before its flash button unlocks.",
-  },
-};
-
-export function pickText(lang, key) {
-  const dict = GALLERY_TEXT[lang] ?? GALLERY_TEXT["zh-CN"];
-  return dict[key] ?? GALLERY_TEXT["zh-CN"][key] ?? key;
-}
+export const GALLERY_TEXT = GALLERY_STRINGS;
+export { pickText };
 
 export function filterAvatars(avatars, { series = "all", query = "" } = {}) {
   if (!Array.isArray(avatars)) return [];
@@ -133,14 +33,29 @@ export function filterAvatars(avatars, { series = "all", query = "" } = {}) {
       return false;
     }
     if (!q) return true;
+    const builtin = Object.hasOwn(AVATAR_LOCALE_META, item.pack_id)
+      ? AVATAR_LOCALE_META[item.pack_id]
+      : null;
     const haystack = [
       item.pack_id,
       item.name_zh,
       item.name_en,
+      item.name_ja,
       item.tagline_zh,
       item.tagline_en,
+      item.tagline_ja,
       ...(Array.isArray(item.tags_zh) ? item.tags_zh : []),
       ...(Array.isArray(item.tags_en) ? item.tags_en : []),
+      ...(Array.isArray(item.tags_ja) ? item.tags_ja : []),
+      builtin?.["zh-CN"]?.name,
+      builtin?.en?.name,
+      builtin?.ja?.name,
+      builtin?.["zh-CN"]?.tagline,
+      builtin?.en?.tagline,
+      builtin?.ja?.tagline,
+      ...(builtin?.["zh-CN"]?.tags ?? []),
+      ...(builtin?.en?.tags ?? []),
+      ...(builtin?.ja?.tags ?? []),
     ]
       .filter(Boolean)
       .join(" ")
@@ -282,6 +197,33 @@ function createInstallButton(
   return installer;
 }
 
+function readWindowStorage(win) {
+  try {
+    return win?.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function readWindowLanguages(win) {
+  try {
+    const nav = win?.navigator;
+    if (!nav) return [];
+    if (Array.isArray(nav.languages) && nav.languages.length > 0) return nav.languages;
+    return nav.language ? [nav.language] : [];
+  } catch {
+    return [];
+  }
+}
+
+function readWindowSearch(win) {
+  try {
+    return win?.location?.search ?? "";
+  } catch {
+    return "";
+  }
+}
+
 export async function bootAvatarGallery({
   doc = globalThis.document,
   win = globalThis.window,
@@ -291,25 +233,14 @@ export async function bootAvatarGallery({
 } = {}) {
   if (!doc) return null;
 
-  let lang = "zh-CN";
-  let hasSavedLang = false;
-  try {
-    const saved = win?.localStorage?.getItem("botbod-avatar-gallery-lang");
-    if (saved === "zh-CN" || saved === "en") {
-      lang = saved;
-      hasSavedLang = true;
-    }
-  } catch {
-    // 忽略被策略禁用的存储访问
-  }
-  if (!hasSavedLang) {
-    const browserLang = String(win?.navigator?.languages?.[0] ?? win?.navigator?.language ?? "").trim();
-    if (browserLang && !/^zh\b/i.test(browserLang)) {
-      lang = "en";
-    }
-  }
+  const storage = readWindowStorage(win);
+  let lang = initGalleryLanguage({
+    storage,
+    search: readWindowSearch(win),
+    languages: readWindowLanguages(win),
+  });
   // 同步运行期共享国际化词表语言，保证 manifest-validator 与 flasher-hooks 报错语言一致
-  setLanguage(lang);
+  setFlasherLanguage(lang);
 
   let series = "all";
   let query = "";
@@ -319,6 +250,8 @@ export async function bootAvatarGallery({
   let modalAvatar = null;
   let lastTriggerEl = null;
   let validationEpoch = 0;
+  let lastBlockedItems = [];
+  let lastLoadError = "";
   const manifestState = new Map();
 
   const byId = (id) => doc.getElementById(id);
@@ -334,6 +267,23 @@ export async function bootAvatarGallery({
     statusEl.textContent = text;
     statusEl.className = kind ? `status-banner ${kind}` : "status-banner";
     statusEl.hidden = !text;
+  };
+
+  const renderBlockedBanner = () => {
+    if (lastLoadError) {
+      setStatus(`${pickText(lang, "loadFailed")}${lastLoadError}`, "error");
+      return;
+    }
+    if (!lastBlockedItems.length) {
+      setStatus("");
+      return;
+    }
+    const sep = pickText(lang, "listSeparator");
+    const fallbackReason = pickText(lang, "manifestInvalidFallback");
+    const summary = lastBlockedItems
+      .map(({ avatar, error }) => `${getAvatarLocaleMeta(avatar, lang).name} (${error || fallbackReason})`)
+      .join(sep);
+    setStatus(`${pickText(lang, "manifestBlocked")}${summary}`, "error");
   };
 
   const getManifestStatus = (avatar, targetMode) => {
@@ -357,8 +307,8 @@ export async function bootAvatarGallery({
       },
       onWrite: () => {
         if (activeAvatar) {
-          const name = lang === "en" ? activeAvatar.name_en : activeAvatar.name_zh;
-          setStatus(`${pickText(lang, "flashConnected")}${name} (${activeAvatar.bbdv_file})`, "");
+          const meta = getAvatarLocaleMeta(activeAvatar, lang);
+          setStatus(`${pickText(lang, "flashConnected")}${meta.name} (${activeAvatar.bbdv_file})`, "");
         }
       },
       onInstalled: () => {
@@ -374,10 +324,10 @@ export async function bootAvatarGallery({
   }
 
   const updateStaticLabels = () => {
-    setLanguage(lang);
-    if (doc.documentElement) doc.documentElement.lang = lang;
-    doc.title = pickText(lang, "pageTitle");
-    const pairs = [
+    setFlasherLanguage(lang);
+    translateGallery(doc);
+    // 同时兼容无 data-i18n 属性的最小测试 mock DOM
+    const idPairs = [
       ["brand-title", "brandTitle"],
       ["brand-sub", "brandSub"],
       ["nav-flasher", "navFlasher"],
@@ -393,7 +343,7 @@ export async function bootAvatarGallery({
       ["cli-heading", "cliHeading"],
       ["footer-note", "footerNote"],
     ];
-    for (const [id, key] of pairs) {
+    for (const [id, key] of idPairs) {
       const node = byId(id);
       if (node) node.textContent = pickText(lang, key);
     }
@@ -401,9 +351,6 @@ export async function bootAvatarGallery({
     if (hintEl) {
       hintEl.textContent = pickText(lang, mode === FULL_INSTALL_MODE ? "hintFull" : "hintMedia");
       hintEl.className = mode === FULL_INSTALL_MODE ? "mode-hint warn" : "mode-hint";
-    }
-    for (const btn of doc.querySelectorAll("[data-gallery-lang]")) {
-      btn.setAttribute("aria-pressed", String(btn.dataset.galleryLang === lang));
     }
     for (const btn of doc.querySelectorAll("[data-series]")) {
       btn.setAttribute("aria-pressed", String(btn.dataset.series === series));
@@ -415,10 +362,11 @@ export async function bootAvatarGallery({
 
   const updateCliSnippet = (avatar) => {
     if (!cliCodeEl || !avatar) return;
-    const bbdvPath = `var/${avatar.bbdv_file}`;
+    const dir = "web/firmware/botbod-waveshare-s3-175c";
+    const bbdvPath = `${dir}/${avatar.bbdv_file}`;
     cliCodeEl.textContent = mode === FULL_INSTALL_MODE
-      ? `.venv/bin/python var/flash_and_bench.py --flash --media ${bbdvPath} --baud 921600 --no-bench`
-      : `.venv/bin/python var/flash_and_bench.py --media-only --media ${bbdvPath} --baud 921600 --no-bench`;
+      ? `python -m esptool --chip esp32s3 -b 921600 write-flash 0x0 ${dir}/bootloader.bin 0x10000 ${dir}/partition-table.bin 0x1D000 ${dir}/ota_data_initial.bin 0x20000 ${dir}/botbod-esp32.bin 0xC20000 ${bbdvPath}`
+      : `python -m esptool --chip esp32s3 -b 921600 write-flash 0xC20000 ${bbdvPath}`;
   };
 
   const resolveButtonProps = (avatar) => {
@@ -464,16 +412,14 @@ export async function bootAvatarGallery({
     modalAvatar = avatar;
     updateCliSnippet(avatar);
 
+    const meta = getAvatarLocaleMeta(avatar, lang);
+    const modalHeading = meta.subname ? `${meta.name} · ${meta.subname}` : meta.name;
+
     const panel = el(doc, "div", "modal-panel");
     const top = el(doc, "div", "modal-top");
     const titleBox = el(doc, "div");
-    const title = el(
-      doc,
-      "h2",
-      "modal-title",
-      lang === "en" ? `${avatar.name_en} (${avatar.name_zh})` : `${avatar.name_zh} · ${avatar.name_en}`,
-    );
-    const sub = el(doc, "p", "card-tagline", lang === "en" ? avatar.tagline_en : avatar.tagline_zh);
+    const title = el(doc, "h2", "modal-title", modalHeading);
+    const sub = el(doc, "p", "card-tagline", meta.tagline);
     titleBox.append(title, sub);
 
     const closeBtn = el(doc, "button", "btn", pickText(lang, "modalClose"));
@@ -503,7 +449,7 @@ export async function bootAvatarGallery({
     if (avatar.sheet) {
       const img = doc.createElement("img");
       img.src = `${boardPrefix}${avatar.sheet}`;
-      img.alt = `${avatar.name_zh} 7-state preview sheet`;
+      img.alt = pickText(lang, "modalSheetAlt", { name: meta.name });
       sheetWrap.append(img);
     }
 
@@ -537,20 +483,20 @@ export async function bootAvatarGallery({
     }
 
     const cards = filtered.map((avatar) => {
+      const meta = getAvatarLocaleMeta(avatar, lang);
       const card = el(doc, "article", "avatar-card");
       card.style.setProperty("--card-accent", avatar.accent || "#5b8ff9");
 
       const stage = el(doc, "button", "avatar-stage");
       stage.type = "button";
-      const displayName = lang === "en" ? avatar.name_en : avatar.name_zh;
-      stage.setAttribute("aria-label", `${pickText(lang, "stagePreviewLabel")}${displayName}`);
+      stage.setAttribute("aria-label", `${pickText(lang, "stagePreviewLabel")}${meta.name}`);
       stage.addEventListener("click", () => openModal(avatar, stage));
       const bezel = el(doc, "div", "amoled-bezel");
       const screen = el(doc, "div", "amoled-screen");
       if (avatar.thumb) {
         const img = doc.createElement("img");
         img.src = `${boardPrefix}${avatar.thumb}`;
-        img.alt = displayName;
+        img.alt = meta.name;
         img.loading = "lazy";
         screen.append(img);
       }
@@ -564,14 +510,13 @@ export async function bootAvatarGallery({
       const body = el(doc, "div", "card-body");
       const head = el(doc, "div", "card-head");
       head.append(
-        el(doc, "h3", "card-title", displayName),
-        el(doc, "span", "card-subname", lang === "en" ? avatar.name_zh : avatar.name_en),
+        el(doc, "h3", "card-title", meta.name),
+        el(doc, "span", "card-subname", meta.subname),
       );
-      const tagline = el(doc, "p", "card-tagline", lang === "en" ? avatar.tagline_en : avatar.tagline_zh);
+      const tagline = el(doc, "p", "card-tagline", meta.tagline);
 
       const tagRow = el(doc, "div", "tag-row");
-      const tags = lang === "en" ? avatar.tags_en : avatar.tags_zh;
-      for (const tag of tags || []) {
+      for (const tag of meta.tags || []) {
         tagRow.append(el(doc, "span", "tag", tag));
       }
 
@@ -621,34 +566,42 @@ export async function bootAvatarGallery({
     });
     if (epoch !== validationEpoch) return;
 
-    const blockedNames = [];
+    const blocked = [];
     for (const avatar of catalog.avatars) {
       const { url } = getManifestStatus(avatar, targetMode);
       const st = results.get(url) ?? manifestState.get(url);
       if (!st || !st.ok) {
-        const label = lang === "en" ? avatar.name_en : avatar.name_zh;
-        blockedNames.push(`${label} (${st?.error ?? "invalid"})`);
+        blocked.push({ avatar, error: st?.error || "" });
       }
     }
-
-    if (blockedNames.length) {
-      setStatus(`${pickText(lang, "manifestBlocked")}${blockedNames.join("；")}`, "error");
-    } else {
-      setStatus("");
-    }
+    lastBlockedItems = blocked;
+    renderBlockedBanner();
     renderGrid();
     if (modalAvatar) openModal(modalAvatar);
   };
 
+  const applyLanguageChoice = (nextLang) => {
+    lang = setGalleryLanguage(nextLang, {
+      storage,
+      history: win?.history,
+      location: win?.location,
+    });
+    setFlasherLanguage(lang);
+    updateStaticLabels();
+    renderBlockedBanner();
+    renderGrid();
+    if (modalAvatar) openModal(modalAvatar);
+  };
+
+  for (const selectEl of doc.querySelectorAll("[data-lang-select]")) {
+    selectEl.addEventListener("change", () => {
+      applyLanguageChoice(selectEl.value);
+    });
+  }
+
   for (const btn of doc.querySelectorAll("[data-gallery-lang]")) {
     btn.addEventListener("click", () => {
-      lang = btn.dataset.galleryLang;
-      try {
-        win?.localStorage?.setItem("botbod-avatar-gallery-lang", lang);
-      } catch {}
-      updateStaticLabels();
-      renderGrid();
-      if (modalAvatar) openModal(modalAvatar);
+      applyLanguageChoice(btn.dataset.galleryLang);
     });
   }
 
@@ -692,13 +645,16 @@ export async function bootAvatarGallery({
       throw new Error(`HTTP ${res?.status ?? "ERR"}`);
     }
     catalog = await res.json();
+    lastLoadError = "";
     await refreshModeValidation(mode);
   } catch (err) {
-    setStatus(`${pickText(lang, "loadFailed")}${err.message}`, "error");
+    lastLoadError = err.message;
+    renderBlockedBanner();
   }
 
   return {
     getCatalog: () => catalog,
+    getLanguage: () => lang,
     getMode: () => mode,
     getManifestStatus: (avatar, targetMode = mode) => getManifestStatus(avatar, targetMode).state,
     refreshModeValidation,

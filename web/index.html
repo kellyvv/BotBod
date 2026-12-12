@@ -313,7 +313,11 @@
 
     const statuses = new Map();
     const redraws = [];
-    initLanguage({ storage, languages: navigator.languages ?? [navigator.language] });
+    initLanguage({
+      storage,
+      languages: navigator.languages ?? [navigator.language],
+      search: window.location?.search ?? "",
+    });
     const redraw = () => {
       translatePage(document);
       for (const [el, [text]] of statuses) el.textContent = render(text);
@@ -321,7 +325,11 @@
     };
     for (const langBtn of document.querySelectorAll("[data-lang]")) {
       langBtn.addEventListener("click", () => {
-        setLanguage(langBtn.dataset.lang, { storage });
+        setLanguage(langBtn.dataset.lang, {
+          storage,
+          history: window.history,
+          location: window.location,
+        });
         log.add("page", `language ${language()}`);
         redraw();
       });

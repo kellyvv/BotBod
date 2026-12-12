@@ -60,7 +60,10 @@ jobs:
       - name: 运行合规剥离扫描脚本
         run: python scripts/check_compliance.py
 
-      - name: 运行合规门控单元测试
+      - name: 运行全栈跨端多语言完整性门控
+        run: python scripts/check_i18n.py --strict-full --verbose
+
+      - name: 运行合规与多语言门控单元测试
         run: |
           if [ -d "scripts/tests" ] || [ -f "scripts/test_check_compliance.py" ]; then
             python -m pytest scripts/tests -v

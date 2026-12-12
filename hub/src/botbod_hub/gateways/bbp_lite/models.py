@@ -15,6 +15,7 @@ from jsonschema import Draft202012Validator
 
 from botbod_hub.core.emotion import VALID_EMOTIONS, VALID_GESTURES, VALID_PACES
 from botbod_hub.core.errors import sanitize_core_text
+from botbod_hub.i18n import t
 from botbod_hub.security.redaction import RedactingLogFilter
 
 logger = logging.getLogger(__name__)
@@ -230,10 +231,13 @@ def validate_utf8_byte_limits(msg_type: str, payload: Mapping[str, Any]) -> None
                         )
 
 
-def validate_bbp_envelope(raw_obj: Any) -> dict[str, Any]:
+def validate_bbp_envelope(raw_obj: Any, *, lang: str = "zh-CN") -> dict[str, Any]:
     """校验入站 JSON 对象是否符合 BBP-Lite/1.0 契约与运行时 UTF-8 字节预算。"""
     if not isinstance(raw_obj, dict):
-        raise BbpProtocolError("INVALID_ENVELOPE", "控制消息顶层必须为 JSON 对象")
+        raise BbpProtocolError(
+            "INVALID_ENVELOPE",
+            t("device.error.invalid_envelope_type", lang=lang),
+        )
 
     raw_type = raw_obj.get("type")
     validator = (
@@ -247,7 +251,12 @@ def validate_bbp_envelope(raw_obj: Any) -> dict[str, Any]:
         path_str = ".".join(str(part) for part in first.absolute_path) or "<root>"
         raise BbpProtocolError(
             "INVALID_ENVELOPE",
-            f"信封字段校验失败 ({path_str}): {first.message}",
+            t(
+                "device.error.invalid_envelope_field",
+                lang=lang,
+                path=path_str,
+                detail=first.message,
+            ),
         )
 
     msg_type = str(raw_obj["type"])

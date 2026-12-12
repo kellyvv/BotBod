@@ -380,6 +380,7 @@ def collect_ui_sources() -> list[tuple[str, Path]]:
     """按通配规则收集界面侧源文件，返回（来源标记，路径）列表。"""
     ui_sources = sorted(MAIN_DIR.glob("botbod_ui_*.c"))
     font_sources = sorted(MAIN_DIR.glob("botbod_font_*.c"))
+    i18n_source = MAIN_DIR / "botbod_i18n.c"
     wardrobe_source = MAIN_DIR / "botbod_wardrobe.c"
     core_source = CORE_DIR / "src" / "botbod_ui_core.c"
     sim_source = SIM_DIR / "sim_main.c"
@@ -391,6 +392,8 @@ def collect_ui_sources() -> list[tuple[str, Path]]:
         if not required.is_file():
             raise BuildError(f"缺少必需的源文件：{rel(required)}")
     tagged = [("main", p) for p in ui_sources] + [("main", p) for p in font_sources]
+    if i18n_source.is_file():
+        tagged.append(("main", i18n_source))
     if wardrobe_source.is_file():
         tagged.append(("main", wardrobe_source))
     return [*tagged, ("core", core_source), ("sim", sim_source)]

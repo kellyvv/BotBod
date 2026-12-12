@@ -221,6 +221,7 @@ void botbod_app_apply_setting_dnd(bool enabled);
 const char *botbod_app_get_lang(void);
 bool botbod_app_set_lang(const char *lang);
 bool botbod_app_apply_setting_lang(const char *lang);
+void botbod_net_report_lang(const char *bcp47_lang);
 uint32_t botbod_app_get_input_stack_min(void);
 void botbod_app_get_sound_probe_stats(float *out_rms, float *out_peak, float *out_floor);
 

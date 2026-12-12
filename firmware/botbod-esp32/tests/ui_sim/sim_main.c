@@ -19,6 +19,7 @@
 #include "board_hal.h"
 #include "botbod_app_shared.h"
 #include "botbod_core.h"
+#include "botbod_i18n.h"
 
 #include <ctype.h>
 #include <signal.h>
@@ -223,6 +224,7 @@ static void sim_install_crash_handlers(void) {
 
 static uint16_t *s_framebuf = NULL;
 static uint16_t *s_canvas_buf = NULL;
+static uint16_t *s_canvas_src_buf = NULL;
 static lv_display_t *s_disp = NULL;
 static lv_indev_t *s_indev = NULL;
 static unsigned s_flush_count = 0;
@@ -326,11 +328,18 @@ static unsigned s_restart_req_count = 0u;
 static int32_t s_last_compose_shift_y = 0;
 static uint32_t s_compose_shift_steps = 0u;
 static int32_t s_compose_shift_max_jump = 0;
+static uint16_t s_last_avatar_mini_scale_q8 = 256u;
+static int32_t s_last_avatar_mini_cy = 233;
+static uint32_t s_avatar_mini_steps = 0u;
 static uint8_t s_last_sub_opa = 255u;
+static int32_t s_last_sub_dy = 0;
 static bool s_sub_opa_saw_mid = false;
 static bool s_last_reply_chrome_vis = false;
 static uint8_t s_last_reply_audio_q8 = 0u;
 static uint8_t s_last_reply_chrome_opa = 255u;
+static uint8_t s_last_reply_page_idx = 0u;
+static uint8_t s_last_reply_page_cnt = 1u;
+static uint32_t s_last_theme_accent_hex = 0xF4C430u;
 static uint8_t s_last_voice_arc_opa = 0u;
 
 static const char *const k_node_id = "bb-175c-a1b2c3";
@@ -541,6 +550,10 @@ void botbod_net_request_wardrobe_auto(bool enabled) {
 
 void botbod_net_request_wardrobe_effect(const char *effect_slug) {
     sim_stub_trace("圆屏切换氛围粒子：%s", effect_slug ? effect_slug : "none");
+}
+
+void botbod_net_report_lang(const char *bcp47_lang) {
+    sim_stub_trace("圆屏向中枢同步语言：%s", bcp47_lang ? bcp47_lang : "");
 }
 
 void botbod_net_begin_voice_turn(void) {
@@ -1129,32 +1142,26 @@ void botbod_app_apply_setting_dnd(bool enabled) {
 }
 
 const char *botbod_app_get_lang(void) {
-    return s_lang_en ? "en" : "zh";
+    return botbod_i18n_get_code(botbod_i18n_get_lang());
 }
 
 bool botbod_app_set_lang(const char *lang) {
-    if (!lang) {
+    botbod_lang_t parsed = BOTBOD_LANG_ZH_CN;
+    if (!botbod_i18n_parse_code(lang, &parsed)) {
         return false;
     }
-    bool is_en;
-    if (strcmp(lang, "en") == 0) {
-        is_en = true;
-    } else if (strcmp(lang, "zh") == 0) {
-        is_en = false;
-    } else {
-        return false;
-    }
-    s_lang_en = is_en;
-    botbod_ui_set_lang_en(is_en);
+    s_lang_en = (parsed == BOTBOD_LANG_EN);
+    botbod_i18n_set_lang(parsed);
+    botbod_ui_set_lang_en(s_lang_en);
     return true;
 }
 
-/* 切换语言时必须同步界面核心状态机的双语开关，否则核心生成的提示文案语言会不一致 */
+/* 切换语言时必须同步界面核心状态机与可扩展多语言词典，确保全界面零残留 */
 bool botbod_app_apply_setting_lang(const char *lang) {
     if (!botbod_app_set_lang(lang)) {
         return false;
     }
-    botbod_net_nvs_set_str("bb_lang", s_lang_en ? "en" : "zh");
+    botbod_net_nvs_set_str("bb_lang", botbod_app_get_lang());
     botbod_ui_menu_sync_settings();
     return true;
 }
@@ -1544,7 +1551,7 @@ void botbod_disp_set_home_voice_arc(const void *argb8888,
 }
 
 void botbod_disp_set_theme_accent(uint32_t hex_rgb) {
-    (void)hex_rgb;
+    s_last_theme_accent_hex = hex_rgb & 0xFFFFFFu;
 }
 
 void botbod_disp_set_home_sub_mode(uint8_t mode) {
@@ -1556,6 +1563,10 @@ void botbod_disp_set_home_sub_opa(uint8_t opa) {
     if (opa > 0u && opa < 255u) {
         s_sub_opa_saw_mid = true;
     }
+}
+
+void botbod_disp_set_home_sub_dy(int32_t dy) {
+    s_last_sub_dy = dy;
 }
 
 void botbod_disp_set_home_compose_shift(int32_t shift_y) {
@@ -1570,6 +1581,14 @@ void botbod_disp_set_home_compose_shift(int32_t shift_y) {
     s_last_compose_shift_y = shift_y;
 }
 
+void botbod_disp_set_home_avatar_mini(uint16_t scale_q8, int32_t center_y) {
+    if (scale_q8 != s_last_avatar_mini_scale_q8 || center_y != s_last_avatar_mini_cy) {
+        s_avatar_mini_steps++;
+    }
+    s_last_avatar_mini_scale_q8 = scale_q8;
+    s_last_avatar_mini_cy = center_y;
+}
+
 void botbod_disp_set_home_reply_chrome(bool visible, uint8_t audio_lvl_q8) {
     s_last_reply_chrome_vis = visible;
     s_last_reply_audio_q8 = audio_lvl_q8;
@@ -1577,6 +1596,11 @@ void botbod_disp_set_home_reply_chrome(bool visible, uint8_t audio_lvl_q8) {
 
 void botbod_disp_set_home_reply_chrome_opa(uint8_t opa) {
     s_last_reply_chrome_opa = opa;
+}
+
+void botbod_disp_set_home_reply_pages(uint8_t page_idx, uint8_t page_count) {
+    s_last_reply_page_idx = page_idx;
+    s_last_reply_page_cnt = page_count;
 }
 
 /* ====================================================================== */
@@ -1851,7 +1875,7 @@ static void scene_none(void) {
 }
 
 static void scene_home_toast(void) {
-    botbod_ui_show_toast("扬声器已静音");
+    botbod_ui_show_toast(bb_tr(BB_STR_TOAST_SPEAKER_OFF));
 }
 
 /* 主页按住物理按键说话态（Muse Charm 风格）：全屏零文字 + 右上角贴弧磨砂声波与麦克风小圆胶囊 */
@@ -1861,12 +1885,27 @@ static void scene_home_ptt_listen(void) {
     s_audio_level = 0.72f;
 }
 
-/* 主页真实语音回复与对话字幕叠加：验证右上角贴弧声波（小喇叭）与底部字幕按需浮现且零缺字 */
+/* 主页真实语音回复与对话气泡叠加（22px 锐利大字 + 柔冷白气泡 + 底部微缩小精灵 + 顶部呼吸柔光晕） */
 static void scene_home_voice_sub(void) {
     s_mood_state = 3u;
     s_talking = false;
     s_audio_level = 0.65f;
-    botbod_app_show_subtitle("已检查生产数据库备份状态，服务运行正常，等待指令。");
+    botbod_app_show_subtitle(
+        s_lang_en
+            ? "Production database backup looks healthy and all services are running smoothly."
+            : "已检查生产数据库备份状态，服务运行正常，等待指令。");
+}
+
+/* 晴空蓝主题语音回复态（对标官方实拍图同款柔青极光辉光 + 柔冷白大字气泡 + 底部完整微缩小精灵） */
+static void scene_home_voice_sub_sky(void) {
+    botbod_ui_menu_debug_set_theme(2);
+    s_mood_state = 3u;
+    s_talking = false;
+    s_audio_level = 0.70f;
+    botbod_app_show_subtitle(
+        s_lang_en
+            ? "Partly cloudy turning sunny at 26°C today. No umbrella needed, have a lovely day!"
+            : "今天深圳多云转晴，气温二十六度，出门不用带伞，祝你一天顺利。");
 }
 
 /* 未连 Wi-Fi 且开启 SoftAP 配网：验证第 3 页状态卡完整清晰显示配网热点名与 192.168.4.1 */
@@ -1978,10 +2017,17 @@ static void scene_shortcuts_sky(void) {
 
 /* P2-2 主页下滑历史对话页（浅冰白超大圆角黑字气泡堆叠） */
 static void scene_past_chats(void) {
-    botbod_ui_menu_record_chat(true, "帮我看一下今天晚上的日程安排");
-    botbod_ui_menu_record_chat(false, "今晚 19:30 有项目评审会议，21:00 有代码发布检查。");
-    botbod_ui_menu_record_chat(true, "把 21:00 的检查提前十分钟提醒我");
-    botbod_ui_menu_record_chat(false, "已为你设置 20:50 提醒，届时会通过语音播报通知你。");
+    if (s_lang_en) {
+        botbod_ui_menu_record_chat(true, "What is on my schedule for tonight?");
+        botbod_ui_menu_record_chat(false, "Design review at 19:30, and release check at 21:00.");
+        botbod_ui_menu_record_chat(true, "Remind me ten minutes before the 21:00 check.");
+        botbod_ui_menu_record_chat(false, "Reminder set for 20:50. I will announce it by voice.");
+    } else {
+        botbod_ui_menu_record_chat(true, "帮我看一下今天晚上的日程安排");
+        botbod_ui_menu_record_chat(false, "今晚 19:30 有项目评审会议，21:00 有代码发布检查。");
+        botbod_ui_menu_record_chat(true, "把 21:00 的检查提前十分钟提醒我");
+        botbod_ui_menu_record_chat(false, "已为你设置 20:50 提醒，届时会通过语音播报通知你。");
+    }
     botbod_ui_menu_debug_open_view("chats");
 }
 
@@ -2000,13 +2046,27 @@ static void scene_home_voice_muted(void) {
     botbod_ui_menu_debug_open_view("voice_muted");
 }
 
-/* P1-1 满字长中英混排长回复卡：检验平切无衬线字距与防孤字防破词折行 */
+/* P1-1 长中英混排多页回复气泡（第 1 页）：验证 22px 自然语义分页、底部小精灵托底与顶部多页指示点 */
 static void scene_home_voice_long(void) {
     s_mood_state = 3u;
     s_talking = false;
-    s_audio_level = 0.52f;
+    s_audio_level = 0.58f;
     botbod_app_show_subtitle(
-        "ESP32-S3 QSPI 80 MHz 已完成 60 FPS 全链路验证，所有模块状态正常，可以继续下一步操作。");
+        s_lang_en
+            ? "ESP32-S3 QSPI 80 MHz passed full 60 FPS verification with zero tearing. Cloud hub is online and ready whenever you want to chat or swap outfits."
+            : "ESP32-S3 QSPI 80 MHz 已完成 60 FPS 全链路验证，所有模块状态正常。云端独立中枢已稳连上线，接下来你可以随时语音提问或一键换装。");
+}
+
+/* P1-1 长回复气泡自动/点击翻页后第 2 页预览：验证第 2 枚页码胶囊亮显与页间平滑过渡 */
+static void scene_home_voice_long_p2(void) {
+    botbod_ui_menu_debug_set_theme(2);
+    s_mood_state = 3u;
+    s_talking = false;
+    s_audio_level = 0.62f;
+    botbod_app_show_subtitle(
+        "ESP32-S3 QSPI 80 MHz 已完成 60 FPS 全链路验证，所有模块状态正常。云端独立中枢已稳连上线，接下来你可以随时语音提问或一键换装。");
+    sim_advance(460u);
+    sim_touch_tap(233, 170);
 }
 
 /* P2-5A 全主题色录音笔记卡（录制进行态） */
@@ -2139,12 +2199,18 @@ static void scene_approval_multi(void) {
     snprintf(item.interaction_id, sizeof(item.interaction_id),
              "e4b2c1d0-9f8a-4e7d-8c6b-5a4d3c2b1a0f");
     snprintf(item.nonce_token, sizeof(item.nonce_token), "ui-sim-nonce-multi");
-    snprintf(item.bot_id, sizeof(item.bot_id), "小椋");
+    snprintf(item.bot_id, sizeof(item.bot_id), "%s", s_lang_en ? "Starling" : "小椋");
     snprintf(item.action, sizeof(item.action), "device.network.reset");
     snprintf(item.risk_level, sizeof(item.risk_level), "medium");
-    snprintf(item.title, sizeof(item.title), "重置网络并清除配网凭证");
-    snprintf(item.summary, sizeof(item.summary),
-             "将清除已保存的无线网络与中枢访问令牌，设备将重新进入配网状态。请选择操作模式。");
+    if (s_lang_en) {
+        snprintf(item.title, sizeof(item.title), "Reset network & clear pairing");
+        snprintf(item.summary, sizeof(item.summary),
+                 "Saved Wi-Fi and Hub tokens will be cleared and the device will re-enter setup mode.");
+    } else {
+        snprintf(item.title, sizeof(item.title), "重置网络并清除配网凭证");
+        snprintf(item.summary, sizeof(item.summary),
+                 "将清除已保存的无线网络与中枢访问令牌，设备将重新进入配网状态。请选择操作模式。");
+    }
     item.ttl_seconds = 60;
     item.deadline_ms = s_now_ms + 60000ULL;
     item.option_count = 3;
@@ -2287,28 +2353,48 @@ static void scene_interactive_audit(void) {
 
     s_compose_shift_steps = 0u;
     s_compose_shift_max_jump = 0;
+    s_avatar_mini_steps = 0u;
     s_sub_opa_saw_mid = false;
     s_mood_state = 3u;
     s_audio_level = 0.65f;
-    botbod_app_show_subtitle("硬件直出浅冰白回复卡与顶栏微光测试。");
-    sim_advance(460u);
+    botbod_app_show_subtitle(
+        "硬件直出柔冷白 22px 大字回复气泡与顶部呼吸柔光晕测试，同时验证长句语义均衡分页与轻点翻页。接下来这条回复会自动均衡拆成两页，方便顺畅阅读，点击气泡即可丝滑翻页。");
+    sim_advance(520u);
     if (s_last_compose_shift_y != 0 || s_compose_shift_steps != 0u) {
-        sim_fatal("回复卡弹字期间精灵发生非预期移动（shift=%d, steps=%u）",
+        sim_fatal("回复卡弹字期间精灵构图偏移非零（shift=%d, steps=%u）",
                   (int)s_last_compose_shift_y, (unsigned)s_compose_shift_steps);
     }
+    if (s_last_avatar_mini_scale_q8 != 113u || s_last_avatar_mini_cy != 358 || s_avatar_mini_steps < 4u) {
+        sim_fatal("回复态底部微缩小精灵未平滑缓动落位（scale=%u, cy=%d, steps=%u）",
+                  (unsigned)s_last_avatar_mini_scale_q8, (int)s_last_avatar_mini_cy,
+                  (unsigned)s_avatar_mini_steps);
+    }
     if (!s_last_reply_chrome_vis || s_last_reply_audio_q8 == 0u || s_last_reply_chrome_opa != 255u) {
-        sim_fatal("回复态未同步顶部微光律动（vis=%d, audio=%u, copa=%u）",
+        sim_fatal("回复态未同步顶部呼吸柔光晕律动（vis=%d, audio=%u, copa=%u）",
                   s_last_reply_chrome_vis ? 1 : 0,
                   (unsigned)s_last_reply_audio_q8, (unsigned)s_last_reply_chrome_opa);
     }
-    if (!s_sub_opa_saw_mid || s_last_sub_opa != 255u) {
-        sim_fatal("回复卡淡入存在硬跳或未完全显示（mid_opa=%d, opa=%u）",
-                  s_sub_opa_saw_mid ? 1 : 0, (unsigned)s_last_sub_opa);
+    if (!s_sub_opa_saw_mid || s_last_sub_opa != 255u || s_last_sub_dy != 0) {
+        sim_fatal("回复卡淡入上浮存在硬跳或未完全落位（mid_opa=%d, opa=%u, dy=%d）",
+                  s_sub_opa_saw_mid ? 1 : 0, (unsigned)s_last_sub_opa, (int)s_last_sub_dy);
+    }
+    if (s_last_reply_page_cnt < 2u || s_last_reply_page_idx != 0u) {
+        sim_fatal("长回复未正确触发语义均衡分页（idx=%u, cnt=%u）",
+                  (unsigned)s_last_reply_page_idx, (unsigned)s_last_reply_page_cnt);
+    }
+    /* 轻点回复卡应柔切翻至第 2 页且底部微缩精灵稳居原位不抖动 */
+    sim_touch_tap(233, 170);
+    sim_advance(400u);
+    if (s_last_reply_page_idx != 1u || s_last_sub_opa != 255u || s_last_avatar_mini_scale_q8 != 113u) {
+        sim_fatal("轻点长回复气泡未能柔切翻至第 2 页（idx=%u, opa=%u, scale=%u）",
+                  (unsigned)s_last_reply_page_idx, (unsigned)s_last_sub_opa,
+                  (unsigned)s_last_avatar_mini_scale_q8);
     }
 
-    /* 4B. 回复卡展示期间再次启动语音监听 -> 须双向错峰（回复卡退清前声波不得叠字撞车）且精灵全程零位移 */
+    /* 4B. 回复卡展示期间再次启动语音监听 -> 须双向错峰（回复卡退清前声波不得叠字撞车）且小精灵丝滑放大归位 */
     s_compose_shift_steps = 0u;
     s_compose_shift_max_jump = 0;
+    s_avatar_mini_steps = 0u;
     s_sub_opa_saw_mid = false;
     s_talking = true;
     s_mood_state = 1u;
@@ -2322,10 +2408,12 @@ static void scene_interactive_audit(void) {
     if (arc_collided) {
         sim_fatal("回复卡退场期间声波双胶囊提前抢显产生叠字穿帮");
     }
-    if (s_last_compose_shift_y != 0 || s_compose_shift_steps != 0u || s_last_sub_opa != 0u || s_last_reply_chrome_vis) {
-        sim_fatal("语音启听未平滑收起回复卡或精灵发生偏移（shift=%d, steps=%u, opa=%u, chrome=%d）",
-                  (int)s_last_compose_shift_y, (unsigned)s_compose_shift_steps,
-                  (unsigned)s_last_sub_opa, s_last_reply_chrome_vis ? 1 : 0);
+    if (s_last_compose_shift_y != 0 || s_compose_shift_steps != 0u || s_last_sub_opa != 0u ||
+        s_last_reply_chrome_vis || s_last_avatar_mini_scale_q8 != 256u || s_last_avatar_mini_cy != 233) {
+        sim_fatal("语音启听未平滑收起回复卡或小精灵未放大归位（shift=%d, opa=%u, chrome=%d, scale=%u, cy=%d）",
+                  (int)s_last_compose_shift_y, (unsigned)s_last_sub_opa,
+                  s_last_reply_chrome_vis ? 1 : 0,
+                  (unsigned)s_last_avatar_mini_scale_q8, (int)s_last_avatar_mini_cy);
     }
     if (!s_sub_opa_saw_mid) {
         sim_fatal("回复卡收起淡出过程存在单帧硬跳（mid_opa=%d）", s_sub_opa_saw_mid ? 1 : 0);
@@ -2501,37 +2589,55 @@ static const sim_scene_t k_scenes[] = {
     {"home_ptt_listen", "主页按住说话弧形声波", false, false, scene_home_ptt_listen, 600u},
     {"home_voice_muted", "主页静默点阵与静音斜杠麦声波", false, false, scene_home_voice_muted, 600u},
     {"home_thinking", "主页思考态无框纯白短词", false, false, scene_home_thinking, 600u},
-    {"home_voice_sub", "主页浅冰白回复卡与顶部微光", false, false, scene_home_voice_sub, 600u},
-    {"home_voice_long", "主页满字长中英混排回复卡", false, false, scene_home_voice_long, 600u},
+    {"home_thinking_en", "主页思考态无框纯白短词（英文）", true, false, scene_home_thinking, 600u},
+    {"home_voice_sub", "主页22px柔冷白回复气泡与底部微缩小精灵（琥珀金）", false, false, scene_home_voice_sub, 600u},
+    {"home_voice_sub_en", "主页22px柔冷白回复气泡与底部微缩小精灵（英文）", true, false, scene_home_voice_sub, 600u},
+    {"home_voice_sub_sky", "主页22px柔冷白回复气泡与底部微缩小精灵（晴空蓝）", false, false, scene_home_voice_sub_sky, 600u},
+    {"home_voice_long", "主页长回复语义分页第1页与多页圆点", false, false, scene_home_voice_long, 600u},
+    {"home_voice_long_en", "主页长回复语义分页第1页与多页圆点（英文）", true, false, scene_home_voice_long, 600u},
+    {"home_voice_long_p2", "主页长回复轻点翻页第2页与多页圆点", false, false, scene_home_voice_long_p2, 420u},
     {"shortcuts", "主页上滑快捷控制面板（琥珀金）", false, false, scene_shortcuts, 400u},
+    {"shortcuts_en", "主页上滑快捷控制面板（英文）", true, false, scene_shortcuts, 400u},
     {"shortcuts_sky", "主页上滑快捷控制面板（晴空蓝）", false, false, scene_shortcuts_sky, 400u},
     {"past_chats", "主页下滑历史对话气泡页", false, false, scene_past_chats, 400u},
+    {"past_chats_en", "主页下滑历史对话气泡页（英文）", true, false, scene_past_chats, 400u},
     {"zh_long_chat", "高频中文长对话与 UTF-8 截断清洗回归", false, false, scene_zh_long_chat, 400u},
     {"zh_complex_bots", "复杂超长中文智能体名与截断清洗回归", false, false, scene_zh_complex_bots, 400u},
     {"voice_notes", "全主题色录音笔记卡", false, false, scene_voice_notes, 400u},
+    {"voice_notes_en", "全主题色录音笔记卡（英文）", true, false, scene_voice_notes, 400u},
     {"slide_reboot", "电源重启滑动确认条", false, false, scene_slide_reboot, 400u},
+    {"slide_reboot_en", "电源重启滑动确认条（英文）", true, false, scene_slide_reboot, 400u},
     {"slide_reset", "重置设备滑动确认条", false, false, scene_slide_reset, 400u},
+    {"slide_reset_en", "重置设备滑动确认条（英文）", true, false, scene_slide_reset, 400u},
     {"settings", "设置一级主目录", false, false, scene_settings, SIM_SETTLE_MS},
     {"settings_en", "设置一级主目录（英文）", true, false, scene_settings, SIM_SETTLE_MS},
     {"settings_conn", "二级纯黑子页：连接", false, false, scene_settings_conn, 500u},
+    {"settings_conn_en", "二级纯黑子页：连接（英文）", true, false, scene_settings_conn, 500u},
     {"settings_display", "二级纯黑子页：显示与声音", false, false, scene_settings_display, 500u},
+    {"settings_display_en", "二级纯黑子页：显示与声音（英文）", true, false, scene_settings_display, 500u},
     {"settings_low_slider", "二级显示页 0%~10% 低值滑块", false, false, scene_settings_low_slider, 500u},
     {"settings_mid", "二级显示页五档熄屏大球", false, false, scene_settings_mid, SIM_SETTLE_MS},
     {"settings_end", "二级个性化页（琥珀金曲面色轮）", false, false, scene_settings_end, SIM_SETTLE_MS},
     {"settings_personal", "二级个性化页（紫罗兰全联动）", false, false, scene_settings_personal, 500u},
+    {"settings_personal_en", "二级个性化页（英文紫罗兰全联动）", true, false, scene_settings_personal, 500u},
     {"settings_device", "二级纯黑子页：设备与实心重置标", false, false, scene_settings_device, 500u},
+    {"settings_device_en", "二级纯黑子页：设备与实心重置标（英文）", true, false, scene_settings_device, 500u},
     {"settings_wardrobe", "三级纯黑子页：全身衣橱、AI定制进度与自动穿搭", false, false, scene_settings_wardrobe, 500u},
+    {"settings_wardrobe_en", "三级纯黑子页：全身衣橱、AI定制进度与自动穿搭（英文）", true, false, scene_settings_wardrobe, 500u},
     {"wardrobe_transform_weave", "魔法星光变身：双螺旋流光编织与进度弧(64%)", false, false, scene_wardrobe_transform_weave, 420u},
     {"wardrobe_transform_burst", "魔法星光变身：星芒绽放与法式默剧装亮相", false, false, scene_wardrobe_transform_burst, 240u},
     {"wardrobe_raincoat_rain", "全身实穿：亮黄连帽小雨衣 + 细雨粒子", false, false, scene_wardrobe_raincoat_rain, 420u},
     {"wardrobe_pajamas_stars", "全身实穿：雾蓝星空连体睡衣 + 星光粒子", false, false, scene_wardrobe_pajamas_stars, 420u},
     {"bots", "智能体与设备页顶部", false, false, scene_bots, SIM_SETTLE_MS},
+    {"bots_en", "智能体与设备页顶部（英文）", true, false, scene_bots, SIM_SETTLE_MS},
     {"bots_end", "智能体与设备页滚动到底部", false, false, scene_bots_end, SIM_SETTLE_MS},
     {"bots_16", "满 16 个智能体滚动到底部", false, false, scene_bots_16, 600u},
     {"bots_softap", "智能体与设备页 SoftAP 配网卡片", false, false, scene_bots_softap, 400u},
+    {"bots_softap_en", "智能体与设备页 SoftAP 配网卡片（英文）", true, false, scene_bots_softap, 400u},
     {"approval", "高危审批浮层", false, false, scene_approval, SIM_SETTLE_MS},
     {"approval_en", "高危审批浮层（英文）", true, false, scene_approval, SIM_SETTLE_MS},
     {"approval_multi", "多选项审批浮层", false, false, scene_approval_multi, SIM_SETTLE_MS},
+    {"approval_multi_en", "多选项审批浮层（英文）", true, false, scene_approval_multi, SIM_SETTLE_MS},
     {"approval_4opt", "四选项高危审批浮层", false, false, scene_approval_4opt, SIM_SETTLE_MS},
     {"trial_80mhz", "80 MHz 试运行确认弹窗", false, true, scene_none, SIM_SETTLE_MS},
     {"trial_80mhz_en", "80 MHz 试运行确认弹窗（英文）", true, true, scene_none, SIM_SETTLE_MS},
@@ -2680,10 +2786,11 @@ static void sim_report_missing_glyphs(void) {
     fprintf(stderr, "；首次出现在文本“%s”里。请重新生成字库或更换文案\n", s_missing_sample);
 }
 
-/* 读入形象画布：原始 RGB565，小端，每像素两字节，共 466x466 像素 */
+/* 读入形象画布：原始 RGB565，小端，每像素两字节，共 466x466 像素；同时留存原图副本供微缩托底仿真 */
 static void sim_load_canvas(const char *path) {
     s_canvas_buf = heap_caps_aligned_calloc(16u, 1u, SIM_FRAME_BYTES, MALLOC_CAP_SPIRAM);
-    if (!s_canvas_buf) {
+    s_canvas_src_buf = heap_caps_aligned_calloc(16u, 1u, SIM_FRAME_BYTES, MALLOC_CAP_SPIRAM);
+    if (!s_canvas_buf || !s_canvas_src_buf) {
         sim_fatal("分配 %zu 字节形象画布失败", SIM_FRAME_BYTES);
     }
     if (!path) {
@@ -2703,6 +2810,7 @@ static void sim_load_canvas(const char *path) {
                     (uint16_t)((r5 << 11) | (g6 << 5) | b5);
             }
         }
+        memcpy(s_canvas_src_buf, s_canvas_buf, SIM_FRAME_BYTES);
         return;
     }
     FILE *fp = fopen(path, "rb");
@@ -2729,7 +2837,172 @@ static void sim_load_canvas(const char *path) {
     for (size_t i = 0; i < SIM_FRAME_PIXELS; ++i) {
         s_canvas_buf[i] = (uint16_t)((uint16_t)raw[i * 2u] | ((uint16_t)raw[i * 2u + 1u] << 8));
     }
+    memcpy(s_canvas_src_buf, s_canvas_buf, SIM_FRAME_BYTES);
     free(raw);
+}
+
+/* 与真机 botbod_disp.c 像素级同源的 2x2 盒滤底部微缩小精灵合成，供仿真器 1:1 预览 */
+static inline uint16_t sim_avg2_rgb565(uint16_t a, uint16_t b) {
+    return (uint16_t)((a & b) + (((a ^ b) & 0xF7DEu) >> 1));
+}
+
+static void sim_apply_mini_avatar_canvas(void) {
+    if (!s_canvas_buf || !s_canvas_src_buf) return;
+    if (s_last_avatar_mini_scale_q8 >= 256u) {
+        memcpy(s_canvas_buf, s_canvas_src_buf, SIM_FRAME_BYTES);
+        return;
+    }
+    const int32_t w = SIM_SCREEN_W;
+    const int32_t h = SIM_SCREEN_H;
+    const int32_t dst_cx = w / 2;
+    const int32_t src_cx = w / 2;
+    const int32_t src_cy = h / 2;
+    const uint16_t scale_q8 = s_last_avatar_mini_scale_q8;
+    const int32_t dst_cy = s_last_avatar_mini_cy;
+    const uint32_t inv_q16 = (256u << 16) / (uint32_t)scale_q8;
+    const int32_t half_w = ((w / 2) * (int32_t)scale_q8) >> 8;
+    const int32_t half_h = ((h / 2) * (int32_t)scale_q8) >> 8;
+    int32_t dst_x0 = dst_cx - half_w;
+    int32_t dst_x1 = dst_cx + half_w - 1;
+    if (dst_x0 < 0) dst_x0 = 0;
+    if (dst_x1 >= w) dst_x1 = w - 1;
+    const int32_t dst_y0 = dst_cy - half_h;
+    const int32_t dst_y1 = dst_cy + half_h - 1;
+
+    memset(s_canvas_buf, 0, SIM_FRAME_BYTES);
+    for (int32_t sy = dst_y0; sy <= dst_y1; ++sy) {
+        if (sy < 0 || sy >= h) continue;
+        int32_t src_y0 = src_cy + (int32_t)(((int64_t)(sy - dst_cy) * (int64_t)inv_q16) >> 16);
+        if (src_y0 < 0 || src_y0 >= h) continue;
+        int32_t src_y1 = (src_y0 + 1 < h) ? (src_y0 + 1) : src_y0;
+        const uint16_t *ra = s_canvas_src_buf + (size_t)src_y0 * (size_t)w;
+        const uint16_t *rb = s_canvas_src_buf + (size_t)src_y1 * (size_t)w;
+        uint16_t *drow = s_canvas_buf + (size_t)sy * (size_t)w;
+        int64_t sx_q16 = ((int64_t)src_cx << 16) + (int64_t)(dst_x0 - dst_cx) * (int64_t)inv_q16;
+        for (int32_t x = dst_x0; x <= dst_x1; ++x) {
+            int32_t sx = (int32_t)(sx_q16 >> 16);
+            sx_q16 += (int64_t)inv_q16;
+            if (sx < 0 || sx >= w) continue;
+            int32_t sx1 = (sx + 1 < w) ? (sx + 1) : sx;
+            uint16_t p00 = ra[sx];
+            uint16_t p01 = ra[sx1];
+            uint16_t p10 = rb[sx];
+            uint16_t p11 = rb[sx1];
+            if ((p00 | p01 | p10 | p11) != 0u) {
+                drow[x] = sim_avg2_rgb565(sim_avg2_rgb565(p00, p01), sim_avg2_rgb565(p10, p11));
+            }
+        }
+    }
+}
+
+/* 与真机 botbod_disp.c 像素级同源的顶部弧形呼吸柔光晕与分页指示点渲染 */
+static void sim_draw_reply_chrome(uint16_t *fb) {
+    static const uint8_t k_glow_vy[56] = {
+          0,   2,   5,   8,  11,  15,  19,  23,  27,  32,  37,  42,  47,  52,  58,  64,
+         70,  76,  83,  90,  97, 105, 113, 122, 132, 143, 155, 168, 182, 196, 210, 224,
+        236, 246, 253, 255, 248, 232, 208, 178, 146, 114,  86,  62,  42,  27,  16,   8,
+          3,   1,   0,   0,   0,   0,   0,   0,
+    };
+    static const uint8_t k_glow_max_rx[56] = {
+         42,  47,  51,  56,  59,  63,  66,  69,  72,  75,  78,  81,  83,  86,  88,  91,
+         93,  95,  97,  99, 101, 103, 105, 107, 109, 111, 113, 114, 116, 118, 119, 121,
+        122, 124, 126, 127, 128, 130, 131, 133, 134, 135, 137, 138, 139, 141, 142, 143,
+        144, 146, 147, 148, 149, 150, 151, 152,
+    };
+    uint8_t opa = s_last_reply_chrome_opa;
+    if (!fb || !s_last_reply_chrome_vis || opa == 0u) return;
+
+    const int32_t w = SIM_SCREEN_W;
+    const int32_t cx = w / 2;
+    const uint32_t base_r = (s_last_theme_accent_hex >> 16) & 0xFFu;
+    const uint32_t base_g = (s_last_theme_accent_hex >> 8) & 0xFFu;
+    const uint32_t base_b = s_last_theme_accent_hex & 0xFFu;
+    const uint32_t audio_q8 = (uint32_t)s_last_reply_audio_q8;
+    const int32_t target_rx = 112 + (int32_t)((42u * audio_q8) >> 8);
+    const uint32_t breath_q8 = 214u + ((32u * audio_q8) >> 8);
+    const uint32_t master_q8 = (breath_q8 * (uint32_t)opa) >> 8;
+
+    for (int32_t y = 10; y <= 65; ++y) {
+        uint32_t vy = (uint32_t)k_glow_vy[y - 10];
+        uint32_t row_gain = (vy * master_q8) >> 8;
+        if (row_gain < 3u) continue;
+        int32_t row_rx = (int32_t)k_glow_max_rx[y - 10];
+        if (target_rx < row_rx) row_rx = target_rx;
+        if (row_rx < 12) continue;
+        int32_t x0 = cx - row_rx;
+        int32_t x1 = cx + row_rx;
+        if (x0 < 0) x0 = 0;
+        if (x1 >= w) x1 = w - 1;
+        uint16_t *row = fb + (size_t)y * (size_t)w;
+        const uint32_t inv_rx_q16 = (256u << 16) / (uint32_t)row_rx;
+        for (int32_t x = x0; x <= x1; ++x) {
+            int32_t dx = x - cx;
+            if (dx < 0) dx = -dx;
+            uint32_t step = ((uint32_t)dx * inv_rx_q16) >> 16;
+            if (step >= 256u) continue;
+            uint32_t u = 256u - step;
+            uint32_t hx = (u * u * (768u - (u << 1))) >> 16;
+            if (hx > 256u) hx = 256u;
+            uint32_t w_q8 = (row_gain * hx) >> 8;
+            if (w_q8 < 3u) continue;
+            uint32_t hi = (w_q8 > 148u) ? ((w_q8 - 148u) * 118u) >> 8 : 0u;
+            uint32_t r8 = ((base_r * w_q8) >> 8) + hi;
+            uint32_t g8 = ((base_g * w_q8) >> 8) + hi;
+            uint32_t b8 = ((base_b * w_q8) >> 8) + hi;
+            if (r8 > 255u) r8 = 255u;
+            if (g8 > 255u) g8 = 255u;
+            if (b8 > 255u) b8 = 255u;
+            uint16_t dst = row[x];
+            uint32_t dr = ((uint32_t)(dst >> 11) & 31u) + (r8 >> 3);
+            uint32_t dg = ((uint32_t)(dst >> 5) & 63u) + (g8 >> 2);
+            uint32_t db = ((uint32_t)dst & 31u) + (b8 >> 3);
+            if (dr > 31u) dr = 31u;
+            if (dg > 63u) dg = 63u;
+            if (db > 31u) db = 31u;
+            row[x] = (uint16_t)((dr << 11) | (dg << 5) | db);
+        }
+    }
+
+    uint8_t page_cnt = s_last_reply_page_cnt;
+    if (page_cnt > 1u) {
+        if (page_cnt > 4u) page_cnt = 4u;
+        uint8_t cur_pg = s_last_reply_page_idx;
+        if (cur_pg >= page_cnt) cur_pg = (uint8_t)(page_cnt - 1u);
+        const uint16_t col_act = (uint16_t)(((0xF6u >> 3) << 11) | ((0xF9u >> 2) << 5) | (0xFFu >> 3));
+        const uint16_t col_dim = (uint16_t)(((0x7Du >> 3) << 11) | ((0x8Au >> 2) << 5) | (0x9Eu >> 3));
+        const int32_t gap = 7;
+        int32_t total_w = 0;
+        for (uint8_t i = 0u; i < page_cnt; ++i) {
+            total_w += (i == cur_pg) ? 15 : 7;
+            if (i + 1u < page_cnt) total_w += gap;
+        }
+        int32_t px = (w - total_w) / 2;
+        for (uint8_t i = 0u; i < page_cnt; ++i) {
+            bool is_cur = (i == cur_pg);
+            int32_t dw = is_cur ? 15 : 7;
+            uint16_t col = is_cur ? col_act : col_dim;
+            uint32_t dot_opa = is_cur ? (uint32_t)opa : (((uint32_t)opa * 196u) >> 8);
+            for (int32_t y = 22; y <= 28; ++y) {
+                int32_t ly = y - 22;
+                int32_t trim = (ly == 0 || ly == 6) ? 2 : ((ly == 1 || ly == 5) ? 1 : 0);
+                uint16_t *row = fb + (size_t)y * (size_t)w;
+                for (int32_t x = px + trim; x <= px + dw - 1 - trim; ++x) {
+                    if (x < 0 || x >= w) continue;
+                    if (dot_opa >= 250u) {
+                        row[x] = col;
+                    } else {
+                        uint16_t bg = row[x];
+                        uint32_t inv = 256u - dot_opa;
+                        uint32_t r = (((bg >> 11) & 31u) * inv + ((col >> 11) & 31u) * dot_opa) >> 8;
+                        uint32_t g = (((bg >> 5) & 63u) * inv + ((col >> 5) & 63u) * dot_opa) >> 8;
+                        uint32_t b = ((bg & 31u) * inv + (col & 31u) * dot_opa) >> 8;
+                        row[x] = (uint16_t)((r << 11) | (g << 5) | b);
+                    }
+                }
+            }
+            px += dw + gap;
+        }
+    }
 }
 
 static bool sim_has_suffix_ci(const char *text, const char *suffix) {
@@ -2902,6 +3175,7 @@ int main(int argc, char **argv) {
     s_lang_en = lang_en;
     s_trial_80mhz = scene->trial_80mhz;
     s_qspi_mhz = 80u;
+    botbod_i18n_set_lang(lang_en ? BOTBOD_LANG_EN : BOTBOD_LANG_ZH_CN);
     botbod_ui_set_lang_en(lang_en);
     botbod_avatar_init("starling-fluff");
     botbod_wardrobe_init();
@@ -2917,7 +3191,11 @@ int main(int argc, char **argv) {
     scene->action();
     sim_advance(settle_override >= 0 ? (uint32_t)settle_override : scene->settle_ms);
 
-    /* 5. 强制把最新的对象树状态刷新进帧缓冲，然后在主页叠加真机同源 32 行条带实时变装层 */
+    /* 5. 若主页处于回复微缩托底态，先用与真机同源的 2x2 盒滤算法生成微缩精灵画布，再刷新整帧对象树并叠画顶部极光柔光晕与变装层 */
+    if (botbod_ui_menu_is_main_page()) {
+        sim_apply_mini_avatar_canvas();
+        lv_obj_invalidate(lv_screen_active());
+    }
     lv_refr_now(NULL);
     if (botbod_ui_menu_is_main_page() && botbod_wardrobe_prepare_frame(0, s_now_ms)) {
         for (int32_t y0 = 0; y0 < SIM_SCREEN_H; y0 += 32) {
@@ -2929,6 +3207,9 @@ int main(int argc, char **argv) {
                     SIM_SCREEN_W, y0, y1);
             }
         }
+    }
+    if (botbod_ui_menu_is_main_page() && s_last_reply_chrome_vis && s_last_reply_chrome_opa > 0u) {
+        sim_draw_reply_chrome(s_framebuf);
     }
     sim_check_glyphs(lv_screen_active());
     sim_check_glyphs(lv_layer_top());

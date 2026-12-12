@@ -267,10 +267,21 @@ def build_gallery(
     min_flash_bytes = int(base_manifest["min_flash_bytes"])
     base_build = base_manifest["builds"][0]
     chip_family = str(base_build["chipFamily"])
-    # 提取非媒体基础四分片（bootloader / partition-table / ota_data_initial / app）
+    # 提取非媒体基础四分片（bootloader / partition-table / ota_data / app）并核对磁盘实测字节数
     fw_parts = [p for p in base_build["parts"] if int(p["offset"]) != BB_MEDIA_OFFSET]
     if len(fw_parts) < 4:
         raise ValueError(f"基础清单缺少标准四分片固件: {fw_parts}")
+    for part in fw_parts:
+        part_file = board_dir / str(part["path"])
+        if not part_file.is_file():
+            raise FileNotFoundError(f"基础清单引用了缺失的固件分片文件: {part_file}")
+        actual_size = part_file.stat().st_size
+        declared_size = int(part.get("size", -1))
+        if declared_size != actual_size:
+            raise ValueError(
+                f"基础清单分片 {part['path']} 声明体积 ({declared_size}) "
+                f"与磁盘实际 ({actual_size}) 不一致"
+            )
     fw_size_bytes = sum(int(p.get("size", 0)) for p in fw_parts)
     fw_size_mb = round(fw_size_bytes / (1024.0 * 1024.0), 2)
 
@@ -324,7 +335,7 @@ def build_gallery(
         # 1. 极速热刷清单：仅写 0xC20000 媒体分区，严禁触发整片擦除，绝不触碰固件与 NVS
         media_manifest_rel = f"avatars/{pack_id}-media.manifest.json"
         media_manifest = {
-            "name": f"BotBod 60FPS · {spec['name_zh']} ({spec['name_en']}) 热刷形象",
+            "name": f"BotBod 60FPS · {spec['name_en']} ({spec['name_zh']}) Avatar Pack",
             "version": fw_version,
             "new_install_prompt_erase": False,
             "new_install_improv_wait_time": 0,
@@ -361,7 +372,7 @@ def build_gallery(
         full_parts.append({"path": f"../{bbdv_name}", "offset": BB_MEDIA_OFFSET, "size": bbdv_size})
         full_parts.sort(key=lambda item: int(item["offset"]))
         full_manifest = {
-            "name": f"BotBod 1.75C · {spec['name_zh']} ({spec['name_en']}) 完整固件包",
+            "name": f"BotBod 1.75C · {spec['name_en']} ({spec['name_zh']}) Full Firmware",
             "version": fw_version,
             "new_install_prompt_erase": True,
             "new_install_improv_wait_time": 0,

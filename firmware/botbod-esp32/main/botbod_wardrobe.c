@@ -5,6 +5,7 @@
  */
 
 #include "botbod_wardrobe.h"
+#include "botbod_i18n.h"
 
 #include "botbod_app_shared.h"
 #ifdef ESP_PLATFORM
@@ -1235,13 +1236,13 @@ cleanup:
             /* 已触盘清零魔数并安全回退内置原版保底渲染，同步校正 NVS 与本机状态避免谎报旧套装 */
             botbod_wardrobe_set_installed_outfit("default", "原版默认", true);
             botbod_ui_menu_sync_settings();
-            botbod_ui_show_toast("换装中断，已安全回退原版");
+            botbod_ui_show_toast(bb_tr(BB_STR_TOAST_WARDROBE_ABORT_FALLBACK));
             final_pack_id[0] = '\0';
         } else {
             /* 未触碰 Flash，原套装完好无损 */
             const char *cur_pk = botbod_avatar_get_bbdv_pack_id();
             wd_copy_str(final_pack_id, sizeof(final_pack_id), cur_pk ? cur_pk : "");
-            botbod_ui_show_toast("换装取消，保持当前穿搭");
+            botbod_ui_show_toast(bb_tr(BB_STR_TOAST_WARDROBE_ABORT_KEEP));
         }
         botbod_wardrobe_transform_fail(wd_now_ms());
     } else {
@@ -1280,8 +1281,8 @@ bool botbod_wardrobe_start_install(const botbod_outfit_install_req_t *req,
     WD_UNLOCK();
 
 #ifdef ESP_PLATFORM
-    /* 写 Flash 期间 SPI Cache 会暂停，换装任务栈必须位于内部 DRAM */
-    BaseType_t res = xTaskCreate(outfit_install_task, "bb_wd_ota", 6144, NULL, 3, &s_install_task);
+    /* 写 Flash 期间 SPI Cache 会暂停，换装任务栈必须位于内部 DRAM 且留足 10 KB 应对云端 HTTPS TLS 握手 */
+    BaseType_t res = xTaskCreate(outfit_install_task, "bb_wd_ota", 10240, NULL, 3, &s_install_task);
     if (res != pdPASS) {
         WD_LOCK();
         s_installing = false;
@@ -1312,7 +1313,9 @@ void botbod_wardrobe_format_summary(char *out, size_t cap, bool en) {
     WD_UNLOCK();
 
     if (inst) {
-        snprintf(out, cap, en ? "Transforming %u%%" : "魔法换装中 %u%%", (unsigned)pct);
+        snprintf(out, cap, bb_tr_lang(BB_STR_WD_TRANSFORMING_FMT,
+                                      en ? BOTBOD_LANG_EN : BOTBOD_LANG_ZH_CN),
+                 (unsigned)pct);
         return;
     }
     if (cstat[0]) {

@@ -48,7 +48,7 @@ where = ["src"]
 include = ["botbod_hub*"]
 
 [tool.setuptools.package-data]
-botbod_hub = ["northbridge/recipes/*.yaml"]
+botbod_hub = ["northbridge/recipes/*.yaml", "locales/*.json"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"

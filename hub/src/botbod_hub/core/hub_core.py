@@ -54,7 +54,7 @@ from botbod_hub.core.wardrobe import (
     WardrobeAutoRules,
     WardrobeStore,
     default_wardrobe_state,
-    describe_wardrobe_zh,
+    describe_wardrobe,
     evaluate_auto_wardrobe_rule,
     merge_wardrobe_state,
     normalize_effect_value,
@@ -62,6 +62,7 @@ from botbod_hub.core.wardrobe import (
     validate_outfit_id,
 )
 from botbod_hub.core.wardrobe_studio import WardrobeCustomJob, WardrobeStudio
+from botbod_hub.i18n import detect_text_lang, normalize_lang, pick_text, t
 from botbod_hub.media.errors import MediaPipelineError
 from botbod_hub.media.image_prep import MAX_RAW_IMAGE_BYTES, prepare_display_image
 from botbod_hub.media.pipeline import (
@@ -227,10 +228,11 @@ class HubCore:
         self._interactive_cards: OrderedDict[str, dict[str, Any]] = OrderedDict()
         # 品牌中立中枢托管定时闹钟兜底表：node_id -> {alarm_id -> entry}
         self._hosted_clocks: dict[str, dict[str, dict[str, Any]]] = {}
-        # 节点全身 60 FPS 衣橱状态缓存、换装前快照（用于失败回滚）与局域网流下载基址缓存
+        # 节点全身 60 FPS 衣橱状态缓存、换装前快照（用于失败回滚）、局域网流下载基址与上报语言缓存
         self._node_wardrobe_states: dict[str, dict[str, Any]] = {}
         self._node_wardrobe_prev_states: dict[str, dict[str, Any]] = {}
         self._node_http_bases: dict[str, str] = {}
+        self._node_langs: dict[str, str] = {}
         self.wardrobe_store = WardrobeStore(config.db_path.parent / "wardrobe")
         self.wardrobe_studio = WardrobeStudio(
             self.wardrobe_store,
@@ -789,7 +791,13 @@ class HubCore:
                 result_payload = await self.mcp_show_card(
                     node_id=target_node,
                     bot_id=bot_id,
-                    title=str(params.get("title") or "通知"),
+                    title=str(
+                        params.get("title")
+                        or t(
+                            "device.fallback.notice_title",
+                            lang=self.get_node_lang(target_node),
+                        )
+                    ),
                     body=str(params.get("body") or " "),
                     urgency=str(params.get("urgency") or "normal"),
                     ttl_seconds=int(params.get("ttl_seconds", 120)),
@@ -1439,6 +1447,14 @@ class HubCore:
                             pass
 
             self.state_machine.mark_online(record.node_id, active_bot_id=active_bot)
+            reported_lang = (
+                (record.extra_metadata or {}).get("lang")
+                or (record.extra_metadata or {}).get("locale")
+                or (record.capabilities.extra or {}).get("lang")
+                or (record.capabilities.extra or {}).get("locale")
+            )
+            if isinstance(reported_lang, str) and reported_lang.strip():
+                self.set_node_lang(record.node_id, reported_lang)
             await self.event_bus.apublish(
                 HubEvent(
                     event_type="agent_status",
@@ -1709,6 +1725,10 @@ class HubCore:
             )
             if wd_intent is not None:
                 wd_task_id = f"wd-{uuid.uuid4().hex[:10]}"
+                reply_lang = self._resolve_node_lang(
+                    request.node_id,
+                    text_hint=merged_text,
+                )
                 try:
                     # 采用非阻塞下发+后台确认，杜绝 BBP-Lite 单读循环自死锁白等超时
                     wd_res = await self.mcp_set_wardrobe(
@@ -1721,6 +1741,7 @@ class HubCore:
                         user_request=merged_text,
                         wait_device_timeout_s=1.5,
                         wait_device_result=False,
+                        lang=reply_lang,
                     )
                 except Exception as exc:  # noqa: BLE001
                     err_msg = sanitize_core_text(
@@ -1764,7 +1785,10 @@ class HubCore:
                             )
                         )
                     raise
-                reply_text = wd_intent.reply_zh or str(wd_res.get("summary") or "穿搭已更新")
+                reply_text = wd_intent.reply_for(reply_lang) or str(
+                    wd_res.get("summary")
+                    or t("wardrobe.summary.updated_fallback", lang=reply_lang)
+                )
                 await self.memory.aappend_message(
                     node_id=request.node_id,
                     bot_id=target_bot_id,
@@ -3493,8 +3517,18 @@ class HubCore:
             if not node_map:
                 self._hosted_clocks.pop(node_id, None)
 
-        title = "倒计时结束" if kind == "timer" else "闹钟提醒"
-        body = label or ("定时时间已到" if kind == "timer" else "设定的闹钟时间已到")
+        dev_lang = self.get_node_lang(node_id)
+        title = t(
+            "device.clock.timer_title" if kind == "timer" else "device.clock.alarm_title",
+            lang=dev_lang,
+        )
+        body = label or t(
+            "device.clock.timer_body_default"
+            if kind == "timer"
+            else "device.clock.alarm_body_default",
+            lang=dev_lang,
+        )
+        speak_text = t("device.clock.speak_template", lang=dev_lang, title=title, body=body)
         with contextlib.suppress(Exception):
             await self.event_bus.apublish(
                 HubEvent(
@@ -3514,9 +3548,9 @@ class HubCore:
                 await self.mcp_speak(
                     node_id=node_id,
                     bot_id=bot_id,
-                    text=f"{title}：{body}",
+                    text=speak_text,
                     urgency="critical",
-                    user_request="中枢托管定时闹钟到期播报",
+                    user_request=t("device.clock.hosted_reason", lang=dev_lang),
                 )
 
     async def mcp_clock_control(
@@ -4167,9 +4201,68 @@ class HubCore:
             return clean_override
         return f"{scheme}://{host}:{port}"
 
-    def get_wardrobe_state(self, node_id: str) -> dict[str, Any]:
+    def set_node_lang(self, node_id: str, lang: str | None) -> str | None:
+        """记录物理终端在 device.manifest 或状态事件中上报的界面语言。"""
+        clean_node = str(node_id or "").strip()
+        if not clean_node or not isinstance(lang, str) or not lang.strip():
+            return None
+        normalized = normalize_lang(lang)
+        with self._lock:
+            self._node_langs[clean_node] = normalized
+        return normalized
+
+    def _lookup_explicit_node_lang(self, node_id: str | None) -> str | None:
+        clean_node = str(node_id or "").strip()
+        if not clean_node:
+            return None
+        with self._lock:
+            cached = self._node_langs.get(clean_node)
+        if cached:
+            return cached
+        dev = self.registry.get_device(clean_node)
+        if dev is not None:
+            raw_meta_lang = (
+                (dev.extra_metadata or {}).get("lang")
+                or (dev.extra_metadata or {}).get("locale")
+                or (dev.capabilities.extra or {}).get("lang")
+                or (dev.capabilities.extra or {}).get("locale")
+            )
+            if isinstance(raw_meta_lang, str) and raw_meta_lang.strip():
+                normalized = normalize_lang(raw_meta_lang)
+                with self._lock:
+                    self._node_langs[clean_node] = normalized
+                return normalized
+        return None
+
+    def get_node_lang(self, node_id: str | None, *, default: str = "zh-CN") -> str:
+        """获取物理终端当前生效语言；未上报时回退默认值。"""
+        explicit = self._lookup_explicit_node_lang(node_id)
+        if explicit is not None:
+            return explicit
+        return normalize_lang(None, default=default)
+
+    def _resolve_node_lang(
+        self,
+        node_id: str | None,
+        *,
+        explicit_lang: str | None = None,
+        text_hint: str | None = None,
+        default: str = "zh-CN",
+    ) -> str:
+        """按 显式请求语言 > 设备上报语言 > 输入语句语种 > 默认值 推导回复语言。"""
+        if isinstance(explicit_lang, str) and explicit_lang.strip():
+            return normalize_lang(explicit_lang, default=default)
+        dev_lang = self._lookup_explicit_node_lang(node_id)
+        if dev_lang is not None:
+            return dev_lang
+        if isinstance(text_hint, str) and text_hint.strip():
+            return detect_text_lang(text_hint, default=default)
+        return normalize_lang(None, default=default)
+
+    def get_wardrobe_state(self, node_id: str, *, lang: str | None = None) -> dict[str, Any]:
         """读取指定物理终端当前已同步的全身衣橱穿搭状态。"""
         clean_node = str(node_id or "").strip()
+        resolved_lang = self._resolve_node_lang(clean_node, explicit_lang=lang)
         with self._lock:
             saved = self._node_wardrobe_states.get(clean_node)
             state = dict(saved) if saved is not None else default_wardrobe_state()
@@ -4177,7 +4270,7 @@ class HubCore:
         state["auto_enabled"] = bool(rules.auto_enabled)
         rec = self.wardrobe_store.get_outfit(str(state.get("outfit_id") or "default"))
         if rec is not None:
-            state["outfit_name"] = rec.name_zh
+            state["outfit_name"] = rec.display_name(resolved_lang)
             if not state.get("pack_id"):
                 state["pack_id"] = rec.pack_id
         return state
@@ -4190,11 +4283,12 @@ class HubCore:
                 self._node_wardrobe_states.pop(clean_node, None)
                 self._node_wardrobe_prev_states.pop(clean_node, None)
                 self._node_http_bases.pop(clean_node, None)
+                self._node_langs.pop(clean_node, None)
 
-    def get_wardrobe_catalog_view(self) -> dict[str, Any]:
+    def get_wardrobe_catalog_view(self, *, lang: str | None = None) -> dict[str, Any]:
         """返回完整衣橱目录、定制工坊任务进度与自动穿搭规则。"""
         return self.wardrobe_store.build_catalog_payload(
-            jobs=self.wardrobe_studio.list_jobs(limit=20),
+            jobs=self.wardrobe_studio.list_jobs(limit=20, lang=lang),
         )
 
     async def sync_wardrobe_state(
@@ -4202,11 +4296,12 @@ class HubCore:
         node_id: str,
         *,
         timeout_s: float = 0.6,
+        lang: str | None = None,
     ) -> tuple[dict[str, Any], str]:
         """经 BBP-Lite 向在线设备查询 wardrobe.get 实况并刷新缓存，超时回退缓存。"""
         clean_node = str(node_id or "").strip()
         dev = self.registry.get_device(clean_node)
-        cached = self.get_wardrobe_state(clean_node)
+        cached = self.get_wardrobe_state(clean_node, lang=lang)
         if dev is None or not dev.online:
             return cached, "hub_cached"
         effective_bot = dev.active_bot_id or self.router.get_active_bot(clean_node) or "system"
@@ -4223,7 +4318,7 @@ class HubCore:
                 synced = merge_wardrobe_state(cached, dev_wd)
                 with self._lock:
                     self._node_wardrobe_states[clean_node] = dict(synced)
-                return self.get_wardrobe_state(clean_node), "device_live"
+                return self.get_wardrobe_state(clean_node, lang=lang), "device_live"
         except CoreError:
             pass
         return cached, "hub_cached"
@@ -4323,6 +4418,10 @@ class HubCore:
         clean_node = str(node_id or "").strip()
         if base_url:
             self.set_node_http_base(clean_node, base_url)
+        raw_evt_lang = payload.get("lang") or payload.get("locale")
+        if isinstance(raw_evt_lang, str) and raw_evt_lang.strip():
+            self.set_node_lang(clean_node, raw_evt_lang)
+        dev_lang = self.get_node_lang(clean_node)
         action = str(payload.get("action") or "").strip().lower()
         dev = self.registry.get_device(clean_node)
         effective_bot = (
@@ -4379,7 +4478,7 @@ class HubCore:
                         payload={
                             "node_id": clean_node,
                             "wardrobe": dict(merged),
-                            "summary": describe_wardrobe_zh(merged),
+                            "summary": describe_wardrobe(merged, lang=dev_lang),
                             "source": "device_touch_effect",
                         },
                     )
@@ -4405,7 +4504,7 @@ class HubCore:
                     patch["outfit_id"] = oid
                     rec = self.wardrobe_store.get_outfit(oid)
                     if rec is not None:
-                        patch["outfit_name"] = rec.name_zh
+                        patch["outfit_name"] = rec.display_name(dev_lang)
                         patch["pack_id"] = pack_id or rec.pack_id
                 elif pack_id:
                     patch["pack_id"] = pack_id
@@ -4417,7 +4516,9 @@ class HubCore:
                 rec_fb = self.wardrobe_store.get_outfit(resolved_oid)
                 fail_patch: dict[str, Any] = {
                     "outfit_id": resolved_oid,
-                    "outfit_name": rec_fb.name_zh if rec_fb is not None else resolved_oid,
+                    "outfit_name": (
+                        rec_fb.display_name(dev_lang) if rec_fb is not None else resolved_oid
+                    ),
                     "installing": False,
                     "progress_pct": 0,
                     "pack_id": pack_id
@@ -4432,9 +4533,22 @@ class HubCore:
             with self._lock:
                 self._node_wardrobe_states[clean_node] = dict(merged)
             summary = (
-                f"{describe_wardrobe_zh(merged)}（耗时 {elapsed_ms} ms）"
+                t(
+                    "wardrobe.install_done.ok",
+                    lang=dev_lang,
+                    summary=describe_wardrobe(merged, lang=dev_lang),
+                    elapsed_ms=elapsed_ms,
+                )
                 if ok
-                else f"无线换装失败：{err_text or '已安全回退'}（当前：{merged['outfit_name']}）"
+                else t(
+                    "wardrobe.install_done.failed",
+                    lang=dev_lang,
+                    error=(
+                        err_text
+                        or t("wardrobe.install_done.fallback_reason", lang=dev_lang)
+                    ),
+                    outfit_name=merged["outfit_name"],
+                )
             )
             await self.event_bus.apublish(
                 HubEvent(
@@ -4463,8 +4577,10 @@ class HubCore:
         node_id: str | None = None,
         auto_install: bool = True,
         base_url: str | None = None,
+        lang: str | None = None,
     ) -> dict[str, Any]:
         """提交 AI 无限衣橱后台定制任务（完成后自动入库并可选无线推送目标设备）。"""
+        resolved_lang = self._resolve_node_lang(node_id, explicit_lang=lang)
         if node_id and base_url:
             self.set_node_http_base(node_id, base_url)
         try:
@@ -4477,10 +4593,15 @@ class HubCore:
             )
         except ValueError as exc:
             raise CoreError(CoreErrorCode.INVALID_ARGUMENT, str(exc), node_id=node_id) from exc
+        job_display_name = pick_text(job.name_zh, job.name_en, resolved_lang)
         return {
             "ok": True,
             "job": job.to_dict(),
-            "summary": f"已启动 AI 衣帽间定制「{job.name_zh}」",
+            "summary": t(
+                "console.wardrobe.custom_started",
+                lang=resolved_lang,
+                name=job_display_name,
+            ),
         }
 
     async def update_wardrobe_auto_rules(
@@ -4559,6 +4680,7 @@ class HubCore:
                         "effect": rec.effect,
                         "reason_code": rec.reason_code,
                         "reason_zh": rec.reason_zh,
+                        "reason_en": rec.reason_en,
                     }
                 )
             except (CoreError, SecurityPolicyError):
@@ -4589,9 +4711,11 @@ class HubCore:
         wait_device_timeout_s: float = 1.5,
         wait_device_result: bool = True,
         base_url: str | None = None,
+        lang: str | None = None,
     ) -> dict[str, Any]:
         """品牌中立全身衣橱统一入口：无线切换全身 60 FPS 套装、AI 现做新衣、氛围粒子与自动规则。"""
         target_node = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
+        resolved_lang = self._resolve_node_lang(target_node, explicit_lang=lang)
         if target_node and base_url:
             self.set_node_http_base(target_node, base_url)
 
@@ -4610,7 +4734,9 @@ class HubCore:
             if custom_prompt is not None and str(custom_prompt).strip():
                 clean_prompt = str(custom_prompt).strip()
                 if len(clean_prompt) < 2 or len(clean_prompt) > 120:
-                    raise ValueError("定制服装描述 custom_prompt 长度需在 2 至 120 字之间")
+                    raise ValueError(
+                        t("console.wardrobe.prompt_length_invalid", lang=resolved_lang)
+                    )
         except ValueError as exc:
             raise CoreError(
                 CoreErrorCode.INVALID_ARGUMENT,
@@ -4656,10 +4782,20 @@ class HubCore:
                 node_id=target_node,
                 auto_install=True,
                 base_url=base_url,
+                lang=resolved_lang,
             )
-            cur_state = self.get_wardrobe_state(target_node)
+            cur_state = self.get_wardrobe_state(target_node, lang=resolved_lang)
             job_obj = job_res["job"]
-            summary = f"正在衣帽间为你量身定制「{job_obj['name_zh']}」，做好马上无线变身亮相！"
+            job_name = pick_text(
+                str(job_obj.get("name_zh") or ""),
+                str(job_obj.get("name_en") or ""),
+                resolved_lang,
+            )
+            summary = t(
+                "console.wardrobe.custom_running_summary",
+                lang=resolved_lang,
+                name=job_name,
+            )
             return {
                 "ok": True,
                 "applied": True,
@@ -4673,7 +4809,7 @@ class HubCore:
                 "audit_entry_hash": audit_hash,
             }
 
-        cur_state = self.get_wardrobe_state(target_node)
+        cur_state = self.get_wardrobe_state(target_node, lang=resolved_lang)
         merged_state = dict(cur_state)
         if auto_enabled is not None:
             merged_state["auto_enabled"] = bool(auto_enabled)
@@ -4699,9 +4835,10 @@ class HubCore:
             )
             stream_url = f"{stream_base}/v1/wardrobe/outfits/{rec.id}/stream?tok={tok}"
             eff_to_apply = clean_effect if clean_effect is not None else rec.default_effect
+            device_lang = self.get_node_lang(target_node, default=resolved_lang)
             install_params: dict[str, Any] = {
                 "outfit_id": rec.id,
-                "name": rec.name_zh,
+                "name": rec.display_name(device_lang),
                 "url": stream_url,
                 "size_bytes": int(rec.size_bytes),
                 "sha256": rec.sha256,
@@ -4716,7 +4853,7 @@ class HubCore:
                 merged_state,
                 {
                     "outfit_id": rec.id,
-                    "outfit_name": rec.name_zh,
+                    "outfit_name": rec.display_name(resolved_lang),
                     "effect": eff_to_apply,
                     "installing": True,
                     "progress_pct": 5,
@@ -4801,7 +4938,7 @@ class HubCore:
         with self._lock:
             self._node_wardrobe_states[target_node] = dict(merged_state)
 
-        summary = describe_wardrobe_zh(merged_state)
+        summary = describe_wardrobe(merged_state, lang=resolved_lang)
         await self.event_bus.apublish(
             HubEvent(
                 event_type="wardrobe_updated",

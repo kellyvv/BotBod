@@ -289,14 +289,17 @@ def register_channel_tools(mcp_server: MCPServer, core: HubCore) -> None:
     specs: list[tuple[str, str, str, Any, dict[str, Any], ToolAnnotations]] = [
         (
             "botbod_hardware_inbox",
-            "读取硬件语音信箱",
-            "读取用户主动按硬件侧键说话后落入收件箱的文本消息（仅只读信箱，绝不远程开启麦克风）。",
+            "Read Hardware Voice Inbox",
+            (
+                "Read transcribed text messages initiated by the user pressing the physical "
+                "hardware button (read-only inbox; never activates the microphone remotely)."
+            ),
             botbod_hardware_inbox,
             {
                 "type": "object",
                 "properties": {
-                    "node_id": {"type": "string", "description": "可选：按设备编号过滤"},
-                    "bot_id": {"type": "string", "description": "可选：按目标 Bot 标识过滤"},
+                    "node_id": {"type": "string", "description": "Optional device ID filter"},
+                    "bot_id": {"type": "string", "description": "Optional target bot ID filter"},
                     "unread_only": {"type": "boolean", "default": True},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
                     "mark_acked": {"type": "boolean", "default": False},
@@ -307,19 +310,24 @@ def register_channel_tools(mcp_server: MCPServer, core: HubCore) -> None:
         ),
         (
             "botbod_wait_for_voice",
-            "等待硬件新语音消息",
+            "Wait for Hardware Voice Message",
             (
-                "阻塞等待用户下一次主动通过硬件发来的语音转写文本（超时 1..55 秒），"
-                "适合 Grok/ChatGPT 等连接器进入持续听觉对话。"
+                "Block until the user actively speaks via the physical hardware (timeout 1..55s), "
+                "ideal for continuous voice sessions with Grok / ChatGPT connectors."
             ),
             botbod_wait_for_voice,
             {
                 "type": "object",
                 "properties": {
-                    "node_id": {"type": "string", "description": "可选：仅监听指定硬件"},
+                    "node_id": {
+                        "type": "string",
+                        "description": "Optional filter to listen only to a specific device",
+                    },
                     "bot_id": {
                         "type": "string",
-                        "description": "可选：仅监听路由到指定 Bot 的语音",
+                        "description": (
+                            "Optional filter to listen only to speech routed to a specific bot"
+                        ),
                     },
                     "timeout_seconds": {
                         "type": "integer",
@@ -334,15 +342,24 @@ def register_channel_tools(mcp_server: MCPServer, core: HubCore) -> None:
         ),
         (
             "botbod_hardware_reply",
-            "答复硬件语音并播报",
-            "回复指定语音信箱消息并立即通过物理硬件扬声器语音播报（严格受安全策略与审计账本约束）。",
+            "Reply and Speak on Hardware",
+            (
+                "Reply to a hardware voice inbox message and immediately speak it aloud through "
+                "the physical device speaker (enforced by security policy and audit ledger)."
+            ),
             botbod_hardware_reply,
             {
                 "type": "object",
                 "properties": {
                     "text": {"type": "string", "minLength": 1, "maxLength": 2000},
-                    "message_id": {"type": "string", "description": "可选：关联的语音信箱消息 ID"},
-                    "node_id": {"type": "string", "description": "可选：目标硬件节点 ID"},
+                    "message_id": {
+                        "type": "string",
+                        "description": "Optional inbox message ID to acknowledge",
+                    },
+                    "node_id": {
+                        "type": "string",
+                        "description": "Optional target hardware node ID",
+                    },
                     "urgency": {
                         "type": "string",
                         "enum": ["normal", "high", "critical"],

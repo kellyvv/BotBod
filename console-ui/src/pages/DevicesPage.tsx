@@ -396,7 +396,7 @@ export function DevicesPage() {
           const probedFw = typeof probed.firmware === "string" ? probed.firmware : "";
           const summary = [probedBoard, probedFw].filter(Boolean).join(" · ");
           if (summary) {
-            appendUsbLog("ok", `已探测到串口设备：${summary}`);
+            appendUsbLog("ok", t("devices.usbProbed", { summary }));
           }
         }
 
@@ -437,7 +437,7 @@ export function DevicesPage() {
     if (provMode === "bbp_lite") {
       const cleanId = customDeviceId.trim();
       if (cleanId && !serialProv.validateDeviceId(cleanId)) {
-        const msg = "设备编号格式无效：仅支持字母、数字及 . _ : -（1–128 位）。";
+        const msg = t("devices.invalidIdFormat");
         setProvError(msg);
         toast.error(msg);
         throw new Error(msg);
@@ -483,7 +483,7 @@ export function DevicesPage() {
     // wifi_softap 手机热点免插线配网
     const cleanId = customDeviceId.trim();
     if (cleanId && !serialProv.validateDeviceId(cleanId)) {
-      const msg = "设备编号格式无效：仅支持字母、数字及 . _ : -（1–128 位）。";
+      const msg = t("devices.invalidIdFormat");
       setProvError(msg);
       toast.error(msg);
       throw new Error(msg);
@@ -651,7 +651,7 @@ export function DevicesPage() {
       {/* 已绑定硬件列表面板 */}
       <SurfacePanel>
         <SectionHeading
-          title="已绑定设备"
+          title={t("devices.boundListTitle")}
           trailing={
             <StatusDotLabel
               tone={onlineCount > 0 ? "ok" : "neutral"}
@@ -733,7 +733,7 @@ export function DevicesPage() {
                         iconPosition="start"
                         onClick={() => setWardrobeNodeId(dev.node_id)}
                       >
-                        实时衣橱
+                        {t("devices.liveWardrobeBtn")}
                       </GlassButton>
                       <GlassButton
                         size="sm"

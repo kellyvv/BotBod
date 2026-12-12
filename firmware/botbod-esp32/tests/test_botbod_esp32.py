@@ -82,9 +82,12 @@ def test_botbod_esp32_partitions_and_sdkconfig_safety_baseline() -> None:
     assert "MALLOC_CAP_SPIRAM" not in console_src, "串口控制台任务栈严禁分配在外部 PSRAM"
 
     main_src = (ESP32_DIR / "main" / "app_main.c").read_text(encoding="utf-8")
+    i18n_src = (ESP32_DIR / "main" / "botbod_i18n.c").read_text(encoding="utf-8")
     assert "esp_ota_mark_app_valid_cancel_rollback()" in main_src
-    assert '"Approved via Button"' in main_src and '"Denied via Button"' in main_src
+    assert "BB_STR_TOAST_BTN_APPROVED" in main_src and "BB_STR_TOAST_BTN_DENIED" in main_src
+    assert '"Approved via Button"' in i18n_src and '"Denied via Button"' in i18n_src
     assert "botbod_ui_set_lang_en(" in main_src, "语言设置须同步至 UI 核心双语状态"
+    assert "botbod_i18n_set_lang(" in main_src, "语言设置须同步至可扩展多语言词典"
     assert "s_ui_expired_buf = heap_caps_calloc(" in main_src, "UI 任务审批数组须移出栈放 PSRAM"
 
     ui_core_src = (ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_ui_core.c").read_text(
@@ -96,6 +99,7 @@ def test_botbod_esp32_partitions_and_sdkconfig_safety_baseline() -> None:
     menu_src = (ESP32_DIR / "main" / "botbod_ui_menu.c").read_text(encoding="utf-8")
     assert "atomic_load(&s_on_home_page)" in menu_src, "主页判定须用原子变量禁止锁外调 LVGL"
     assert "rebuild_bot_buttons_locked()" in menu_src, "智能体按钮须随 bot.list 动态重建"
+    assert "bb_tr(" in menu_src, "菜单界面须统一经由 botbod_i18n 键值词典渲染"
     for en_phrase in (
         "Avatar: Starling 466P HD",
         "Avatar: BotBod Pixel",
@@ -106,7 +110,7 @@ def test_botbod_esp32_partitions_and_sdkconfig_safety_baseline() -> None:
         "Action Approved",
         "Action Denied",
     ):
-        assert en_phrase in menu_src, f"英文模式缺少对应双语交互文案: {en_phrase}"
+        assert en_phrase in i18n_src, f"固件英文词典缺少对应交互文案: {en_phrase}"
 
     board_src = (ESP32_DIR / "main" / "board_waveshare_s3_175c.c").read_text(encoding="utf-8")
     assert "bsp_audio_init(&i2s_16k_cfg)" in board_src, "板级初始化必须显式按 16 kHz 初始化 I2S"
@@ -116,7 +120,10 @@ def test_botbod_esp32_partitions_and_sdkconfig_safety_baseline() -> None:
     softap_src = (ESP32_DIR / "main" / "botbod_softap_mdns.c").read_text(encoding="utf-8")
     assert "WIFI_MODE_APSTA" in softap_src and "BotBod-Setup-" in softap_src
     assert "botbod_mdns_build_query(" in softap_src and "botbod_mdns_parse_response(" in softap_src
-    assert "botbod_portal_apply_form(" in softap_src and "botbod_portal_wipe_form(" in softap_src
+    assert (
+        "botbod_portal_apply_form_lang(" in softap_src
+        and "botbod_portal_wipe_form(" in softap_src
+    )
     assert "MALLOC_CAP_SPIRAM" not in softap_src, "写 NVS 的配网 HTTP 门户任务栈禁止分配在 PSRAM"
     assert "hcfg.stack_size = 6144;" in softap_src, (
         "配网 HTTP 门户须保留 6144 B 内部栈防止 NVS/Wi-Fi 回调溢出"
@@ -1682,6 +1689,7 @@ int main(void) {
         f"-I{ESP32_DIR / 'main'}",
         f"-I{ESP32_DIR / 'components' / 'botbod_core' / 'include'}",
         f"-I{ESP32_DIR / 'components' / 'botbod_bbhd' / 'include'}",
+        str(ESP32_DIR / "main" / "botbod_i18n.c"),
         str(wardrobe_c),
         str(harness_c),
         "-lm",
@@ -1739,9 +1747,10 @@ def test_downlink_audio_ring_and_speech_sync_guardrails() -> None:
     avatar_src = (ESP32_DIR / "main" / "botbod_bbhd_jpeg.c").read_text(encoding="utf-8")
 
     # 1. 下行音频不得在 WebSocket 回调里直写 I2S 阻塞收网，
-    # 必须经 128KB 环形缓冲 + 160ms 预缓冲 + bb_audio_play 任务
-    assert "BOTBOD_AUDIO_RX_RING_SAMPLES    65536u" in net_src
-    assert "BOTBOD_AUDIO_RX_PREBUF_SAMPLES  2560u" in net_src
+    # 必须经 384KB(12秒) 环形缓冲 + 560ms 公网抗抖预缓冲 + bb_audio_play 任务
+    assert "BOTBOD_AUDIO_RX_RING_SAMPLES    196608u" in net_src
+    assert "BOTBOD_AUDIO_RX_PREBUF_SAMPLES  8960u" in net_src
+    assert "WIFI_ALL_CHANNEL_SCAN" in net_src and "WIFI_CONNECT_AP_BY_SIGNAL" in net_src
     assert "audio_play_task" in net_src and '"bb_audio_play"' in net_src
     assert "audio_rx_enqueue_pcm(" in net_src
     assert "botbod_net_stop_audio_playback(" in net_src
@@ -1754,5 +1763,245 @@ def test_downlink_audio_ring_and_speech_sync_guardrails() -> None:
     assert "botbod_board_get_audio_level()" in avatar_src
     assert "botbod_net_is_audio_rx_playing()" in avatar_src
     assert "botbod_life_director_override_is_speech_cue(" in avatar_src
+
+
+def test_firmware_i18n_and_bilingual_portal(tmp_path: Path) -> None:
+    """ASan/UBSan 实测固件可扩展多语言词典与中英双语 SoftAP 配网门户。"""
+    i18n_c = ESP32_DIR / "main" / "botbod_i18n.c"
+    core_srcs = sorted((ESP32_DIR / "components" / "botbod_core" / "src").glob("*.c"))
+    assert i18n_c.is_file() and core_srcs
+
+    harness_c = tmp_path / "test_i18n_host.c"
+    harness_c.write_text(
+        r"""
+#include "botbod_core.h"
+#include "botbod_i18n.h"
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
+static bool has_cjk(const char *s) {
+    if (!s) return false;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        if ((p[0] & 0xF0u) == 0xE0u && p[1] && p[2]) {
+            unsigned cp = ((unsigned)(p[0] & 0x0Fu) << 12) |
+                          ((unsigned)(p[1] & 0x3Fu) << 6) |
+                          (unsigned)(p[2] & 0x3Fu);
+            if ((cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0x3400u && cp <= 0x4DBFu)) {
+                return true;
+            }
+            p += 3;
+            continue;
+        }
+        p++;
+    }
+    return false;
+}
+
+static int extract_fmt_sig(const char *s, char *out, size_t cap) {
+    int count = 0;
+    size_t pos = 0;
+    for (const char *p = s; p && *p; ++p) {
+        if (*p != '%') continue;
+        ++p;
+        if (*p == '%') continue;
+        while (*p && ((*p >= '0' && *p <= '9') ||
+                      *p == '-' || *p == '+' || *p == '.' || *p == 'l')) {
+            ++p;
+        }
+        if (*p && pos + 2 < cap) {
+            out[pos++] = *p;
+            count++;
+        }
+    }
+    out[pos] = '\0';
+    return count;
+}
+
+int main(void) {
+    /* 1. BCP-47 归一化与非法语言码拦截 */
+    botbod_lang_t parsed = BOTBOD_LANG_ZH_CN;
+    assert(botbod_i18n_parse_code("en", &parsed) && parsed == BOTBOD_LANG_EN);
+    assert(botbod_i18n_parse_code("en-US", &parsed) && parsed == BOTBOD_LANG_EN);
+    assert(botbod_i18n_parse_code("EN_gb", &parsed) && parsed == BOTBOD_LANG_EN);
+    assert(botbod_i18n_parse_code("zh", &parsed) && parsed == BOTBOD_LANG_ZH_CN);
+    assert(botbod_i18n_parse_code("zh-CN", &parsed) && parsed == BOTBOD_LANG_ZH_CN);
+    assert(botbod_i18n_parse_code("zh_Hans", &parsed) && parsed == BOTBOD_LANG_ZH_CN);
+    assert(!botbod_i18n_parse_code("fr-FR", &parsed));
+    assert(!botbod_i18n_parse_code("", &parsed));
+    assert(!botbod_i18n_parse_code(NULL, &parsed));
+
+    /* 2. 语言切换与元数据校验 */
+    botbod_i18n_set_lang(BOTBOD_LANG_ZH_CN);
+    assert(strcmp(botbod_i18n_get_code(BOTBOD_LANG_ZH_CN), "zh") == 0);
+    assert(strcmp(botbod_i18n_get_bcp47(BOTBOD_LANG_ZH_CN), "zh-CN") == 0);
+    assert(strcmp(botbod_i18n_get_code(BOTBOD_LANG_EN), "en") == 0);
+    assert(strcmp(botbod_i18n_get_bcp47(BOTBOD_LANG_EN), "en") == 0);
+    assert(strcmp(botbod_i18n_get_native_name(BOTBOD_LANG_EN), "English") == 0);
+    assert(botbod_i18n_next_lang(BOTBOD_LANG_ZH_CN) == BOTBOD_LANG_EN);
+    assert(botbod_i18n_next_lang(BOTBOD_LANG_EN) == BOTBOD_LANG_ZH_CN);
+
+    /* 3. 词典全枚举非空、英文列零中文残留、printf 占位符 100% 对齐 */
+    for (int i = 0; i < (int)BB_STR_COUNT; ++i) {
+        const char *zh = bb_tr_lang((bb_str_id_t)i, BOTBOD_LANG_ZH_CN);
+        const char *en = bb_tr_lang((bb_str_id_t)i, BOTBOD_LANG_EN);
+        assert(zh != NULL && zh[0] != '\0');
+        assert(en != NULL && en[0] != '\0');
+        assert(!has_cjk(en));
+        char sig_zh[32], sig_en[32];
+        int c_zh = extract_fmt_sig(zh, sig_zh, sizeof(sig_zh));
+        int c_en = extract_fmt_sig(en, sig_en, sizeof(sig_en));
+        assert(c_zh == c_en);
+        assert(strcmp(sig_zh, sig_en) == 0);
+    }
+
+    /* 4. 越界键安全回退空串而不崩溃 */
+    assert(strcmp(bb_tr_lang(BB_STR_COUNT, BOTBOD_LANG_EN), "") == 0);
+
+    /* 5. SoftAP 手机配网门户英文版渲染、零中文残留、语言互切与防 XSS */
+    char html_en[16384];
+    size_t n_en = botbod_portal_render_html_lang(
+        "bb-175c-test", "BotBod-Setup-1234", "http://192.168.1.2:8080/?q=<xss>", true,
+        html_en, sizeof(html_en));
+    assert(n_en > 1000u && n_en < sizeof(html_en));
+    assert(strstr(html_en, "<html lang=\"en\">") != NULL);
+    assert(strstr(html_en, "Wi-Fi Setup") != NULL);
+    assert(strstr(html_en, "?lang=zh") != NULL);
+    assert(strstr(html_en, "&lt;xss&gt;") != NULL);
+
+    /* 去掉顶部语言切换按钮里的“简体中文”后，英文配网页正文必须 0 汉字 */
+    char *sw = strstr(html_en, "简体中文");
+    assert(sw != NULL);
+    memset(sw, ' ', strlen("简体中文"));
+    assert(!has_cjk(html_en));
+
+    /* 中文版保持向后兼容 */
+    char html_zh[16384];
+    size_t n_zh = botbod_portal_render_html(
+        "bb-175c-test", "BotBod-Setup-1234", "http://192.168.1.2:8080",
+        html_zh, sizeof(html_zh));
+    assert(n_zh > 1000u && n_zh < sizeof(html_zh));
+    assert(strstr(html_zh, "<html lang=\"zh-CN\">") != NULL);
+    assert(strstr(html_zh, "?lang=en") != NULL);
+    assert(strstr(html_zh, "保存并连接中枢") != NULL);
+
+    /* 6. RFC 9110 Accept-Language q 权重排序、超长头解析与非支持外语英文兜底 */
+    assert(botbod_i18n_match_accept_language(
+        "en-US,en;q=0.9,zh-CN;q=0.8", BOTBOD_LANG_ZH_CN) == BOTBOD_LANG_EN);
+    assert(botbod_i18n_match_accept_language(
+        "zh-CN;q=0.5, en;q=0.9", BOTBOD_LANG_ZH_CN) == BOTBOD_LANG_EN);
+    assert(botbod_i18n_match_accept_language(
+        "en;q=0.3, zh-CN;q=0.8", BOTBOD_LANG_EN) == BOTBOD_LANG_ZH_CN);
+    assert(botbod_i18n_match_accept_language(
+        "zh-CN;q=0, en;q=0.5", BOTBOD_LANG_ZH_CN) == BOTBOD_LANG_EN);
+    assert(botbod_i18n_match_accept_language(
+        "zh-CN;q=0", BOTBOD_LANG_ZH_CN) == BOTBOD_LANG_EN);
+    assert(botbod_i18n_match_accept_language(
+        "en;q=0", BOTBOD_LANG_EN) == BOTBOD_LANG_ZH_CN);
+    assert(botbod_i18n_match_accept_language(
+        "zh-CN;q=0.9, en;q=0.5, zh-CN;q=0", BOTBOD_LANG_ZH_CN) == BOTBOD_LANG_EN);
+    assert(botbod_i18n_match_accept_language(
+        "fr-FR,de;q=0.9,es;q=0.8", BOTBOD_LANG_ZH_CN) == BOTBOD_LANG_EN);
+    assert(botbod_i18n_match_accept_language(
+        "ja-JP,ko;q=0.7", BOTBOD_LANG_ZH_CN) == BOTBOD_LANG_EN);
+    assert(botbod_i18n_match_accept_language("", BOTBOD_LANG_ZH_CN) == BOTBOD_LANG_ZH_CN);
+    assert(botbod_i18n_match_accept_language("*", BOTBOD_LANG_ZH_CN) == BOTBOD_LANG_ZH_CN);
+    assert(botbod_i18n_match_accept_language(
+        "fr-FR;q=0.9,de-DE;q=0.85,es-ES;q=0.8,it-IT;q=0.75,pt-BR;q=0.7,nl-NL;q=0.65,zh-CN;q=0.6",
+        BOTBOD_LANG_EN) == BOTBOD_LANG_ZH_CN);
+
+    /* 7. SoftAP 表单与存储错误双语返回（英文模式 0 汉字，中文模式保持兼容） */
+    botbod_portal_form_t form;
+    char err_en[128] = "";
+    char err_zh[128] = "";
+    assert(!botbod_portal_parse_urlencoded_lang(
+        "ssid=Test&pass=123", 18u, true, &form, err_en, sizeof(err_en)));
+    assert(err_en[0] != '\0' && !has_cjk(err_en) && strstr(err_en, "password") != NULL);
+    assert(!botbod_portal_parse_urlencoded_lang(
+        "ssid=Test&pass=123", 18u, false, &form, err_zh, sizeof(err_zh)));
+    assert(has_cjk(err_zh));
+
+    assert(!botbod_portal_parse_urlencoded_lang(
+        "ssid=Test&hub_url=ftp://bad", 27u, true, &form, err_en, sizeof(err_en)));
+    assert(err_en[0] != '\0' && !has_cjk(err_en) && strstr(err_en, "Hub URL") != NULL);
+
+    assert(!botbod_portal_parse_urlencoded_lang(
+        "ssid=Test&token=badtok", 22u, true, &form, err_en, sizeof(err_en)));
+    assert(err_en[0] != '\0' && !has_cjk(err_en) && strstr(err_en, "bbsdk_") != NULL);
+
+    botbod_portal_wipe_form(&form);
+    assert(!botbod_portal_apply_form_lang(&form, true, err_en, sizeof(err_en)));
+    assert(err_en[0] != '\0' && !has_cjk(err_en) && strstr(err_en, "SSID") != NULL);
+
+    /* 8. 串口 >lang= 支持标准 BCP-47 代码归一化并拒绝未知语言 */
+    botbod_prov_reset_state();
+    char reply[128] = "";
+    assert(botbod_serial_handle_line(">lang=en-US", reply, sizeof(reply)));
+    assert(strcmp(reply, "cmd lang=en -> ok") == 0);
+    assert(botbod_serial_handle_line(">lang=zh-CN", reply, sizeof(reply)));
+    assert(strcmp(reply, "cmd lang=zh -> ok") == 0);
+    assert(botbod_serial_handle_line(">lang=EN_gb", reply, sizeof(reply)));
+    assert(strcmp(reply, "cmd lang=en -> ok") == 0);
+    assert(botbod_serial_handle_line(">lang=fr-FR", reply, sizeof(reply)));
+    assert(strcmp(reply, "cmd lang=fr-FR -> error") == 0);
+
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    exe = tmp_path / "test_i18n_host"
+    cmd = [
+        "cc",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fsanitize=address,undefined",
+        f"-I{ESP32_DIR / 'main'}",
+        f"-I{ESP32_DIR / 'components' / 'botbod_core' / 'include'}",
+        str(i18n_c),
+        *(str(p) for p in core_srcs),
+        str(harness_c),
+        "-lm",
+        "-lpthread",
+        "-o",
+        str(exe),
+    ]
+    comp = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, (
+        f"编译 firmware i18n/portal 测试失败:\n{comp.stdout}\n{comp.stderr}"
+    )
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+    assert run.returncode == 0, (
+        f"运行 firmware i18n/portal 测试失败:\n{run.stdout}\n{run.stderr}"
+    )
+
+    # 9. 源码级门控：SoftAP 256 字节缓冲与 UTF-8 响应头、BBP-Lite 双向语言上报、字库脚本覆盖词典
+    softap_src = (ESP32_DIR / "main" / "botbod_softap_mdns.c").read_text(encoding="utf-8")
+    assert "char hdr[256]" in softap_src
+    assert "ESP_ERR_HTTPD_RESULT_TRUNC" in softap_src
+    assert "botbod_i18n_match_accept_language(" in softap_src
+    assert "botbod_portal_parse_urlencoded_lang(" in softap_src
+    assert "botbod_portal_apply_form_lang(" in softap_src
+    assert "text/plain; charset=utf-8" in softap_src
+
+    net_src = (ESP32_DIR / "main" / "botbod_net_bbp.c").read_text(encoding="utf-8")
+    assert "void botbod_net_report_lang(" in net_src
+    assert r'"\"widget_id\":\"sys.lang\""' in net_src or r'\"widget_id\":\"sys.lang\"' in net_src
+    assert 'cJSON_AddStringToObject(pl, "lang", cur_bcp47)' in net_src
+
+    app_src = (ESP32_DIR / "main" / "app_main.c").read_text(encoding="utf-8")
+    assert "botbod_net_report_lang(" in app_src
+    assert "BOTBOD_DEFAULT_LANG_INIT" in app_src
+
+    font_src = (ESP32_DIR / "scripts" / "gen_ui_fonts.py").read_text(encoding="utf-8")
+    assert '"botbod_i18n.c"' in font_src
+
+
 
 

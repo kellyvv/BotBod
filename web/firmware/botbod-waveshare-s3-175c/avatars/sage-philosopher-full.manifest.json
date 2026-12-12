@@ -1,6 +1,6 @@
 {
-  "name": "BotBod 1.75C · 哲学家 (Philosopher) 完整固件包",
-  "version": "0.3.1",
+  "name": "BotBod 1.75C · Philosopher (哲学家) Full Firmware",
+  "version": "0.3.2",
   "new_install_prompt_erase": true,
   "new_install_improv_wait_time": 0,
   "min_flash_bytes": 32636928,
@@ -26,7 +26,7 @@
         {
           "path": "../botbod-esp32.bin",
           "offset": 131072,
-          "size": 3822352
+          "size": 3835888
         },
         {
           "path": "../sage_philosopher_466.bbdv",

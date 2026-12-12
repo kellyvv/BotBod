@@ -1,6 +1,10 @@
 // BotBod 统一控制台前端 API 客户端与 WebSocket 实时事件流管理器
-// 自动携带同源凭据与 X-BotBod-CSRF 防跨站请求伪造令牌，提供结构化错误与指数退避重连。
+// 自动携带同源凭据、X-BotBod-Lang 当前语言头与 X-BotBod-CSRF 防跨站请求伪造令牌，提供结构化错误与指数退避重连。
 
+import { language as getConsoleLanguage } from "./console-i18n.js";
+import { LANG_HEADER_NAME, normalizeLang } from "./i18n-core.js";
+
+export { LANG_HEADER_NAME };
 export const CSRF_HEADER_NAME = "X-BotBod-CSRF";
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const CSRF_COOKIE_NAMES = ["botbod_csrf", "bb_csrf", "csrf_token"];
@@ -73,6 +77,7 @@ export function createConsoleApi({
   baseUrl = "",
   fetchImpl = (...args) => globalThis.fetch(...args),
   getCookie = () => (typeof document !== "undefined" ? document.cookie : ""),
+  getLanguage = () => getConsoleLanguage(),
   onUnauthorized = () => {},
   onCsrfUpdate = () => {},
 } = {}) {
@@ -105,7 +110,18 @@ export function createConsoleApi({
 
   async function request(path, { method = "GET", body, headers = {}, expectBinary = false, signal } = {}) {
     const upper = method.toUpperCase();
-    const reqHeaders = { Accept: expectBinary ? "*/*" : "application/json", ...headers };
+    const safeHeaders = headers && typeof headers === "object" ? headers : {};
+    const hasExplicitLang = Object.keys(safeHeaders).some(
+      (key) => key.toLowerCase() === LANG_HEADER_NAME.toLowerCase(),
+    );
+    const activeLang = normalizeLang(
+      typeof getLanguage === "function" ? getLanguage() : getConsoleLanguage(),
+    );
+    const reqHeaders = {
+      Accept: expectBinary ? "*/*" : "application/json",
+      ...(hasExplicitLang ? {} : { [LANG_HEADER_NAME]: activeLang }),
+      ...safeHeaders,
+    };
     let reqBody;
 
     if (body !== undefined) {
@@ -378,18 +394,30 @@ export function createConsoleApi({
   };
 }
 
-// 依据当前页面或自定义基址构造 WebSocket 实时事件流地址。
-export function buildStreamWsUrl({ baseUrl = "", locationObj = globalThis.location } = {}) {
+// 依据当前页面或自定义基址构造 WebSocket 实时事件流地址（可选携带 lang 查询参数）。
+export function buildStreamWsUrl({
+  baseUrl = "",
+  locationObj = globalThis.location,
+  lang = "",
+} = {}) {
+  let wsUrl = "";
   if (baseUrl) {
     const clean = baseUrl.replace(/\/+$/, "");
-    if (/^wss?:\/\//i.test(clean)) return `${clean}/api/console/stream`;
-    if (/^https?:\/\//i.test(clean)) {
-      return `${clean.replace(/^http/i, "ws")}/api/console/stream`;
+    if (/^wss?:\/\//i.test(clean)) wsUrl = `${clean}/api/console/stream`;
+    else if (/^https?:\/\//i.test(clean)) {
+      wsUrl = `${clean.replace(/^http/i, "ws")}/api/console/stream`;
     }
   }
-  const proto = locationObj?.protocol === "https:" ? "wss:" : "ws:";
-  const host = locationObj?.host || "127.0.0.1:8080";
-  return `${proto}//${host}/api/console/stream`;
+  if (!wsUrl) {
+    const proto = locationObj?.protocol === "https:" ? "wss:" : "ws:";
+    const host = locationObj?.host || "127.0.0.1:8080";
+    wsUrl = `${proto}//${host}/api/console/stream`;
+  }
+  const cleanLang = typeof lang === "string" ? lang.trim() : "";
+  if (cleanLang) {
+    return `${wsUrl}?lang=${encodeURIComponent(normalizeLang(cleanLang))}`;
+  }
+  return wsUrl;
 }
 
 // WebSocket 断线指数退避重连客户端（自动限制最大退避窗口，彻底避免重连风暴）。
@@ -397,6 +425,7 @@ export function createConsoleStream({
   baseUrl = "",
   locationObj = globalThis.location,
   WebSocketImpl = globalThis.WebSocket,
+  getLanguage = null,
   minDelayMs = 1000,
   maxDelayMs = 30000,
   jitterRatio = 0.15,
@@ -408,6 +437,27 @@ export function createConsoleStream({
   let attempt = 0;
   let timer = null;
   let state = "disconnected";
+  let pendingLang = "";
+
+  const resolveStreamLang = () => {
+    if (pendingLang) return pendingLang;
+    if (typeof getLanguage === "function") {
+      const current = getLanguage();
+      return typeof current === "string" && current.trim() ? normalizeLang(current) : "";
+    }
+    return "";
+  };
+
+  const sendLangFrame = (socket, langCode) => {
+    if (!socket || typeof socket.send !== "function" || !langCode) return false;
+    if (typeof socket.readyState === "number" && socket.readyState !== 1) return false;
+    try {
+      socket.send(JSON.stringify({ type: "set_lang", lang: normalizeLang(langCode) }));
+      return true;
+    } catch {
+      return false;
+    }
+  };
 
   const emitStatus = (nextState, extra = {}) => {
     state = nextState;
@@ -445,7 +495,7 @@ export function createConsoleStream({
       return;
     }
     emitStatus(attempt === 0 ? "connecting" : "reconnecting");
-    const url = buildStreamWsUrl({ baseUrl, locationObj });
+    const url = buildStreamWsUrl({ baseUrl, locationObj, lang: resolveStreamLang() });
     let socket;
     try {
       socket = new WebSocketImpl(url);
@@ -459,6 +509,8 @@ export function createConsoleStream({
       if (ws !== socket) return;
       attempt = 0;
       emitStatus("connected");
+      const activeLang = resolveStreamLang();
+      if (activeLang) sendLangFrame(socket, activeLang);
     };
     const handleMessage = (ev) => {
       if (ws !== socket) return;
@@ -499,6 +551,11 @@ export function createConsoleStream({
       attempt = 0;
       clearTimer();
       openSocket();
+    },
+    setLang(nextLang) {
+      const normalized = normalizeLang(nextLang);
+      pendingLang = normalized;
+      return sendLangFrame(ws, normalized);
     },
     disconnect() {
       stopped = true;

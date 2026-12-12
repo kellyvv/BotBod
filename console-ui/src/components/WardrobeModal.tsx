@@ -19,7 +19,6 @@ import {
 } from "@/components/liquid-glass/glass-dialog";
 import { toast } from "@/components/liquid-glass/glass-toast";
 import {
-  i18n,
   type ConsoleApiClient,
   type DeviceItem,
   type WardrobeAutoRulesData,
@@ -28,6 +27,7 @@ import {
   type WardrobeOutfitMeta,
   type WardrobeState,
 } from "@/lib/consoleBridge";
+import { useConsoleStore } from "@/lib/useConsoleStore";
 
 interface WardrobeModalProps {
   api: ConsoleApiClient;
@@ -37,7 +37,7 @@ interface WardrobeModalProps {
 
 const DEFAULT_WARDROBE: WardrobeState = {
   outfit_id: "default",
-  outfit_name: "原版软绒白",
+  outfit_name: "Classic Plush",
   effect: "none",
   auto_enabled: false,
   installing: false,
@@ -60,28 +60,22 @@ const DEFAULT_AUTO_RULES: WardrobeAutoRulesData = {
   daily_pool: ["default", "french_mime", "raincoat"],
 };
 
-const PROMPT_IDEAS_ZH = [
-  "宇航员太空服",
-  "红色锦绣汉服",
-  "复古侦探风衣",
-  "赛博霓虹机甲",
-  "星空魔法师斗篷",
-];
-
-const PROMPT_IDEAS_EN = [
-  "Astronaut spacesuit",
-  "Red embroidered hanfu",
-  "Vintage detective trench coat",
-  "Cyber neon armor",
-  "Starry wizard cloak",
-];
+const PROMPT_IDEA_KEYS = [
+  "wardrobe.idea1",
+  "wardrobe.idea2",
+  "wardrobe.idea3",
+  "wardrobe.idea4",
+  "wardrobe.idea5",
+] as const;
 
 function OutfitPortrait({
   outfit,
+  isZh,
   sizeClass = "size-24",
   active = false,
 }: {
   outfit: WardrobeOutfitMeta | null;
+  isZh: boolean;
   sizeClass?: string;
   active?: boolean;
 }) {
@@ -90,6 +84,10 @@ function OutfitPortrait({
   useEffect(() => {
     setImgFailed(false);
   }, [outfit?.id, outfit?.cover_url]);
+
+  const outfitLabel = isZh
+    ? outfit?.name_zh || outfit?.name_en || "60 FPS"
+    : outfit?.name_en || outfit?.name_zh || "60 FPS";
 
   return (
     <div
@@ -102,7 +100,7 @@ function OutfitPortrait({
       {outfit?.cover_url && !imgFailed ? (
         <img
           src={outfit.cover_url}
-          alt={outfit.name_zh}
+          alt={outfitLabel}
           className="size-full object-cover"
           onError={() => setImgFailed(true)}
         />
@@ -117,7 +115,7 @@ function OutfitPortrait({
             className="size-3 rounded-full"
             style={{ backgroundColor: outfit?.accent || "#e2e8f0" }}
           />
-          <span className="px-2 leading-tight">{outfit?.name_zh || "60 FPS"}</span>
+          <span className="px-2 leading-tight">{outfitLabel}</span>
         </div>
       )}
     </div>
@@ -125,6 +123,8 @@ function OutfitPortrait({
 }
 
 export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
+  const { lang, t } = useConsoleStore();
+  const isZh = lang === "zh-CN";
   const [catalog, setCatalog] = useState<WardrobeCatalogData | null>(null);
   const [wardrobe, setWardrobe] = useState<WardrobeState>(DEFAULT_WARDROBE);
   const [autoRules, setAutoRules] = useState<WardrobeAutoRulesData>(DEFAULT_AUTO_RULES);
@@ -138,7 +138,16 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
   const [feedback, setFeedback] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
 
   const nodeId = device?.node_id ?? null;
-  const isEn = i18n.current() === "en";
+  const pickOutfitName = useCallback(
+    (o: { name_zh?: string; name_en?: string } | null | undefined, fallback = "") =>
+      isZh ? o?.name_zh || o?.name_en || fallback : o?.name_en || o?.name_zh || fallback,
+    [isZh],
+  );
+  const pickOutfitDesc = useCallback(
+    (o: WardrobeOutfitMeta | null | undefined) =>
+      isZh ? o?.description_zh || o?.description_en || "" : o?.description_en || o?.description_zh || "",
+    [isZh],
+  );
 
   const hasActiveJobs = useMemo(
     () =>
@@ -176,21 +185,21 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
         }
       } catch (err) {
         if (!silent) {
-          const msg = err instanceof Error ? err.message : "加载全身衣橱目录失败";
+          const msg = err instanceof Error ? err.message : t("wardrobe.loadFailed");
           setFeedback({ tone: "error", text: msg });
         }
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [api, nodeId],
+    [api, nodeId, t],
   );
 
   useEffect(() => {
     if (!nodeId) return;
     setFeedback(null);
     void refreshAll(false);
-  }, [nodeId, reloadTick, refreshAll]);
+  }, [nodeId, reloadTick, lang, refreshAll]);
 
   // 有进行中的 AI 定制任务或设备无线换装中时，每 2.5 秒轻量轮询实时进度
   useEffect(() => {
@@ -209,21 +218,18 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
   const handleInstallOutfit = useCallback(
     async (outfit: WardrobeOutfitMeta) => {
       if (!nodeId) return;
+      const outfitName = pickOutfitName(outfit, outfit.id);
       if (!outfit.ready) {
         setFeedback({
           tone: "error",
-          text: isEn
-            ? "Outfit media stream is not ready yet."
-            : `「${outfit.name_zh}」60 FPS 实体流包尚未就绪`,
+          text: t("wardrobe.errNotReady", { name: outfitName }),
         });
         return;
       }
       if (!liveOnline) {
         setFeedback({
           tone: "error",
-          text: isEn
-            ? "Device is offline. Connect over Wi-Fi to trigger wireless transform."
-            : "设备当前离线，请先确保微雪圆屏已连上局域网中枢后再一键无线变身。",
+          text: t("wardrobe.errOfflineTransform"),
         });
         return;
       }
@@ -236,19 +242,17 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
         });
         if (res.wardrobe) setWardrobe(res.wardrobe);
         setSummary(res.summary || "");
-        const msg = isEn
-          ? `Wireless transform started: ${outfit.name_en}`
-          : `已下发魔法变身：正在通过 Wi-Fi 为设备换上「${outfit.name_zh}」`;
+        const msg = t("wardrobe.okTransformStarted", { name: outfitName });
         setFeedback({ tone: "ok", text: msg });
         toast.success(msg);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "无线换装推送失败";
+        const msg = err instanceof Error ? err.message : t("wardrobe.errTransformFailed");
         setFeedback({ tone: "error", text: msg });
       } finally {
         setBusyKey(null);
       }
     },
-    [api, isEn, liveOnline, nodeId],
+    [api, liveOnline, nodeId, pickOutfitName, t],
   );
 
   const handleSelectEffect = useCallback(
@@ -257,7 +261,7 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
       if (!liveOnline) {
         setFeedback({
           tone: "error",
-          text: isEn ? "Device is offline." : "设备离线，上线后可即时叠加氛围粒子。",
+          text: t("wardrobe.errOfflineEffect"),
         });
         return;
       }
@@ -267,15 +271,15 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
         const res = await api.updateDeviceWardrobe(nodeId, { effect: effectId });
         if (res.wardrobe) setWardrobe(res.wardrobe);
         setSummary(res.summary || "");
-        toast.success(res.summary || (isEn ? "Atmosphere updated" : "氛围粒子已更新"));
+        toast.success(res.summary || t("wardrobe.okEffectUpdated"));
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "氛围粒子切换失败";
+        const msg = err instanceof Error ? err.message : t("wardrobe.errEffectFailed");
         setFeedback({ tone: "error", text: msg });
       } finally {
         setBusyKey(null);
       }
     },
-    [api, isEn, liveOnline, nodeId],
+    [api, liveOnline, nodeId, t],
   );
 
   const handleResetDefault = useCallback(async () => {
@@ -286,16 +290,16 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
       const res = await api.updateDeviceWardrobe(nodeId, { clear_all: true });
       if (res.wardrobe) setWardrobe(res.wardrobe);
       setSummary(res.summary || "");
-      const msg = isEn ? "Switching back to Classic Plush" : "正在无损切回 16 剪辑原版软绒白";
+      const msg = t("wardrobe.okResetting");
       setFeedback({ tone: "ok", text: msg });
       toast.success(msg);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "恢复原版造型失败";
+      const msg = err instanceof Error ? err.message : t("wardrobe.errResetFailed");
       setFeedback({ tone: "error", text: msg });
     } finally {
       setBusyKey(null);
     }
-  }, [api, isEn, liveOnline, nodeId]);
+  }, [api, liveOnline, nodeId, t]);
 
   const handleSubmitCustom = useCallback(
     async (promptOverride?: string) => {
@@ -303,7 +307,7 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
       if (raw.length < 2) {
         setFeedback({
           tone: "error",
-          text: isEn ? "Please describe the outfit (at least 2 chars)." : "请输入至少 2 个字的服装描述（如：宇航员太空服）",
+          text: t("wardrobe.errPromptShort"),
         });
         return;
       }
@@ -317,19 +321,18 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
         });
         setCustomPrompt("");
         setJobs((prev) => [res.job, ...prev.filter((j) => j.job_id !== res.job.job_id)]);
-        const msg = isEn
-          ? `AI Studio started crafting "${res.job.name_en}". It will wirelessly push once ready.`
-          : `已启动 AI 衣帽间定制「${res.job.name_zh}」，做好后将自动入库并无线推送设备亮相！`;
+        const jobName = pickOutfitName(res.job, raw);
+        const msg = t("wardrobe.okCustomStarted", { name: jobName });
         setFeedback({ tone: "ok", text: msg });
         toast.success(msg);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "启动 AI 定制新衣失败";
+        const msg = err instanceof Error ? err.message : t("wardrobe.errCustomFailed");
         setFeedback({ tone: "error", text: msg });
       } finally {
         setBusyKey(null);
       }
     },
-    [api, customPrompt, isEn, nodeId],
+    [api, customPrompt, nodeId, pickOutfitName, t],
   );
 
   const handleDeleteCustom = useCallback(
@@ -339,15 +342,15 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
       try {
         await api.deleteCustomWardrobe(outfit.id);
         await refreshAll(true);
-        toast.success(isEn ? "Custom outfit deleted" : `已移出自定义套装「${outfit.name_zh}」`);
+        toast.success(t("wardrobe.okDeleted", { name: pickOutfitName(outfit, outfit.id) }));
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "删除套装失败";
+        const msg = err instanceof Error ? err.message : t("wardrobe.errDeleteFailed");
         setFeedback({ tone: "error", text: msg });
       } finally {
         setBusyKey(null);
       }
     },
-    [api, isEn, refreshAll],
+    [api, pickOutfitName, refreshAll, t],
   );
 
   const handleSaveAutoRules = useCallback(
@@ -362,25 +365,19 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
         const appliedCount = res.applied_nodes?.length || 0;
         const msg = applyNow
           ? appliedCount > 0
-            ? isEn
-              ? `Auto wardrobe rule applied to ${appliedCount} device(s).`
-              : `自动穿搭规则已生效，已向 ${appliedCount} 台设备触发无线换装`
-            : isEn
-              ? "Auto rules saved (current outfit already matches)."
-              : "自动穿搭规则已保存（当前造型已符合规则）"
-          : isEn
-            ? "Auto wardrobe rules updated."
-            : "自动穿搭规则已同步至设备";
+            ? t("wardrobe.okAutoApplied", { count: appliedCount })
+            : t("wardrobe.okAutoSavedMatch")
+          : t("wardrobe.okAutoUpdated");
         setFeedback({ tone: "ok", text: msg });
         if (applyNow) toast.success(msg);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "更新自动穿搭规则失败";
+        const msg = err instanceof Error ? err.message : t("wardrobe.errAutoRulesFailed");
         setFeedback({ tone: "error", text: msg });
       } finally {
         setBusyKey(null);
       }
     },
-    [api, autoRules, isEn],
+    [api, autoRules, t],
   );
 
   return (
@@ -396,9 +393,7 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
           <div className="min-w-0 flex-1 space-y-1.5">
             <GlassDialogTitle className="flex flex-wrap items-center gap-2 leading-snug">
               <HugeiconsIcon icon={SparklesIcon} className="size-5 shrink-0 text-amber-500" />
-              <span>
-                {isEn ? "My Wardrobe · 60 FPS Full-Body Studio" : "我的衣橱 · 60 FPS 全身一体化变装"}
-              </span>
+              <span>{t("wardrobe.title")}</span>
               {device ? (
                 <span className="rounded-full bg-slate-900/5 px-2.5 py-0.5 text-xs font-normal text-slate-600 dark:bg-white/10 dark:text-slate-300">
                   {device.display_name || device.node_id}
@@ -406,9 +401,7 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
               ) : null}
             </GlassDialogTitle>
             <GlassDialogDescription className="mt-0! text-xs leading-relaxed">
-              {isEn
-                ? "True 3D full-body 60 FPS outfits streamed wirelessly over Wi-Fi with zero 2D sticker look—plus on-demand AI tailoring."
-                : "影视级 3D 全身一体化 60 FPS 活体穿搭，经 Wi-Fi 无线流式写入并伴随 60 FPS 魔法星光变身转场亮相，告别扁平贴纸感。"}
+              {t("wardrobe.subtitle")}
             </GlassDialogDescription>
           </div>
           <GlassButton
@@ -419,7 +412,7 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
             onClick={() => setReloadTick((v) => v + 1)}
           >
             <HugeiconsIcon icon={RefreshIcon} className="size-3.5" />
-            <span>{isEn ? "Refresh" : "刷新状态"}</span>
+            <span>{t("wardrobe.refreshBtn")}</span>
           </GlassButton>
         </div>
 
@@ -428,28 +421,29 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
 
           {loading && !catalog ? (
             <div className="py-14 text-center text-sm text-slate-500 dark:text-slate-400">
-              {isEn ? "Loading full-body wardrobe catalog…" : "正在加载全身衣橱目录与设备状态…"}
+              {t("wardrobe.loading")}
             </div>
           ) : !catalog ? (
             <div className="space-y-3 py-10 text-center text-sm text-slate-500 dark:text-slate-400">
-              <div>{isEn ? "Unable to load wardrobe catalog." : "暂未获取到衣橱目录。"}</div>
+              <div>{t("wardrobe.loadEmpty")}</div>
               <GlassButton size="sm" material="tinted" onClick={() => setReloadTick((v) => v + 1)}>
-                {isEn ? "Retry" : "重新加载"}
+                {t("wardrobe.reloadBtn")}
               </GlassButton>
             </div>
           ) : (
             <>
               {/* 当前穿戴总览卡 + 氛围粒子快捷条 */}
               <div className="grid grid-cols-1 gap-4 rounded-2xl border border-slate-900/10 bg-white/55 p-4 dark:border-white/10 dark:bg-white/[0.03] md:grid-cols-[120px_1fr]">
-                <OutfitPortrait outfit={currentOutfit} sizeClass="size-24" active />
+                <OutfitPortrait outfit={currentOutfit} isZh={isZh} sizeClass="size-24" active />
                 <div className="flex flex-col justify-between gap-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <div className="flex items-center gap-2">
                         <span className="text-base font-semibold text-slate-900 dark:text-white">
-                          {isEn
-                            ? currentOutfit?.name_en || wardrobe.outfit_name
-                            : currentOutfit?.name_zh || wardrobe.outfit_name}
+                          {pickOutfitName(
+                            currentOutfit,
+                            wardrobe.outfit_name || t("wardrobe.defaultOutfitName"),
+                          )}
                         </span>
                         <span
                           className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
@@ -460,19 +454,13 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                         >
                           {liveOnline
                             ? wardrobe.installing
-                              ? isEn
-                                ? `Transforming ${wardrobe.progress_pct}%`
-                                : `魔法变身中 ${wardrobe.progress_pct}%`
-                              : isEn
-                                ? "Online · Ready"
-                                : "在线 · 可秒换"
-                            : isEn
-                              ? "Offline"
-                              : "设备离线"}
+                              ? t("wardrobe.statusTransforming", { pct: wardrobe.progress_pct })
+                              : t("wardrobe.statusOnlineReady")
+                            : t("wardrobe.statusOffline")}
                         </span>
                       </div>
                       <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-                        {summary || currentOutfit?.description_zh}
+                        {summary || pickOutfitDesc(currentOutfit)}
                       </p>
                     </div>
                     <GlassButton
@@ -481,14 +469,14 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                       disabled={busyKey !== null || !liveOnline || wardrobe.outfit_id === "default"}
                       onClick={() => void handleResetDefault()}
                     >
-                      {isEn ? "Back to Original" : "切回原版软绒白"}
+                      {t("wardrobe.resetBtn")}
                     </GlassButton>
                   </div>
 
                   {/* 极简纯程序化氛围粒子条 */}
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="mr-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                      {isEn ? "Atmosphere:" : "氛围粒子:"}
+                      {t("wardrobe.atmosphereLabel")}
                     </span>
                     {catalog.effects.map((fx) => {
                       const active = wardrobe.effect === fx.id;
@@ -508,7 +496,7 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                             className="size-2 rounded-full"
                             style={{ backgroundColor: fx.accent }}
                           />
-                          <span>{isEn ? fx.name_en : fx.name_zh}</span>
+                          <span>{pickOutfitName(fx, fx.id)}</span>
                         </button>
                       );
                     })}
@@ -520,14 +508,10 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
                   <div className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                    {isEn
-                      ? `Full-Body 60 FPS Outfits (${catalog.outfits.length})`
-                      : `全身 60 FPS 穿搭库（共 ${catalog.outfits.length} 套）`}
+                    {t("wardrobe.outfitsHeader", { count: catalog.outfits.length })}
                   </div>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {isEn
-                      ? 'Voice: "Wear French mime" / "Put on yellow raincoat" / "Switch to pajamas"'
-                      : "语音口令示例：“穿法式默剧装” · “下雨了换小黄雨衣” · “晚上换睡衣” · “换回原版”"}
+                    {t("wardrobe.voiceExamples")}
                   </div>
                 </div>
 
@@ -547,7 +531,7 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                         {outfit.is_custom ? (
                           <button
                             type="button"
-                            title={isEn ? "Delete custom outfit" : "删除该自定义套装"}
+                            title={t("wardrobe.deleteCustomTitle")}
                             disabled={busyKey !== null}
                             onClick={() => void handleDeleteCustom(outfit)}
                             className="absolute right-2.5 top-2.5 rounded-full p-1 text-slate-400 hover:bg-rose-500/15 hover:text-rose-500"
@@ -557,7 +541,12 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                         ) : null}
 
                         <div>
-                          <OutfitPortrait outfit={outfit} sizeClass="size-28" active={isActive} />
+                          <OutfitPortrait
+                            outfit={outfit}
+                            isZh={isZh}
+                            sizeClass="size-28"
+                            active={isActive}
+                          />
                           <div className="mt-3 text-center">
                             <div className="flex items-center justify-center gap-1.5">
                               <span
@@ -565,15 +554,15 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                                 style={{ backgroundColor: outfit.accent }}
                               />
                               <span className="text-sm font-semibold text-slate-900 dark:text-white">
-                                {isEn ? outfit.name_en : outfit.name_zh}
+                                {pickOutfitName(outfit, outfit.id)}
                               </span>
                             </div>
                             <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                              {outfit.clip_count} {isEn ? "clips" : "剪辑"} · 60 FPS
+                              {outfit.clip_count} {t("wardrobe.clipsUnit")} · 60 FPS
                               {outfit.size_mb > 0 ? ` · ${outfit.size_mb.toFixed(1)} MB` : ""}
                             </div>
                             <p className="mt-1.5 line-clamp-2 min-h-[2.25rem] text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
-                              {outfit.description_zh}
+                              {pickOutfitDesc(outfit)}
                             </p>
                           </div>
                         </div>
@@ -587,20 +576,12 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                             onClick={() => void handleInstallOutfit(outfit)}
                           >
                             {isPushing
-                              ? isEn
-                                ? "Streaming…"
-                                : "推送变身中…"
+                              ? t("wardrobe.btnStreaming")
                               : isActive
-                                ? isEn
-                                  ? "Wearing · Re-apply"
-                                  : "当前穿戴 · 重新同步"
+                                ? t("wardrobe.btnWearingReapply")
                                 : outfit.ready
-                                  ? isEn
-                                    ? "Magic Transform"
-                                    : "一键魔法变身"
-                                  : isEn
-                                    ? "Not Packed"
-                                    : "未就绪"}
+                                  ? t("wardrobe.btnTransform")
+                                  : t("wardrobe.btnNotPacked")}
                           </GlassButton>
                         </div>
                       </div>
@@ -615,23 +596,17 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                 <div className="space-y-3 rounded-2xl border border-slate-900/10 bg-white/55 p-4 dark:border-white/10 dark:bg-white/[0.03]">
                   <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
                     <HugeiconsIcon icon={MagicWand01Icon} className="size-4 text-purple-500" />
-                    <span>{isEn ? "AI Infinite Tailoring Studio" : "AI 无限衣橱工坊 · 现做新衣"}</span>
+                    <span>{t("wardrobe.studioTitle")}</span>
                   </div>
                   <p className="text-xs text-slate-600 dark:text-slate-400">
-                    {isEn
-                      ? "Describe any outfit—Hub locks face proportions, renders 60 FPS clips, packs BBDV01, and wirelessly transforms your device."
-                      : "输入任意全身造型描述（也可直接语音说“帮我做一套宇航员太空服”），中枢后台锁脸定妆、渲染 60 FPS 动作并自动推送亮相。"}
+                    {t("wardrobe.studioDesc")}
                   </p>
                   <div className="flex gap-2">
                     <input
                       type="text"
                       value={customPrompt}
                       maxLength={120}
-                      placeholder={
-                        isEn
-                          ? "e.g. Astronaut spacesuit / Red hanfu…"
-                          : "输入想要的新造型，如：宇航员太空服、红色汉服…"
-                      }
+                      placeholder={t("wardrobe.studioPlaceholder")}
                       onChange={(e) => setCustomPrompt(e.target.value)}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" && busyKey === null) {
@@ -647,35 +622,34 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                       onClick={() => void handleSubmitCustom()}
                     >
                       {busyKey === "custom"
-                        ? isEn
-                          ? "Starting…"
-                          : "提交中…"
-                        : isEn
-                          ? "Tailor Now"
-                          : "AI 定制新衣"}
+                        ? t("wardrobe.studioStarting")
+                        : t("wardrobe.studioSubmit")}
                     </GlassButton>
                   </div>
 
                   {/* 快捷灵感胶囊 */}
                   <div className="flex flex-wrap gap-1.5">
-                    {(isEn ? PROMPT_IDEAS_EN : PROMPT_IDEAS_ZH).map((idea) => (
-                      <button
-                        key={idea}
-                        type="button"
-                        disabled={busyKey !== null}
-                        onClick={() => setCustomPrompt(idea)}
-                        className="rounded-full border border-purple-500/25 bg-purple-500/10 px-2.5 py-0.5 text-[11px] text-purple-700 transition hover:bg-purple-500/20 dark:text-purple-200"
-                      >
-                        + {idea}
-                      </button>
-                    ))}
+                    {PROMPT_IDEA_KEYS.map((ideaKey) => {
+                      const idea = t(ideaKey);
+                      return (
+                        <button
+                          key={ideaKey}
+                          type="button"
+                          disabled={busyKey !== null}
+                          onClick={() => setCustomPrompt(idea)}
+                          className="rounded-full border border-purple-500/25 bg-purple-500/10 px-2.5 py-0.5 text-[11px] text-purple-700 transition hover:bg-purple-500/20 dark:text-purple-200"
+                        >
+                          + {idea}
+                        </button>
+                      );
+                    })}
                   </div>
 
                   {/* 定制任务进度列表 */}
                   {jobs.length > 0 ? (
                     <div className="space-y-2 pt-1">
                       <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                        {isEn ? "Recent Tailoring Jobs" : "最近定制任务"}
+                        {t("wardrobe.recentJobsTitle")}
                       </div>
                       <div className="max-h-36 space-y-2 overflow-y-auto pr-1">
                         {jobs.slice(0, 5).map((job) => (
@@ -685,7 +659,7 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                           >
                             <div className="flex items-center justify-between gap-2">
                               <span className="font-medium text-slate-900 dark:text-white">
-                                {isEn ? job.name_en : job.name_zh}
+                                {pickOutfitName(job, job.outfit_id)}
                               </span>
                               <span
                                 className={`text-[11px] font-semibold ${
@@ -697,13 +671,9 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                                 }`}
                               >
                                 {job.status === "completed"
-                                  ? isEn
-                                    ? "Ready"
-                                    : "已入库"
+                                  ? t("wardrobe.jobReady")
                                   : job.status === "failed"
-                                    ? isEn
-                                      ? "Failed"
-                                      : "失败"
+                                    ? t("wardrobe.jobFailed")
                                     : `${job.progress_pct}%`}
                               </span>
                             </div>
@@ -720,7 +690,9 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                               />
                             </div>
                             <div className="mt-1 truncate text-[11px] text-slate-500 dark:text-slate-400">
-                              {job.error || job.detail || (isEn ? job.stage_label_en : job.stage_label_zh)}
+                              {(isZh ? job.error : job.error_en || job.error) ||
+                                (isZh ? job.detail : job.detail_en || job.detail) ||
+                                (isZh ? job.stage_label_zh : job.stage_label_en)}
                             </div>
                           </div>
                         ))}
@@ -733,7 +705,7 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                 <div className="space-y-3 rounded-2xl border border-slate-900/10 bg-white/55 p-4 dark:border-white/10 dark:bg-white/[0.03]">
                   <div className="flex items-center justify-between">
                     <span className="text-sm font-semibold text-slate-900 dark:text-white">
-                      {isEn ? "Auto Outfit Scheduler" : "每日 / 昼夜 / 天气自动换装"}
+                      {t("wardrobe.autoTitle")}
                     </span>
                     <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200">
                       <input
@@ -745,13 +717,15 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                         }
                         className="size-4 accent-amber-500"
                       />
-                      <span>{autoRules.auto_enabled ? (isEn ? "Enabled" : "已开启") : isEn ? "Off" : "已关闭"}</span>
+                      <span>
+                        {autoRules.auto_enabled ? t("wardrobe.autoEnabled") : t("wardrobe.autoOff")}
+                      </span>
                     </label>
                   </div>
 
                   <div className="space-y-2 text-xs text-slate-700 dark:text-slate-300">
                     <label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-900/10 bg-white/60 px-3 py-2 dark:border-white/10 dark:bg-black/20">
-                      <span>{isEn ? "Daily Outfit Rotation" : "每日穿搭自动轮换"}</span>
+                      <span>{t("wardrobe.autoDaily")}</span>
                       <input
                         type="checkbox"
                         checked={autoRules.daily_enabled}
@@ -765,9 +739,10 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
 
                     <label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-900/10 bg-white/60 px-3 py-2 dark:border-white/10 dark:bg-black/20">
                       <span>
-                        {isEn
-                          ? `Day/Night (${autoRules.night_start_hour}:00–${autoRules.night_end_hour}:00 Pajamas)`
-                          : `昼夜联动（${autoRules.night_start_hour}:00–${autoRules.night_end_hour}:00 自动星空睡衣）`}
+                        {t("wardrobe.autoDayNight", {
+                          start: autoRules.night_start_hour,
+                          end: autoRules.night_end_hour,
+                        })}
                       </span>
                       <input
                         type="checkbox"
@@ -782,7 +757,7 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
 
                     <div className="rounded-xl border border-slate-900/10 bg-white/60 p-3 dark:border-white/10 dark:bg-black/20">
                       <label className="flex cursor-pointer items-center justify-between">
-                        <span>{isEn ? "Weather-Linked Outfit (Rain → Raincoat)" : "天气联动（雨天自动小黄雨衣 + 细雨）"}</span>
+                        <span>{t("wardrobe.autoWeather")}</span>
                         <input
                           type="checkbox"
                           checked={autoRules.weather_enabled}
@@ -795,15 +770,15 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                       </label>
                       <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
                         <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                          {isEn ? "Current Weather:" : "当前天气:"}
+                          {t("wardrobe.autoWeatherCurrent")}
                         </span>
                         {(
                           catalog.weather_options || [
-                            { id: "clear", name_zh: "晴朗", name_en: "Clear" },
-                            { id: "cloudy", name_zh: "多云", name_en: "Cloudy" },
-                            { id: "rain", name_zh: "小雨", name_en: "Rain" },
-                            { id: "storm", name_zh: "雷阵雨", name_en: "Storm" },
-                            { id: "snow", name_zh: "下雪", name_en: "Snow" },
+                            { id: "clear", name_zh: t("wardrobe.weatherClear"), name_en: t("wardrobe.weatherClear") },
+                            { id: "cloudy", name_zh: t("wardrobe.weatherCloudy"), name_en: t("wardrobe.weatherCloudy") },
+                            { id: "rain", name_zh: t("wardrobe.weatherRain"), name_en: t("wardrobe.weatherRain") },
+                            { id: "storm", name_zh: t("wardrobe.weatherStorm"), name_en: t("wardrobe.weatherStorm") },
+                            { id: "snow", name_zh: t("wardrobe.weatherSnow"), name_en: t("wardrobe.weatherSnow") },
                           ]
                         ).map((w) => (
                           <button
@@ -822,7 +797,7 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                                 : "border-slate-900/10 bg-white/70 text-slate-600 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-300"
                             }`}
                           >
-                            {isEn ? w.name_en : w.name_zh}
+                            {pickOutfitName(w, w.id)}
                           </button>
                         ))}
                       </div>
@@ -836,7 +811,7 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
                       disabled={busyKey !== null || !autoRules.auto_enabled}
                       onClick={() => void handleSaveAutoRules({}, true)}
                     >
-                      {isEn ? "Evaluate & Apply Now" : "立即按规则评估换装"}
+                      {t("wardrobe.autoApplyNow")}
                     </GlassButton>
                   </div>
                 </div>
@@ -862,7 +837,7 @@ export function WardrobeModal({ api, device, onClose }: WardrobeModalProps) {
         </div>
 
         <GlassDialogFooter className="shrink-0">
-          <GlassDialogClose variant="quiet">{isEn ? "Done" : "完成"}</GlassDialogClose>
+          <GlassDialogClose variant="quiet">{t("wardrobe.doneBtn")}</GlassDialogClose>
         </GlassDialogFooter>
       </GlassDialogContent>
     </GlassDialog>
