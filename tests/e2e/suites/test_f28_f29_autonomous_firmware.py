@@ -122,7 +122,7 @@ def test_tc_f28_l1_02_botbod_esp32_no_wrap_and_host_harness_passes(
             esp_dir / "components" / "botbod_core" / "include",
         ],
         extra_flags=["-std=c11"],
-        link_libs=["m"],
+        link_libs=["m", "pthread"],
         sanitizers=False,
     )
     assert comp.succeeded, comp.stderr

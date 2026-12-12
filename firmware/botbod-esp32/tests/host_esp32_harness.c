@@ -369,6 +369,8 @@ int main(int argc, char **argv) {
         if (k == 0) {
             botbod_bbhd_engine_t eng;
             botbod_bbhd_surface_state_t surf;
+            memset(&eng, 0, sizeof(eng));
+            memset(&surf, 0, sizeof(surf));
             assert(botbod_bbhd_engine_load(&eng, &bbhd, stub_bbhd_decode, stub_bbhd_free, NULL));
             botbod_bbhd_surface_reset(&surf, 466u, 466u, 60u);
             uint16_t *canvas = (uint16_t *)calloc(466u * 466u, sizeof(uint16_t));

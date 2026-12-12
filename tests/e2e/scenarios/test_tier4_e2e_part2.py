@@ -1149,7 +1149,7 @@ def test_tc_l4_15_autonomous_firmware_bbpix01_and_compliance_pipeline(
             esp_dir / "components" / "botbod_core" / "include",
         ],
         extra_flags=["-std=c11"],
-        link_libs=["m"],
+        link_libs=["m", "pthread"],
         sanitizers=False,
     )
     assert esp_comp.succeeded, esp_comp.stderr
