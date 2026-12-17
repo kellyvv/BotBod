@@ -61,7 +61,13 @@ jobs:
             exit 0
           fi
           python -m pip install --upgrade pip
-          python -m pip install pytest pytest-asyncio numpy pillow pyyaml pydantic ruff websockets jsonschema cryptography
+          python -m pip install pytest pytest-asyncio numpy pillow pyyaml pydantic ruff websockets jsonschema cryptography httpx
+          if [ -f "hub/pyproject.toml" ]; then
+            python -m pip install -e ./hub
+          fi
+          if [ -f "adapters/_sdk/pyproject.toml" ]; then
+            python -m pip install --no-deps -e ./adapters/_sdk
+          fi
           python -m pip install --no-deps -e ./companion
           ruff check firmware companion web deploy --exclude "firmware/*/build" --exclude "firmware/*/managed_components"
           if [ -d "firmware" ] && find firmware \( -name "test_*.py" -o -name "*_test.py" \) | grep -q .; then
