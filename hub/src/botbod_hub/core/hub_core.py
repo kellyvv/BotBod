@@ -3210,6 +3210,7 @@ class HubCore:
                         default_bot,
                         reason="voice_switch_default",
                     )
+                self.clear_voice_switch_prev(request.node_id)
                 disp = self.router.get_bot_display_name(default_bot)
                 return await self._finish_local_turn_reply(
                     request=request,
@@ -3229,21 +3230,28 @@ class HubCore:
                 )
 
             if voice_route is not None and voice_route.mode == "switch_active":
+                prev_active = self.router.get_active_bot(request.node_id)
                 # 通用边缘反向通道预检：目标代理已注册但离线时直接语音提示并保持原助手，避免静默切入
                 if self.edge_bridge.is_registered(
                     target_bot_id
                 ) and not self.edge_bridge.is_connected(target_bot_id):
+                    if prev_active and prev_active != target_bot_id:
+                        self._clear_stale_listening_state(
+                            request.node_id,
+                            prev_active,
+                            request.turn_id,
+                            reason="edge_offline",
+                        )
                     disp = self.router.get_bot_display_name(target_bot_id)
                     return await self._finish_local_turn_reply(
                         request=request,
-                        bot_id=target_bot_id,
+                        bot_id=prev_active or target_bot_id,
                         session_id=session_id,
                         task_prefix="vsw",
                         reason="edge_offline",
                         reply_text=f"{disp} 当前离线，请先在对应设备上启动边缘代理后再试。",
                         transcript_text=transcript_text,
                     )
-                prev_active = self.router.get_active_bot(request.node_id)
                 if prev_active != target_bot_id:
                     if prev_active:
                         self._clear_stale_listening_state(
@@ -4081,6 +4089,11 @@ class HubCore:
         """返回全部可用 Bot 列表与当前节点唯一激活标记。"""
         return self.router.list_bots(node_id=node_id)
 
+    def clear_voice_switch_prev(self, node_id: str) -> None:
+        """清除指定节点记录的前序语音切换目标，防止显式切换后旧记录误触发回滚。"""
+        with self._lock:
+            self._last_voice_switch_prev.pop(node_id, None)
+
     async def switch_bot(
         self,
         node_id: str,
@@ -4089,7 +4102,10 @@ class HubCore:
         reason: str = "manual",
     ) -> BotSwitchResult:
         """动态切换节点激活 Bot（目标不存在返回 BOT_NOT_FOUND，且不破坏旧 Bot 挂起审批）。"""
-        return self.router.switch_bot(node_id, target_bot_id, reason=reason)
+        res = self.router.switch_bot(node_id, target_bot_id, reason=reason)
+        if res.ok and reason != "voice_switch":
+            self.clear_voice_switch_prev(node_id)
+        return res
 
     def _sanitize_adapter_session_id(self, raw_session_id: str | None, node_id: str) -> str:
         candidate = raw_session_id or f"mcp-{node_id}"

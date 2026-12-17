@@ -530,7 +530,12 @@ class McpOAuthServer:
                 rt_hash = str(rec.get("refresh_token_hash") or "")
                 if rt_hash and rt_exp > now:
                     self._refresh_index[rt_hash] = stored_key
-                if exp > now and not access_revoked and _is_sha256_hex(stored_key):
+                if (
+                    exp > now
+                    and not access_revoked
+                    and granted_scope
+                    and _is_sha256_hex(stored_key)
+                ):
                     self._verifier.register_opaque_token_hash(
                         stored_key,
                         bot_id=str(rec.get("bot_id") or "openai-dots-mcp"),
@@ -1042,29 +1047,45 @@ class McpOAuthServer:
 
             rt_hash = _sha256_hex(refresh_token)
             with self._lock:
-                old_access_key = self._refresh_index.pop(rt_hash, None)
+                old_access_key = self._refresh_index.get(rt_hash)
                 if old_access_key is None:
                     return 400, {
                         "error": "invalid_grant",
                         "error_description": t("oauth.error.invalid_refresh_token", lang=lang),
                     }
-                old_rec = self._tokens.pop(old_access_key, None)
-                self._verifier.revoke_opaque_token_hash(old_access_key)
+                old_rec = self._tokens.get(old_access_key)
                 if (
                     old_rec is None
-                    or old_rec.get("client_id") != client_id
                     or int(old_rec.get("refresh_expires_at") or 0) < int(time.time())
                 ):
+                    self._refresh_index.pop(rt_hash, None)
+                    self._tokens.pop(old_access_key, None)
+                    self._verifier.revoke_opaque_token_hash(old_access_key)
                     self._persist_locked()
                     return 400, {
                         "error": "invalid_grant",
                         "error_description": t("oauth.error.expired_refresh_token", lang=lang),
                     }
+                # 确认 client_id 归属匹配后再消费并吊销旧令牌，避免误毁合法刷新令牌
+                if old_rec.get("client_id") != client_id:
+                    return 400, {
+                        "error": "invalid_grant",
+                        "error_description": t("oauth.error.client_id_mismatch", lang=lang),
+                    }
                 prev_scope = str(old_rec.get("scope") or "").strip()
+                granted_scope = _normalize_granted_scope(prev_scope) if prev_scope else ""
+                if not granted_scope:
+                    return 400, {
+                        "error": "invalid_scope",
+                        "error_description": "Refresh token has no valid supported scope",
+                    }
+                self._refresh_index.pop(rt_hash, None)
+                self._tokens.pop(old_access_key, None)
+                self._verifier.revoke_opaque_token_hash(old_access_key)
                 tok_resp = self._mint_token_pair_locked(
                     client_id=client_id,
                     bot_id=str(old_rec.get("bot_id") or "openai-dots-mcp"),
-                    scope=prev_scope or _FULL_SCOPE_STR,
+                    scope=granted_scope,
                 )
             self._audit(
                 "mcp.oauth.refresh",

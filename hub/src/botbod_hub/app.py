@@ -243,6 +243,10 @@ def _resolve_oauth_public_key_material(raw: str) -> str:
             content = candidate.read_text(encoding="utf-8").strip()
             if not content:
                 raise ConfigError(f"OAuth 公钥文件为空: {cleaned}")
+            if "-----BEGIN " not in content:
+                raise ConfigError(
+                    f"OAuth 公钥文件缺少 PEM 头部: {cleaned}（拒绝回退为 HS256 对称密钥）"
+                )
             return content
     except OSError as exc:
         raise ConfigError(f"无法读取 OAuth 公钥文件 {cleaned}: {exc}") from exc

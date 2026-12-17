@@ -12,7 +12,7 @@ import sys
 import uuid
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -372,11 +372,13 @@ class StdioHostTransport(_BaseNdjsonStreamTransport):
         self,
         binary_path: Path | str,
         *,
+        extra_args: Sequence[str] = (),
         max_line_bytes: int = MAX_LINE_BYTES,
         platform_name: str | None = None,
     ) -> None:
         super().__init__(max_line_bytes=max_line_bytes)
         self._binary_path = Path(binary_path)
+        self._extra_args = tuple(str(arg) for arg in extra_args)
         self._platform_name = platform_name
         self._process: asyncio.subprocess.Process | None = None
         self._stderr_task: asyncio.Task[None] | None = None
@@ -445,6 +447,7 @@ class StdioHostTransport(_BaseNdjsonStreamTransport):
         try:
             proc = await asyncio.create_subprocess_exec(
                 str(self._binary_path),
+                *self._extra_args,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -594,6 +597,7 @@ class ReverseWsHostTransport(SkydiveTransport):
         self._pending: dict[str, _PendingRequest] = {}
         self._started: bool = False
         self._closed: bool = False
+        self._conn_generation: int = 0
 
     def __repr__(self) -> str:
         return (
@@ -690,9 +694,17 @@ class ReverseWsHostTransport(SkydiveTransport):
             await _invoke_event_handler(self._event_handler, frame)
 
     async def _on_state_change(self, connected: bool, peer_info: dict[str, Any]) -> None:
-        _ = peer_info
+        raw_gen = peer_info.get("generation") if isinstance(peer_info, Mapping) else None
+        gen = raw_gen if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
         if connected:
+            if gen is not None and gen > self._conn_generation:
+                self._conn_generation = gen
             return
+        # 忽略晚于新连接建立的旧代次断连事件，避免误杀新连接上的挂起请求
+        if gen is not None and gen < self._conn_generation:
+            return
+        if gen is not None and gen > self._conn_generation:
+            self._conn_generation = gen
         self._fail_all_pending(
             "edge_offline",
             "远端 macOS 边缘代理连接已断开",
@@ -802,6 +814,7 @@ class ReverseWsHostTransport(SkydiveTransport):
         )
         was_started = self._started
         self._started = False
+        self._conn_generation = 0
         if was_started:
             with contextlib.suppress(Exception):
                 unreg_fn = self._edge_bridge.unregister_channel
