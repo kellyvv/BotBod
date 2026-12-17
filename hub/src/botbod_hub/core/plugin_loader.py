@@ -249,25 +249,19 @@ def is_hub_version_compatible(spec: str, hub_version: str | None = None) -> bool
 class BotAdapterProtocol(Protocol):
     """北向适配器鸭子类型运行时协议（兼容 BotAdapter 子类与黑盒纯字典插件）。"""
 
-    async def health_check(self) -> HealthStatus | Mapping[str, Any]:
-        ...
+    async def health_check(self) -> HealthStatus | Mapping[str, Any]: ...
 
-    async def dispatch_turn(self, turn_ctx: Any) -> DispatchAck | Mapping[str, Any]:
-        ...
+    async def dispatch_turn(self, turn_ctx: Any) -> DispatchAck | Mapping[str, Any]: ...
 
-    async def cancel_task(self, task_id: str) -> CancelAck | Mapping[str, Any]:
-        ...
+    async def cancel_task(self, task_id: str) -> CancelAck | Mapping[str, Any]: ...
 
     async def submit_approval(
         self, approval_id: str, decision: Any
-    ) -> ApprovalAck | Mapping[str, Any]:
-        ...
+    ) -> ApprovalAck | Mapping[str, Any]: ...
 
-    async def subscribe_events(self, sink: Any) -> None:
-        ...
+    async def subscribe_events(self, sink: Any) -> None: ...
 
-    async def open_voice_stream(self, session: Any) -> VoiceStreamHandle | Mapping[str, Any]:
-        ...
+    async def open_voice_stream(self, session: Any) -> VoiceStreamHandle | Mapping[str, Any]: ...
 
 
 def _is_protected_module(mod_name: str) -> bool:
@@ -369,11 +363,7 @@ def normalize_webhook_response(res: Any) -> dict[str, Any]:
         raw_body = raw_map.get("body")
         body_obj = dict(raw_body) if isinstance(raw_body, Mapping) else dict(raw_map)
         raw_payload = raw_map.get("payload")
-        payload_obj = (
-            dict(raw_payload)
-            if isinstance(raw_payload, Mapping)
-            else body_obj
-        )
+        payload_obj = dict(raw_payload) if isinstance(raw_payload, Mapping) else body_obj
         out = dict(raw_map)
         out["status_code"] = status_val
         out["body"] = body_obj
@@ -465,11 +455,7 @@ class CapabilityGatedAdapterProxy:
         if method is not None:
             try:
                 sig = inspect.signature(method)
-                params = [
-                    p
-                    for p in sig.parameters.values()
-                    if p.name != "self"
-                ]
+                params = [p for p in sig.parameters.values() if p.name != "self"]
                 ann = str(params[-1].annotation) if params else ""
                 if ("dict" in ann or "Mapping" in ann) and "Any" not in ann:
                     return core_obj.to_abi_dict()
@@ -522,11 +508,7 @@ class CapabilityGatedAdapterProxy:
         if sdk_models is not None:
             sdk_cls = getattr(sdk_models, "ApprovalDecisionInput", None)
             abi_payload = decision.to_abi_dict(include_option_selection=True)
-            arg: Any = (
-                sdk_cls.model_validate(abi_payload)
-                if sdk_cls is not None
-                else abi_payload
-            )
+            arg: Any = sdk_cls.model_validate(abi_payload) if sdk_cls is not None else abi_payload
         else:
             arg = decision.to_abi_dict()
             method = getattr(self.adapter, "submit_approval", None)
@@ -769,6 +751,7 @@ def _instantiate_plugin_from_dir(
     *,
     media_resolver: Callable[[Any], Any] | None = None,
     edge_bridge: Any | None = None,
+    fail_fast: bool = False,
 ) -> Any:
     entrypoint = manifest.entrypoint
     if not entrypoint or ":" not in entrypoint:
@@ -818,6 +801,8 @@ def _instantiate_plugin_from_dir(
                     injected_kw["media_resolver"] = media_resolver
                 if edge_bridge is not None and "edge_bridge" in params:
                     injected_kw["edge_bridge"] = edge_bridge
+                if fail_fast and "fail_fast" in params:
+                    injected_kw["fail_fast"] = True
                 if "config" in params or any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
                 ):
@@ -846,6 +831,8 @@ def _instantiate_plugin_from_dir(
                     injected_kw["media_resolver"] = media_resolver
                 if edge_bridge is not None and "edge_bridge" in params:
                     injected_kw["edge_bridge"] = edge_bridge
+                if fail_fast and "fail_fast" in params:
+                    injected_kw["fail_fast"] = True
                 if "config" in params or any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
                 ):
@@ -923,9 +910,7 @@ def _merge_adapter_config(
                 merged["open_connector"] = oc_cfg
             else:
                 feishu_cfg = (
-                    dict(merged.get("feishu"))
-                    if isinstance(merged.get("feishu"), Mapping)
-                    else {}
+                    dict(merged.get("feishu")) if isinstance(merged.get("feishu"), Mapping) else {}
                 )
                 feishu_cfg.setdefault("base_url", endpoint_url)
                 merged["feishu"] = feishu_cfg
@@ -963,6 +948,7 @@ class PluginLoader:
         dispatch_timeout_s: float = 5.0,
         media_resolver: Callable[[Any], Any] | None = None,
         edge_bridge: Any | None = None,
+        fail_fast: bool = False,
     ) -> None:
         self._config = config
         self._hub_version = hub_version or getattr(botbod_hub, "__version__", "0.1.0")
@@ -976,6 +962,7 @@ class PluginLoader:
         self._dispatch_timeout_s = max(0.1, float(dispatch_timeout_s))
         self._media_resolver = media_resolver
         self._edge_bridge = edge_bridge
+        self._fail_fast = bool(fail_fast)
         self._manifest_schema = _load_manifest_schema()
         self._validator = jsonschema.Draft202012Validator(self._manifest_schema)
         self._lock = threading.RLock()
@@ -1147,6 +1134,7 @@ class PluginLoader:
                 merged_cfg,
                 media_resolver=self._media_resolver,
                 edge_bridge=self._edge_bridge,
+                fail_fast=self._fail_fast,
             )
         except Exception as exc:  # noqa: BLE001
             err_code = (

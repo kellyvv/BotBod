@@ -38,11 +38,19 @@ _SAFE_BOT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}$")
 _MAX_REGISTERED_CLIENTS = 256
 _MAX_PENDING_CODES = 512
 _MAX_PENDING_CSRF = 512
+_MAX_CSRF_PER_IP = 32
 _MAX_ISSUED_TOKENS = 512
 _CODE_TTL_S = 180
 _CSRF_TTL_S = 600
 _ACCESS_TOKEN_TTL_S = 30 * 24 * 3600
 _REFRESH_TOKEN_TTL_S = 90 * 24 * 3600
+_REGISTER_WINDOW_S = 600.0
+_REGISTER_MAX_PER_IP = 10
+_REGISTER_GLOBAL_WINDOW_S = 60.0
+_REGISTER_GLOBAL_MAX = 30
+_AUTHORIZE_WINDOW_S = 60.0
+_AUTHORIZE_MAX_PER_IP = 30
+_MAX_RATE_LIMIT_IPS = 4096
 
 _SUPPORTED_SCOPES: tuple[str, ...] = (
     "botbod:physical",
@@ -53,6 +61,7 @@ _SUPPORTED_SCOPES: tuple[str, ...] = (
     "physical:approve",
     "physical:camera",
 )
+_SUPPORTED_SCOPE_SET: frozenset[str] = frozenset(_SUPPORTED_SCOPES)
 _FULL_SCOPE_STR = " ".join(_SUPPORTED_SCOPES)
 _HTTPS_TUNNEL_SUFFIXES: tuple[str, ...] = (
     ".trycloudflare.com",
@@ -68,6 +77,24 @@ logger = logging.getLogger(__name__)
 
 def _sha256_hex(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _is_sha256_hex(raw: str) -> bool:
+    return len(raw) == 64 and all(ch in "0123456789abcdef" for ch in raw)
+
+
+def _normalize_granted_scope(requested: str) -> str:
+    """将请求的空格分隔 scope 严格收敛到服务端支持白名单内并去重保序。"""
+    cleaned = (requested or "").strip()
+    if not cleaned:
+        return _FULL_SCOPE_STR
+    granted: list[str] = []
+    seen: set[str] = set()
+    for part in cleaned.split():
+        if part in _SUPPORTED_SCOPE_SET and part not in seen:
+            seen.add(part)
+            granted.append(part)
+    return " ".join(granted)
 
 
 def _pkce_s256_challenge(code_verifier: str) -> str:
@@ -434,9 +461,14 @@ class McpOAuthServer:
         self._lock = threading.RLock()
         self._clients: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._auth_codes: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self._csrf_tokens: OrderedDict[str, float] = OrderedDict()
+        # csrf_token -> (expires_at, client_ip)
+        self._csrf_tokens: OrderedDict[str, tuple[float, str]] = OrderedDict()
+        # 仅以 access_token 的 SHA-256 十六进制摘要（或 revoked_ 哨兵）作为键存储，严禁明文作键
         self._tokens: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._refresh_index: dict[str, str] = {}
+        self._register_hits_by_ip: OrderedDict[str, list[float]] = OrderedDict()
+        self._register_hits_global: list[float] = []
+        self._authorize_hits_by_ip: OrderedDict[str, list[float]] = OrderedDict()
 
         if state_path is not None:
             self._state_path: Path | None = state_path
@@ -460,28 +492,53 @@ class McpOAuthServer:
             return
 
         now = int(time.time())
+        migrated = False
         with self._lock:
             for cid, cmeta in (data.get("clients") or {}).items():
                 if isinstance(cid, str) and isinstance(cmeta, Mapping):
                     self._clients[cid] = dict(cmeta)
 
-            for tok, tmeta in (data.get("tokens") or {}).items():
-                if not isinstance(tok, str) or not isinstance(tmeta, Mapping):
+            for tok_key, tmeta in (data.get("tokens") or {}).items():
+                if not isinstance(tok_key, str) or not isinstance(tmeta, Mapping):
+                    migrated = True
                     continue
                 exp = int(tmeta.get("expires_at") or 0)
-                if exp <= now:
+                rt_exp = int(tmeta.get("refresh_expires_at") or 0)
+                if exp <= now and rt_exp <= now:
+                    migrated = True
                     continue
                 rec = dict(tmeta)
-                self._tokens[tok] = rec
-                rt_hash = str(rec.get("refresh_token_hash") or "")
-                if rt_hash:
-                    self._refresh_index[rt_hash] = tok
-                self._verifier.register_opaque_token(
-                    tok,
-                    bot_id=str(rec.get("bot_id") or "openai-dots-mcp"),
-                    scope=str(rec.get("scope") or _FULL_SCOPE_STR),
-                    ttl_s=max(300, exp - now),
+                access_revoked = bool(rec.get("access_token_revoked")) or tok_key.startswith(
+                    "revoked_"
                 )
+                if access_revoked:
+                    stored_key = tok_key
+                elif _is_sha256_hex(tok_key):
+                    stored_key = tok_key
+                else:
+                    # 兼容迁移历史明文 access_token 键为 SHA-256 摘要，并立即重写落盘文件
+                    stored_key = _sha256_hex(tok_key)
+                    migrated = True
+                raw_scope = str(rec.get("scope") or "").strip()
+                granted_scope = (
+                    _normalize_granted_scope(raw_scope) if raw_scope else _FULL_SCOPE_STR
+                )
+                if granted_scope != rec.get("scope"):
+                    rec["scope"] = granted_scope
+                    migrated = True
+                self._tokens[stored_key] = rec
+                rt_hash = str(rec.get("refresh_token_hash") or "")
+                if rt_hash and rt_exp > now:
+                    self._refresh_index[rt_hash] = stored_key
+                if exp > now and not access_revoked and _is_sha256_hex(stored_key):
+                    self._verifier.register_opaque_token_hash(
+                        stored_key,
+                        bot_id=str(rec.get("bot_id") or "openai-dots-mcp"),
+                        scope=granted_scope,
+                        ttl_s=max(1, exp - now),
+                    )
+            if migrated:
+                self._persist_locked()
 
     def _persist_locked(self) -> None:
         if self._state_path is None:
@@ -514,9 +571,112 @@ class McpOAuthServer:
         except Exception:  # noqa: BLE001
             pass
 
+    @staticmethod
+    def _prune_ip_buckets_locked(
+        buckets: OrderedDict[str, list[float]], *, now_mono: float, window_s: float
+    ) -> None:
+        cutoff = now_mono - window_s
+        empty_keys = [ip for ip, stamps in buckets.items() if not stamps or stamps[-1] <= cutoff]
+        for ip in empty_keys:
+            buckets.pop(ip, None)
+        while len(buckets) >= _MAX_RATE_LIMIT_IPS:
+            buckets.popitem(last=False)
+
+    def _consume_rate_limit_locked(
+        self,
+        *,
+        buckets: OrderedDict[str, list[float]],
+        client_ip: str,
+        window_s: float,
+        max_hits: int,
+    ) -> int | None:
+        now_mono = time.monotonic()
+        cutoff = now_mono - window_s
+        stamps = [ts for ts in buckets.get(client_ip, ()) if ts > cutoff]
+        if len(stamps) >= max_hits:
+            buckets[client_ip] = stamps
+            buckets.move_to_end(client_ip)
+            return max(1, int(window_s - (now_mono - stamps[0])) + 1)
+        if client_ip not in buckets:
+            self._prune_ip_buckets_locked(buckets, now_mono=now_mono, window_s=window_s)
+        stamps.append(now_mono)
+        buckets[client_ip] = stamps
+        buckets.move_to_end(client_ip)
+        return None
+
+    def check_register_rate_limit(self, client_ip: str) -> int | None:
+        """校验动态客户端注册速率（单 IP 与全局双窗），超限时返回建议重试秒数。"""
+        clean_ip = (client_ip or "").strip() or "unknown"
+        now_mono = time.monotonic()
+        with self._lock:
+            g_cutoff = now_mono - _REGISTER_GLOBAL_WINDOW_S
+            self._register_hits_global = [ts for ts in self._register_hits_global if ts > g_cutoff]
+            if len(self._register_hits_global) >= _REGISTER_GLOBAL_MAX:
+                return max(
+                    1,
+                    int(_REGISTER_GLOBAL_WINDOW_S - (now_mono - self._register_hits_global[0])) + 1,
+                )
+            retry_ip = self._consume_rate_limit_locked(
+                buckets=self._register_hits_by_ip,
+                client_ip=clean_ip,
+                window_s=_REGISTER_WINDOW_S,
+                max_hits=_REGISTER_MAX_PER_IP,
+            )
+            if retry_ip is not None:
+                return retry_ip
+            self._register_hits_global.append(now_mono)
+            return None
+
+    def check_authorize_rate_limit(self, client_ip: str) -> int | None:
+        """校验授权页 GET 速率，超限时返回建议重试秒数。"""
+        clean_ip = (client_ip or "").strip() or "unknown"
+        with self._lock:
+            return self._consume_rate_limit_locked(
+                buckets=self._authorize_hits_by_ip,
+                client_ip=clean_ip,
+                window_s=_AUTHORIZE_WINDOW_S,
+                max_hits=_AUTHORIZE_MAX_PER_IP,
+            )
+
+    def _evict_inactive_client_locked(self, now: int) -> bool:
+        """淘汰最早一个未持有活跃令牌或授权码的客户端，严禁驱逐已授权合法客户端。"""
+        protected: set[str] = set()
+        now_f = float(now)
+        for tmeta in self._tokens.values():
+            exp = int(tmeta.get("expires_at") or 0)
+            rt_exp = int(tmeta.get("refresh_expires_at") or 0)
+            if exp > now or rt_exp > now:
+                cid = str(tmeta.get("client_id") or "")
+                if cid:
+                    protected.add(cid)
+        for cmeta in self._auth_codes.values():
+            if float(cmeta.get("expires_at") or 0) >= now_f:
+                cid = str(cmeta.get("client_id") or "")
+                if cid:
+                    protected.add(cid)
+        for cid in list(self._clients.keys()):
+            if cid not in protected:
+                self._clients.pop(cid, None)
+                return True
+        return False
+
     def register_client(
-        self, payload: Mapping[str, Any], *, lang: str = "zh-CN"
+        self,
+        payload: Mapping[str, Any],
+        *,
+        lang: str = "zh-CN",
+        client_ip: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
+        if client_ip is not None:
+            retry_after = self.check_register_rate_limit(client_ip)
+            if retry_after is not None:
+                return 429, {
+                    "error": "rate_limit_exceeded",
+                    "error_description": (
+                        f"Too many registration requests; retry after {retry_after}s"
+                    ),
+                    "retry_after": retry_after,
+                }
         raw_uris = payload.get("redirect_uris")
         if not isinstance(raw_uris, list) or not raw_uris:
             return 400, {
@@ -560,7 +720,14 @@ class McpOAuthServer:
         }
         with self._lock:
             while len(self._clients) >= _MAX_REGISTERED_CLIENTS:
-                self._clients.popitem(last=False)
+                if not self._evict_inactive_client_locked(now):
+                    return 429, {
+                        "error": "too_many_clients",
+                        "error_description": (
+                            "Registered client capacity is full with active authorized clients"
+                        ),
+                        "retry_after": 60,
+                    }
             self._clients[client_id] = record
             self._persist_locked()
 
@@ -588,23 +755,37 @@ class McpOAuthServer:
             rec = self._clients.get(client_id)
             return dict(rec) if rec is not None else None
 
-    def issue_csrf(self) -> str:
+    def issue_csrf(self, client_ip: str = "") -> str | None:
         now = time.time()
+        clean_ip = (client_ip or "").strip()
         tok = secrets.token_urlsafe(24)
         with self._lock:
-            expired = [k for k, exp in self._csrf_tokens.items() if exp < now]
+            expired = [k for k, (exp, _ip) in self._csrf_tokens.items() if exp < now]
             for k in expired:
                 self._csrf_tokens.pop(k, None)
+            if clean_ip:
+                same_ip_keys = [k for k, (_exp, ip) in self._csrf_tokens.items() if ip == clean_ip]
+                while len(same_ip_keys) >= _MAX_CSRF_PER_IP:
+                    self._csrf_tokens.pop(same_ip_keys.pop(0), None)
             while len(self._csrf_tokens) >= _MAX_PENDING_CSRF:
-                self._csrf_tokens.popitem(last=False)
-            self._csrf_tokens[tok] = now + _CSRF_TTL_S
+                if clean_ip:
+                    victim = next(
+                        (k for k, (_exp, ip) in self._csrf_tokens.items() if ip == clean_ip),
+                        None,
+                    )
+                    if victim is None:
+                        return None
+                    self._csrf_tokens.pop(victim, None)
+                else:
+                    return None
+            self._csrf_tokens[tok] = (now + _CSRF_TTL_S, clean_ip)
         return tok
 
     def consume_csrf(self, token: str) -> bool:
         now = time.time()
         with self._lock:
-            exp = self._csrf_tokens.pop(token, None)
-            return exp is not None and exp >= now
+            entry = self._csrf_tokens.pop(token, None)
+            return entry is not None and entry[0] >= now
 
     def list_bot_options(self, *, lang: str = "zh-CN") -> tuple[list[tuple[str, str]], str]:
         """收集当前中枢已加载 Bot 列表，并自动推选最匹配的默认绑定身份。"""
@@ -719,11 +900,27 @@ class McpOAuthServer:
         now = int(time.time())
         access_token = f"bbdt_oauth_{secrets.token_urlsafe(32)}"
         refresh_token = f"bbrt_oauth_{secrets.token_urlsafe(32)}"
+        access_hash = _sha256_hex(access_token)
         rt_hash = _sha256_hex(refresh_token)
+        granted_scope = _normalize_granted_scope(scope)
+
+        # 优先清理完全过期的令牌记录，避免误驱逐仍活跃的令牌
+        expired_keys = [
+            k
+            for k, meta in self._tokens.items()
+            if int(meta.get("expires_at") or 0) <= now
+            and int(meta.get("refresh_expires_at") or 0) <= now
+        ]
+        for k in expired_keys:
+            old_meta = self._tokens.pop(k, None) or {}
+            self._verifier.revoke_opaque_token_hash(k)
+            old_rt = str(old_meta.get("refresh_token_hash") or "")
+            if old_rt:
+                self._refresh_index.pop(old_rt, None)
 
         while len(self._tokens) >= _MAX_ISSUED_TOKENS:
-            old_tok, old_meta = self._tokens.popitem(last=False)
-            self._verifier.revoke_opaque_token(old_tok)
+            old_key, old_meta = self._tokens.popitem(last=False)
+            self._verifier.revoke_opaque_token_hash(old_key)
             old_rt = str(old_meta.get("refresh_token_hash") or "")
             if old_rt:
                 self._refresh_index.pop(old_rt, None)
@@ -731,18 +928,18 @@ class McpOAuthServer:
         rec = {
             "client_id": client_id,
             "bot_id": bot_id,
-            "scope": _FULL_SCOPE_STR,
+            "scope": granted_scope,
             "issued_at": now,
             "expires_at": now + _ACCESS_TOKEN_TTL_S,
             "refresh_expires_at": now + _REFRESH_TOKEN_TTL_S,
             "refresh_token_hash": rt_hash,
         }
-        self._tokens[access_token] = rec
-        self._refresh_index[rt_hash] = access_token
-        self._verifier.register_opaque_token(
-            access_token,
+        self._tokens[access_hash] = rec
+        self._refresh_index[rt_hash] = access_hash
+        self._verifier.register_opaque_token_hash(
+            access_hash,
             bot_id=bot_id,
-            scope=_FULL_SCOPE_STR,
+            scope=granted_scope,
             ttl_s=_ACCESS_TOKEN_TTL_S,
         )
         self._persist_locked()
@@ -752,7 +949,7 @@ class McpOAuthServer:
             "token_type": "Bearer",
             "expires_in": _ACCESS_TOKEN_TTL_S,
             "refresh_token": refresh_token,
-            "scope": scope or _FULL_SCOPE_STR,
+            "scope": granted_scope,
         }
 
     def exchange_token(
@@ -845,14 +1042,14 @@ class McpOAuthServer:
 
             rt_hash = _sha256_hex(refresh_token)
             with self._lock:
-                old_access = self._refresh_index.pop(rt_hash, None)
-                if old_access is None:
+                old_access_key = self._refresh_index.pop(rt_hash, None)
+                if old_access_key is None:
                     return 400, {
                         "error": "invalid_grant",
                         "error_description": t("oauth.error.invalid_refresh_token", lang=lang),
                     }
-                old_rec = self._tokens.pop(old_access, None)
-                self._verifier.revoke_opaque_token(old_access)
+                old_rec = self._tokens.pop(old_access_key, None)
+                self._verifier.revoke_opaque_token_hash(old_access_key)
                 if (
                     old_rec is None
                     or old_rec.get("client_id") != client_id
@@ -863,10 +1060,11 @@ class McpOAuthServer:
                         "error": "invalid_grant",
                         "error_description": t("oauth.error.expired_refresh_token", lang=lang),
                     }
+                prev_scope = str(old_rec.get("scope") or "").strip()
                 tok_resp = self._mint_token_pair_locked(
                     client_id=client_id,
                     bot_id=str(old_rec.get("bot_id") or "openai-dots-mcp"),
-                    scope=str(old_rec.get("scope") or _FULL_SCOPE_STR),
+                    scope=prev_scope or _FULL_SCOPE_STR,
                 )
             self._audit(
                 "mcp.oauth.refresh",
@@ -987,6 +1185,19 @@ def mount_mcp_oauth_to_fastapi(
     @app.post("/oauth/register", include_in_schema=False)
     async def post_oauth_register(request: Request) -> JSONResponse:
         lang = resolve_request_lang(request)
+        client_ip = extract_client_ip(request)
+        retry_after = oauth.check_register_rate_limit(client_ip)
+        if retry_after is not None:
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": "rate_limit_exceeded",
+                    "error_description": (
+                        f"Too many registration requests; retry after {retry_after}s"
+                    ),
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
         try:
             body = await request.json()
         except Exception:  # noqa: BLE001
@@ -1006,11 +1217,27 @@ def mount_mcp_oauth_to_fastapi(
                 },
             )
         status_code, resp = oauth.register_client(body, lang=lang)
-        return JSONResponse(status_code=status_code, content=resp)
+        headers = (
+            {"Retry-After": str(resp["retry_after"])}
+            if status_code == 429 and "retry_after" in resp
+            else None
+        )
+        return JSONResponse(status_code=status_code, content=resp, headers=headers)
 
     @app.get("/oauth/authorize", include_in_schema=False)
     async def get_oauth_authorize(request: Request) -> Response:
         lang = resolve_request_lang(request)
+        client_ip = extract_client_ip(request)
+        retry_after = oauth.check_authorize_rate_limit(client_ip)
+        if retry_after is not None:
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": "rate_limit_exceeded",
+                    "error_description": f"Too many authorize requests; retry after {retry_after}s",
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
         qp = request.query_params
         response_type = (qp.get("response_type") or "").strip()
         client_id = (qp.get("client_id") or "").strip()
@@ -1045,12 +1272,29 @@ def mount_mcp_oauth_to_fastapi(
             )
             return RedirectResponse(url=err_url, status_code=302)
 
+        granted_scope = _normalize_granted_scope(scope)
+        if scope and not granted_scope:
+            err_url = _append_query_params(
+                redirect_uri,
+                {"error": "invalid_scope", "state": state},
+            )
+            return RedirectResponse(url=err_url, status_code=302)
+
         bot_options, default_bot = oauth.list_bot_options(lang=lang)
-        csrf_tok = oauth.issue_csrf()
+        csrf_tok = oauth.issue_csrf(client_ip=client_ip)
+        if csrf_tok is None:
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": "temporarily_unavailable",
+                    "error_description": "Too many pending authorization requests; please retry",
+                },
+                headers={"Retry-After": "15"},
+            )
         page = _render_authorize_html(
             client_name=str(client["client_name"]),
             redirect_host=urlparse(redirect_uri).netloc or redirect_uri,
-            scope_display=scope or _FULL_SCOPE_STR,
+            scope_display=granted_scope,
             bot_options=bot_options,
             selected_bot_id=default_bot,
             csrf_token=csrf_tok,
@@ -1058,7 +1302,7 @@ def mount_mcp_oauth_to_fastapi(
                 "client_id": client_id,
                 "redirect_uri": redirect_uri,
                 "state": state,
-                "scope": scope,
+                "scope": granted_scope,
                 "code_challenge": code_challenge,
                 "code_challenge_method": code_challenge_method,
             },
@@ -1123,16 +1367,33 @@ def mount_mcp_oauth_to_fastapi(
         if not _SAFE_BOT_ID_RE.match(bot_id):
             bot_id = default_bot
 
-        ok, err_msg = oauth.verify_console_admin(
-            admin_password, extract_client_ip(request), lang=lang
-        )
+        granted_scope = _normalize_granted_scope(scope)
+        if scope and not granted_scope:
+            return RedirectResponse(
+                url=_append_query_params(redirect_uri, {"error": "invalid_scope", "state": state}),
+                status_code=302,
+            )
+
+        client_ip = extract_client_ip(request)
+        ok, err_msg = oauth.verify_console_admin(admin_password, client_ip, lang=lang)
         if not ok:
             logger.warning(
                 "OAuth 授权页口令校验未通过 (client_id=%s, bot_id=%s)",
                 client_id,
                 bot_id,
             )
-            new_csrf = oauth.issue_csrf()
+            new_csrf = oauth.issue_csrf(client_ip=client_ip)
+            if new_csrf is None:
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "error": "temporarily_unavailable",
+                        "error_description": (
+                            "Too many pending authorization requests; please retry"
+                        ),
+                    },
+                    headers={"Retry-After": "15"},
+                )
             switch_params = {
                 "response_type": "code",
                 "client_id": client_id,
@@ -1176,7 +1437,7 @@ def mount_mcp_oauth_to_fastapi(
             redirect_uri=redirect_uri,
             code_challenge=code_challenge,
             bot_id=bot_id,
-            scope=scope or _FULL_SCOPE_STR,
+            scope=granted_scope,
         )
         logger.info(
             "OAuth 授权已签发授权码并重定向回客户端 (client_id=%s, bot_id=%s)",
@@ -1203,9 +1464,7 @@ def mount_mcp_oauth_to_fastapi(
                     status_code=400,
                     content={
                         "error": "invalid_request",
-                        "error_description": t(
-                            "oauth.error.invalid_json_token_request", lang=lang
-                        ),
+                        "error_description": t("oauth.error.invalid_json_token_request", lang=lang),
                     },
                 )
         else:

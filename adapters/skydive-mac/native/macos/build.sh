@@ -78,11 +78,13 @@ fi
 mkdir -p "${BUILD_DIR}"
 
 echo "正在编译 botbod-skydive-host (${BUILD_MODE})..."
+TMP_BIN="${OUTPUT_BIN}.tmp.$$"
+trap 'rm -f "${TMP_BIN}"' EXIT
 swiftc \
   -swift-version 5 \
   "${OPT_FLAGS[@]}" \
   -module-name BotBodSkydiveHost \
-  -o "${OUTPUT_BIN}" \
+  -o "${TMP_BIN}" \
   "${SOURCES[@]}" \
   -framework Foundation \
   -framework AppKit \
@@ -90,7 +92,9 @@ swiftc \
   -framework Security \
   -framework Carbon
 
-chmod +x "${OUTPUT_BIN}"
+chmod +x "${TMP_BIN}"
+# 使用原子重命名替换目标文件，避免覆盖正在运行的 Mach-O 镜像导致 SIGKILL
+mv -f "${TMP_BIN}" "${OUTPUT_BIN}"
 SHA256="$(shasum -a 256 "${OUTPUT_BIN}" | awk '{print $1}')"
 
 echo "编译完成:"

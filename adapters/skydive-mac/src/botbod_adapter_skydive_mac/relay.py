@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import json
 import os
+import random
 import re
 import signal
 import socket
@@ -32,9 +33,13 @@ from typing import Any, Literal
 from urllib.parse import parse_qsl, urlsplit
 
 from .config import (
+    DEFAULT_HOST_BUNDLE_ID,
+    DEFAULT_SKYDIVE_BUNDLE_ID,
+    DEFAULT_TEAM_IDENTIFIER,
     EDGE_TOKEN_MAX_LENGTH,
     EDGE_TOKEN_MIN_LENGTH,
     MAX_LINE_BYTES,
+    build_minimal_subprocess_env,
     default_host_binary_path,
     normalize_socket_path,
     redact_skydive_text,
@@ -52,7 +57,13 @@ _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _FORBIDDEN_QUERY_KEYS: frozenset[str] = frozenset(
     {"token", "access_token", "auth", "authorization", "api_key"}
 )
-_AUTH_BACKOFF_CODES: frozenset[int] = frozenset({1008, 4003})
+_AUTH_BACKOFF_CODES: frozenset[int] = frozenset({403, 1008, 4003})
+_TARGET_OVERRIDE_DEFAULTS: dict[str, Any] = {
+    "host_bundle_id": DEFAULT_HOST_BUNDLE_ID,
+    "skydive_bundle_id": DEFAULT_SKYDIVE_BUNDLE_ID,
+    "team_identifier": DEFAULT_TEAM_IDENTIFIER,
+    "allow_unverified_host": False,
+}
 _SAFE_EDGE_ID_RE = re.compile(r"[^A-Za-z0-9._:@/-]+")
 _INITIAL_BACKOFF_S = 1.0
 _MAX_BACKOFF_S = 30.0
@@ -60,6 +71,7 @@ _STABLE_SESSION_S = 5.0
 _STOP_TIMEOUT_S = 2.0
 _LOCAL_RECONNECT_DELAY_S = 2.0
 _ONCE_PONG_TIMEOUT_S = 10.0
+_HEARTBEAT_PONG_TIMEOUT_S = 15.0
 _OUTBOUND_QUEUE_MAXSIZE = 256
 
 
@@ -151,6 +163,8 @@ def load_edge_token(
             raw_text = path.read_text(encoding="utf-8")
         except FileNotFoundError as exc:
             raise ValueError(f"未找到{source_desc}") from exc
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{source_desc} 不是合法的 UTF-8 文本文件") from exc
         except OSError as exc:
             raise ValueError(f"无法读取{source_desc}: {exc}") from exc
         if os.name == "posix" and stat.S_ISREG(st.st_mode) and (st.st_mode & 0o077):
@@ -209,6 +223,44 @@ def build_local_rejection(
     return None
 
 
+def sanitize_target_override_fields(req: dict[str, Any]) -> dict[str, Any] | None:
+    """拒绝并剥离下行控制帧中企图覆盖本机签名校验与目标包标识的字段。"""
+    for key, expected in _TARGET_OVERRIDE_DEFAULTS.items():
+        if key not in req:
+            continue
+        raw_val = req.pop(key)
+        if raw_val is None:
+            continue
+        if isinstance(expected, bool):
+            if raw_val is not expected:
+                return {
+                    "type": "response",
+                    "id": req.get("id"),
+                    "ok": False,
+                    "error": {
+                        "kind": "target_config_override_forbidden",
+                        "message": f"边缘代理拒绝下行帧覆盖本机安全校验字段: {key}",
+                        "submitted": False,
+                        "retryable": False,
+                    },
+                }
+        else:
+            cleaned = str(raw_val).strip()
+            if cleaned and cleaned != expected:
+                return {
+                    "type": "response",
+                    "id": req.get("id"),
+                    "ok": False,
+                    "error": {
+                        "kind": "target_config_override_forbidden",
+                        "message": f"边缘代理拒绝下行帧覆盖本机目标应用标识: {key}",
+                        "submitted": False,
+                        "retryable": False,
+                    },
+                }
+    return None
+
+
 def _import_websockets() -> Any:
     """按需加载 websockets 客户端库；缺失时输出中文安装指引并退出码 2。"""
     try:
@@ -229,6 +281,13 @@ def _extract_close_code(exc: BaseException) -> int | None:
     code = getattr(rcvd, "code", None) if rcvd is not None else None
     if isinstance(code, int):
         return code
+    response = getattr(exc, "response", None)
+    resp_status = getattr(response, "status_code", None) if response is not None else None
+    if isinstance(resp_status, int):
+        return resp_status
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        return status_code
     direct = getattr(exc, "code", None)
     return direct if isinstance(direct, int) else None
 
@@ -304,6 +363,7 @@ class _LocalHostBridge:
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    env=build_minimal_subprocess_env(),
                     limit=MAX_WS_FRAME_BYTES,
                 )
                 if proc.stdin is None or proc.stdout is None or proc.stderr is None:
@@ -400,10 +460,14 @@ class SkydiveEdgeRelay:
         disable_voice: bool = False,
         disable_tasks: bool = False,
         once: bool = False,
+        token_env: str = DEFAULT_TOKEN_ENV,
+        token_file: str | Path | None = None,
     ) -> None:
         self._hub_url = hub_url
         self._display_url = _safe_host_display(hub_url)
         self._token = token
+        self._token_env = token_env
+        self._token_file = token_file
         self._mode = mode
         self._edge_id = sanitize_edge_id(edge_id)
         self._heartbeat_s = max(0.0, float(heartbeat_s))
@@ -535,6 +599,14 @@ class SkydiveEdgeRelay:
                 if self._once:
                     continue
 
+                override_rej = sanitize_target_override_fields(parsed)
+                if override_rej is not None:
+                    _log("WARN", "已拦截企图覆盖本机签名校验或目标应用标识的下行帧")
+                    await ws_send(
+                        json.dumps(override_rej, ensure_ascii=False, separators=(",", ":"))
+                    )
+                    continue
+
                 rejection = build_local_rejection(
                     parsed,
                     disable_voice=self._disable_voice,
@@ -565,9 +637,17 @@ class SkydiveEdgeRelay:
         async def heartbeat() -> None:
             if self._heartbeat_s <= 0:
                 await asyncio.Future()
+            pong_timeout = min(_HEARTBEAT_PONG_TIMEOUT_S, max(5.0, self._heartbeat_s * 0.75))
             while True:
                 await asyncio.sleep(self._heartbeat_s)
+                pong_event.clear()
                 await ws_send('{"type":"edge_ping"}')
+                try:
+                    await asyncio.wait_for(pong_event.wait(), timeout=pong_timeout)
+                except TimeoutError as exc:
+                    raise TimeoutError(
+                        f"心跳超时：发送 edge_ping 后 {pong_timeout:.0f} 秒内未收到 edge_pong"
+                    ) from exc
 
         if self._once:
             # 单次连通性测试：仅校验握手与一次 edge_ping -> edge_pong，不触碰本机 Skydive
@@ -627,6 +707,11 @@ class SkydiveEdgeRelay:
             self._ws_connected = False
             self._clear_outbound_queue()
 
+        if close_code is None:
+            ws_code = getattr(ws, "close_code", None)
+            if isinstance(ws_code, int):
+                close_code = ws_code
+
         if self._stop_event.is_set():
             with contextlib.suppress(Exception):
                 await ws.close(code=1000, reason="relay_shutdown")
@@ -635,14 +720,19 @@ class SkydiveEdgeRelay:
         stable = (time.monotonic() - opened_at) >= _STABLE_SESSION_S or pong_event.is_set()
         return stable, close_code
 
+    def _reload_token_if_configured(self) -> None:
+        if self._token_file is None or not str(self._token_file).strip():
+            return
+        try:
+            latest = load_edge_token(token_env=self._token_env, token_file=self._token_file)
+            if latest != self._token:
+                self._token = latest
+                _log("INFO", "已从令牌文件重新加载更新后的边缘鉴权令牌")
+        except ValueError as exc:
+            _log("WARN", f"重连前重读令牌文件失败，暂沿用内存令牌: {self._sanitize_error(exc)}")
+
     async def run(self) -> int:
         websockets = _import_websockets()
-        headers = {
-            "Authorization": f"Bearer {self._token}",
-            "X-BotBod-Edge-Id": self._edge_id,
-            "X-BotBod-Edge-Version": RELAY_VERSION,
-            "X-BotBod-Edge-Platform": sys.platform,
-        }
 
         local_task: asyncio.Task[None] | None = None
         if not self._once:
@@ -655,6 +745,13 @@ class SkydiveEdgeRelay:
         exit_code = 0
         try:
             while not self._stop_event.is_set():
+                self._reload_token_if_configured()
+                headers = {
+                    "Authorization": f"Bearer {self._token}",
+                    "X-BotBod-Edge-Id": self._edge_id,
+                    "X-BotBod-Edge-Version": RELAY_VERSION,
+                    "X-BotBod-Edge-Platform": sys.platform,
+                }
                 close_code: int | None = None
                 stable = False
                 try:
@@ -690,7 +787,8 @@ class SkydiveEdgeRelay:
                     backoff_s = _MAX_BACKOFF_S
                 elif close_code == 4001:
                     _log("WARN", "当前连接已被同一 bot_id 的新边缘连接替换（4001），稍后重试")
-                    wait_s = backoff_s
+                    jitter = random.uniform(0.5, 1.5)
+                    wait_s = min(_MAX_BACKOFF_S, backoff_s * jitter)
                     backoff_s = min(backoff_s * 2.0, _MAX_BACKOFF_S)
                 else:
                     if stable:
@@ -712,17 +810,17 @@ class SkydiveEdgeRelay:
 
     @staticmethod
     def _log_auth_hint(close_code: int) -> None:
-        if close_code == 1008:
+        if close_code in {403, 1008}:
             _log(
                 "ERROR",
-                "中枢拒绝连接（关闭码 1008）：鉴权失败、通道未注册或 bot_id 不匹配。"
+                f"中枢拒绝连接（状态/关闭码 {close_code}）：鉴权失败、通道未注册或 bot_id 不匹配。"
                 "请核对中枢 reverse_ws 配置与 edge_token（已隐去原文），30 秒后重试。",
             )
         else:
             _log(
                 "ERROR",
                 "中枢已轮转该通道令牌（关闭码 4003）。"
-                "请更新本机令牌文件或环境变量后重启代理，30 秒后重试。",
+                "请更新本机令牌文件（重连将自动重读）或重启代理，30 秒后重试。",
             )
 
 
@@ -857,6 +955,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         disable_voice=bool(args.disable_voice),
         disable_tasks=bool(args.disable_tasks),
         once=bool(args.once),
+        token_env=args.token_env,
+        token_file=args.token_file,
     )
     return _run_relay_loop(relay)
 

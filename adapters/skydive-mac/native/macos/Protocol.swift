@@ -19,6 +19,7 @@ enum HostConstants {
     static let replyWindowTitle = "BotBod Skydive Result"
     static let probePrefix = "Task: "
     static let maxLineBytes = 2 * 1024 * 1024
+    static let maxReplyTextBytes = 1024 * 1024
     static let defaultTimeoutSeconds: Double = 90.0
     static let minTimeoutSeconds: Double = 5.0
     static let maxTimeoutSeconds: Double = 1800.0
@@ -146,22 +147,24 @@ struct HostRequest: Decodable {
         case keepOpen = "keep_open"
     }
 
-    /// 合并请求中的覆盖字段并生成生效的目标配置。
-    func targetConfig() -> TargetConfig {
-        let hostID = (hostBundleID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-        let skyID = (skydiveBundleID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-        let teamID = (teamIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-        return TargetConfig(
-            hostBundleID: hostID ?? HostConstants.defaultHostBundleID,
-            skydiveBundleID: skyID ?? HostConstants.defaultSkydiveBundleID,
-            teamIdentifier: teamID ?? HostConstants.defaultTeamIdentifier,
-            allowUnverifiedHost: allowUnverifiedHost ?? HostConstants.defaultAllowUnverifiedHost
-        )
-    }
-
-    /// 判断请求是否显式提供了任意目标配置字段。
-    var hasTargetConfigOverride: Bool {
-        return hostBundleID != nil || skydiveBundleID != nil || teamIdentifier != nil || allowUnverifiedHost != nil
+    /// 校验下行请求是否试图覆盖本地锁定的签名校验或目标应用标识；允许传入完全相同的默认值以兼容旧版中枢。
+    func conflictsWithLockedConfig(_ locked: TargetConfig) -> String? {
+        if let allow = allowUnverifiedHost, allow != locked.allowUnverifiedHost {
+            return "allow_unverified_host"
+        }
+        if let rawHost = hostBundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawHost.isEmpty, rawHost != locked.hostBundleID {
+            return "host_bundle_id"
+        }
+        if let rawSky = skydiveBundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawSky.isEmpty, rawSky != locked.skydiveBundleID {
+            return "skydive_bundle_id"
+        }
+        if let rawTeam = teamIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTeam.isEmpty, rawTeam != locked.teamIdentifier {
+            return "team_identifier"
+        }
+        return nil
     }
 }
 

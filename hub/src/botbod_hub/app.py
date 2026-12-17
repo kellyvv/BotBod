@@ -66,7 +66,11 @@ _LOGGER_NAMES: tuple[str, ...] = (
     "uvicorn.error",
     "uvicorn.access",
     "fastapi",
+    "httpx",
+    "httpcore",
 )
+
+_KEY_FILE_SUFFIXES: tuple[str, ...] = (".pem", ".pub", ".crt", ".cer", ".der", ".key")
 
 _TRUE_LITERALS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _FALSE_LITERALS: frozenset[str] = frozenset({"0", "false", "no", "off"})
@@ -157,6 +161,11 @@ def install_redacting_log_filters() -> None:
         for handler in lg.handlers:
             if not any(isinstance(flt, RedactingLogFilter) for flt in handler.filters):
                 handler.addFilter(shared_filter)
+    # 降低 httpx/httpcore 默认日志级别，避免完整出站 Webhook 回调路径写入中枢日志
+    for noisy_name in ("httpx", "httpcore"):
+        noisy_lg = logging.getLogger(noisy_name)
+        if noisy_lg.level == logging.NOTSET or noisy_lg.level < logging.WARNING:
+            noisy_lg.setLevel(logging.WARNING)
 
 
 def find_repo_root() -> Path | None:
@@ -212,14 +221,35 @@ def _dedupe_plugin_dirs(dirs: Sequence[Path]) -> list[Path]:
     return out
 
 
+def _looks_like_key_file_path(value: str) -> bool:
+    """判断配置字符串是否具有公钥/证书文件路径特征。"""
+    low = value.lower()
+    return (
+        "/" in value
+        or "\\" in value
+        or value.startswith("~")
+        or any(low.endswith(suffix) for suffix in _KEY_FILE_SUFFIXES)
+    )
+
+
 def _resolve_oauth_public_key_material(raw: str) -> str:
-    """若传入指向可读公钥或证书文件的路径，则自动读取文本内容防止被误判为 HS256 密钥。"""
+    """读取公钥或证书文件内容；若路径缺失或不可读则故障闭锁抛错，严禁退化为 HS256 对称密钥。"""
     cleaned = raw.strip()
     if not cleaned or "-----BEGIN " in cleaned or "\n" in cleaned:
         return cleaned
     candidate = Path(cleaned).expanduser()
-    if candidate.is_file():
-        return candidate.read_text(encoding="utf-8").strip()
+    try:
+        if candidate.is_file():
+            content = candidate.read_text(encoding="utf-8").strip()
+            if not content:
+                raise ConfigError(f"OAuth 公钥文件为空: {cleaned}")
+            return content
+    except OSError as exc:
+        raise ConfigError(f"无法读取 OAuth 公钥文件 {cleaned}: {exc}") from exc
+    if _looks_like_key_file_path(cleaned):
+        raise ConfigError(
+            f"OAuth 公钥文件不存在或不是普通文件: {cleaned}（拒绝回退为 HS256 对称密钥）"
+        )
     return cleaned
 
 
@@ -795,9 +825,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             status_code=400,
             content={
                 "code": "BAD_REQUEST",
-                "message": mask_secrets(
-                    t("http.error.decode_failed", lang=lang, error=str(exc))
-                ),
+                "message": mask_secrets(t("http.error.decode_failed", lang=lang, error=str(exc))),
             },
         )
 
@@ -991,9 +1019,7 @@ def create_app(
             or ""
         ).strip()
         extra_sec = (
-            resolved_cfg.extra_sections
-            if isinstance(resolved_cfg.extra_sections, Mapping)
-            else {}
+            resolved_cfg.extra_sections if isinstance(resolved_cfg.extra_sections, Mapping) else {}
         )
         webhook_secret = (
             os.environ.get("BOTBOD_BUILD_WEBHOOK_SECRET", "").strip()
@@ -1188,9 +1214,7 @@ def create_app(
             persist_path: Path | None = None
             if str(resolved_cfg.db_path) != ":memory:":
                 persist_path = (
-                    resolve_data_root(resolved_cfg)
-                    / "secrets"
-                    / "mcp_event_subscriptions.json"
+                    resolve_data_root(resolved_cfg) / "secrets" / "mcp_event_subscriptions.json"
                 )
             event_mgr = get_or_create_mcp_event_manager(
                 resolved_core,

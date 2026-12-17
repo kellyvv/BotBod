@@ -79,8 +79,10 @@ VoiceRouteMode = Literal["single_turn", "switch_active", "switch_default", "stop
 
 _SWITCH_DEFAULT_RE = re.compile(
     r"^(?:请)?(?:帮我)?(?:退回默认|切回默认|切换回默认|回到默认|恢复默认|"
+    r"(?:退回|切回|切换回|回到|恢复)默认(?:智能体|助手|模式|机器人|bot)|"
     r"退出当前模式|退出当前助手|退出当前对话模式|"
-    r"switch\s+back\s+to\s+default|back\s+to\s+default|return\s+to\s+default)"
+    r"(?:switch\s+back\s+to|back\s+to|return\s+to)\s+default"
+    r"(?:\s+(?:bot|assistant|agent|mode))?)"
     r"[。!！?？\s]*$",
     re.IGNORECASE,
 )
@@ -909,7 +911,9 @@ class BotRouter:
 
         with self._lock:
             self._node_active_bots[node_id] = target_bot_id
-            if reason == "console" or node_id in self._authoritative_node_bindings:
+            # 仅控制台显式切换（配套持久化写回 console/state.json）可更新权威绑定；
+            # 语音/手动会话级切换不覆写权威绑定，避免内存与磁盘状态分裂。
+            if reason == "console":
                 self._authoritative_node_bindings[node_id] = target_bot_id
 
         if self._memory is not None:

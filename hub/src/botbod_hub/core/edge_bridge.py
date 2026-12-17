@@ -34,6 +34,7 @@ if not any(isinstance(f, RedactingLogFilter) for f in logger.filters):
 EDGE_BRIDGE_SUBPROTOCOL = "botbod-edge.v1"
 EDGE_MIN_TOKEN_LENGTH = 32
 EDGE_MAX_FRAME_BYTES = 4 * 1024 * 1024  # 4 MiB 单帧上限
+_CLOSE_TIMEOUT_S = 3.0
 _BOT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$")
 _SAFE_HEADER_RE = re.compile(r"[^A-Za-z0-9._:@/-]+")
 
@@ -82,6 +83,9 @@ class _EdgeChannelSlot:
     websocket: WebSocket | None = None
     connected_at_ms: int | None = None
     peer_info: dict[str, Any] | None = None
+    generation: int = 0
+    owner: Any | None = None
+    loop: asyncio.AbstractEventLoop | None = None
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -118,16 +122,54 @@ class EdgeBridgeRegistry:
             )
 
     @staticmethod
-    def _schedule_close(ws: WebSocket, *, code: int, reason: str) -> None:
-        async def _close() -> None:
+    def _schedule_coro(
+        coro_factory: Callable[[], Awaitable[Any]],
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        async def _runner() -> None:
             with contextlib.suppress(Exception):
-                await ws.close(code=code, reason=reason)
+                await coro_factory()
 
         try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(_close())
+            running = asyncio.get_running_loop()
+            if loop is None or loop is running:
+                running.create_task(_runner())
+                return
         except RuntimeError:
             pass
+
+        if loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(lambda: loop.create_task(_runner()))
+
+    @classmethod
+    def _schedule_close(
+        cls,
+        ws: WebSocket,
+        *,
+        code: int,
+        reason: str,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        cls._schedule_coro(
+            lambda: asyncio.wait_for(ws.close(code=code, reason=reason), timeout=_CLOSE_TIMEOUT_S),
+            loop=loop,
+        )
+
+    @classmethod
+    def _schedule_state_change(
+        cls,
+        cb: EdgeStateCallback | None,
+        connected: bool,
+        info: dict[str, Any],
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        if cb is None:
+            return
+        payload = dict(info)
+        cls._schedule_coro(lambda: cb(connected, payload), loop=loop)
 
     def register_channel(
         self,
@@ -136,15 +178,23 @@ class EdgeBridgeRegistry:
         token: str,
         on_message: EdgeMessageCallback,
         on_state_change: EdgeStateCallback | None = None,
+        owner: Any | None = None,
     ) -> None:
-        """注册或刷新指定 bot_id 的边缘反向通道；若令牌发生轮转则平滑踢掉旧连接。"""
+        """注册或刷新指定 bot_id 的边缘反向通道；若令牌发生轮转则平滑踢掉旧连接并通知旧代次断连。"""
         clean_id = (bot_id or "").strip()
         if not _BOT_ID_RE.match(clean_id):
             raise ValueError(f"非法边缘通道 bot_id: {clean_id!r}")
         if not isinstance(token, str) or len(token.strip()) < EDGE_MIN_TOKEN_LENGTH:
             raise ValueError(f"边缘通道鉴权令牌长度不得少于 {EDGE_MIN_TOKEN_LENGTH} 个字符")
         digest = _hash_token(token.strip())
+        try:
+            cur_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            cur_loop = None
         stale_ws: WebSocket | None = None
+        stale_cb: EdgeStateCallback | None = None
+        stale_loop: asyncio.AbstractEventLoop | None = None
+        stale_info: dict[str, Any] = {}
         with self._lock:
             existing = self._slots.get(clean_id)
             if existing is None:
@@ -153,14 +203,31 @@ class EdgeBridgeRegistry:
                     token_digest=digest,
                     on_message=on_message,
                     on_state_change=on_state_change,
+                    owner=owner,
+                    loop=cur_loop,
                 )
             else:
                 rotated = not hmac.compare_digest(existing.token_digest, digest)
+                prev_cb = existing.on_state_change
                 existing.token_digest = digest
                 existing.on_message = on_message
                 existing.on_state_change = on_state_change
+                if owner is not None:
+                    existing.owner = owner
+                if cur_loop is not None:
+                    existing.loop = cur_loop
                 if rotated and existing.websocket is not None:
                     stale_ws = existing.websocket
+                    stale_cb = prev_cb
+                    stale_loop = existing.loop
+                    prev_peer = dict(existing.peer_info or {})
+                    stale_info = {
+                        "connected": False,
+                        "reason": "token_rotated",
+                        "edge_id": prev_peer.get("edge_id", "edge"),
+                        "generation": existing.generation,
+                    }
+                    existing.generation += 1
                     existing.websocket = None
                     existing.connected_at_ms = None
                     existing.peer_info = None
@@ -171,20 +238,85 @@ class EdgeBridgeRegistry:
                 final="allow",
                 reason="边缘通道令牌已轮转，已断开旧连接",
             )
-            self._schedule_close(stale_ws, code=4003, reason="token_rotated")
+            self._schedule_state_change(stale_cb, False, stale_info, loop=stale_loop)
+            self._schedule_close(stale_ws, code=4003, reason="token_rotated", loop=stale_loop)
 
-    async def unregister_channel(self, bot_id: str) -> None:
-        """注销指定 bot_id 的边缘反向通道并关闭当前活跃连接。"""
+    def rotate_close_if_token_changed(self, bot_id: str, new_token: str) -> bool:
+        """热重载卸载旧适配器前检测令牌变更：若已轮转则以 4003 主动关闭旧连接，避免误发 1001。"""
+        clean_id = (bot_id or "").strip()
+        clean_tok = (new_token or "").strip()
+        if not clean_id or len(clean_tok) < EDGE_MIN_TOKEN_LENGTH:
+            return False
+        new_digest = _hash_token(clean_tok)
+        stale_ws: WebSocket | None = None
+        stale_cb: EdgeStateCallback | None = None
+        stale_loop: asyncio.AbstractEventLoop | None = None
+        stale_info: dict[str, Any] = {}
+        with self._lock:
+            slot = self._slots.get(clean_id)
+            if slot is None or hmac.compare_digest(slot.token_digest, new_digest):
+                return False
+            slot.token_digest = new_digest
+            if slot.websocket is not None:
+                stale_ws = slot.websocket
+                stale_cb = slot.on_state_change
+                stale_loop = slot.loop
+                prev_peer = dict(slot.peer_info or {})
+                stale_info = {
+                    "connected": False,
+                    "reason": "token_rotated",
+                    "edge_id": prev_peer.get("edge_id", "edge"),
+                    "generation": slot.generation,
+                }
+                slot.generation += 1
+                slot.websocket = None
+                slot.connected_at_ms = None
+                slot.peer_info = None
+        if stale_ws is not None:
+            self._audit(
+                command="edge_bridge.token_rotated",
+                bot_id=clean_id,
+                final="allow",
+                reason="边缘通道令牌已轮转，已断开旧连接",
+            )
+            self._schedule_state_change(stale_cb, False, stale_info, loop=stale_loop)
+            self._schedule_close(stale_ws, code=4003, reason="token_rotated", loop=stale_loop)
+            return True
+        return False
+
+    async def unregister_channel(self, bot_id: str, *, owner: Any | None = None) -> None:
+        """注销指定 bot_id 的边缘反向通道并关闭当前活跃连接；传入 owner 时仅允许属主注销。"""
         clean_id = (bot_id or "").strip()
         ws: WebSocket | None = None
+        state_cb: EdgeStateCallback | None = None
+        info: dict[str, Any] = {}
         with self._lock:
-            slot = self._slots.pop(clean_id, None)
-            if slot is not None:
-                ws = slot.websocket
-                slot.websocket = None
+            slot = self._slots.get(clean_id)
+            if slot is None:
+                return
+            if owner is not None and slot.owner is not None and slot.owner is not owner:
+                return
+            self._slots.pop(clean_id, None)
+            ws = slot.websocket
+            state_cb = slot.on_state_change
+            prev_peer = dict(slot.peer_info or {})
+            info = {
+                "connected": False,
+                "reason": "channel_unregistered",
+                "edge_id": prev_peer.get("edge_id", "edge"),
+                "generation": slot.generation,
+            }
+            slot.generation += 1
+            slot.websocket = None
         if ws is not None:
+            if state_cb is not None:
+                with contextlib.suppress(Exception):
+                    await state_cb(False, info)
             with contextlib.suppress(Exception):
-                await ws.close(code=1001, reason="channel_unregistered")
+                await asyncio.wait_for(
+                    ws.close(code=1001, reason="channel_unregistered"),
+                    timeout=_CLOSE_TIMEOUT_S,
+                )
 
     def verify_token(self, bot_id: str, presented_token: str | None) -> bool:
         """常数时间比对指定 bot_id 的边缘 Bearer 令牌。"""
@@ -277,7 +409,9 @@ class EdgeBridgeRegistry:
         )
         await websocket.accept(subprotocol=chosen_proto)
 
+        presented_digest = _hash_token((presented or "").strip())
         now_ms = _now_ms()
+        running_loop = asyncio.get_running_loop()
         client_host = websocket.client.host if websocket.client is not None else ""
         peer_info: dict[str, Any] = {
             "connected": True,
@@ -292,25 +426,62 @@ class EdgeBridgeRegistry:
                 websocket.headers.get("x-botbod-edge-platform"), default="unknown"
             ),
             "remote_hint": _sanitize_header_value(client_host, default="unknown"),
-            "token_fingerprint": _token_fingerprint(_hash_token(presented or "")),
+            "token_fingerprint": _token_fingerprint(presented_digest),
         }
 
+        reject_code: int | None = None
+        reject_reason = ""
         replaced_ws: WebSocket | None = None
+        replaced_cb: EdgeStateCallback | None = None
+        replaced_info: dict[str, Any] = {}
         state_cb: EdgeStateCallback | None = None
+        conn_gen = 0
         with self._lock:
             slot = self._slots.get(clean_id)
             if slot is None:
-                await websocket.close(code=1008, reason="unregistered")
-                return
-            replaced_ws = slot.websocket
-            slot.websocket = websocket
-            slot.connected_at_ms = now_ms
-            slot.peer_info = peer_info
-            state_cb = slot.on_state_change
+                reject_code = 1008
+                reject_reason = "unregistered"
+            elif not hmac.compare_digest(slot.token_digest, presented_digest):
+                # accept() 期间发生令牌轮转：在锁内二次核验并拒绝绑定，锁外关闭
+                reject_code = 4003
+                reject_reason = "token_rotated"
+            else:
+                if slot.websocket is not None and slot.websocket is not websocket:
+                    replaced_ws = slot.websocket
+                    replaced_cb = slot.on_state_change
+                    prev_peer = dict(slot.peer_info or {})
+                    replaced_info = {
+                        "connected": False,
+                        "reason": "replaced",
+                        "edge_id": prev_peer.get("edge_id", "edge"),
+                        "generation": slot.generation,
+                    }
+                slot.generation += 1
+                conn_gen = slot.generation
+                peer_info["generation"] = conn_gen
+                slot.websocket = websocket
+                slot.connected_at_ms = now_ms
+                slot.peer_info = peer_info
+                slot.loop = running_loop
+                state_cb = slot.on_state_change
 
-        if replaced_ws is not None and replaced_ws is not websocket:
+        if reject_code is not None:
             with contextlib.suppress(Exception):
-                await replaced_ws.close(code=4001, reason="replaced")
+                await asyncio.wait_for(
+                    websocket.close(code=reject_code, reason=reject_reason),
+                    timeout=_CLOSE_TIMEOUT_S,
+                )
+            return
+
+        if replaced_ws is not None:
+            if replaced_cb is not None:
+                with contextlib.suppress(Exception):
+                    await replaced_cb(False, replaced_info)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    replaced_ws.close(code=4001, reason="replaced"),
+                    timeout=_CLOSE_TIMEOUT_S,
+                )
 
         self._audit(
             command="edge_bridge.connect",
@@ -321,9 +492,17 @@ class EdgeBridgeRegistry:
                 "edge_id": peer_info["edge_id"],
                 "platform": peer_info["platform"],
                 "token_fingerprint": peer_info["token_fingerprint"],
+                "generation": conn_gen,
             },
         )
-        if state_cb is not None:
+        with self._lock:
+            cur_slot = self._slots.get(clean_id)
+            still_current = (
+                cur_slot is not None
+                and cur_slot.websocket is websocket
+                and cur_slot.generation == conn_gen
+            )
+        if still_current and state_cb is not None:
             with contextlib.suppress(Exception):
                 await state_cb(True, dict(peer_info))
 
@@ -351,7 +530,11 @@ class EdgeBridgeRegistry:
                         pass
                 with self._lock:
                     cur_slot = self._slots.get(clean_id)
-                    if cur_slot is None or cur_slot.websocket is not websocket:
+                    if (
+                        cur_slot is None
+                        or cur_slot.websocket is not websocket
+                        or cur_slot.generation != conn_gen
+                    ):
                         break
                     msg_cb = cur_slot.on_message
                 with contextlib.suppress(Exception):
@@ -364,7 +547,11 @@ class EdgeBridgeRegistry:
             should_notify = False
             with self._lock:
                 cur_slot = self._slots.get(clean_id)
-                if cur_slot is not None and cur_slot.websocket is websocket:
+                if (
+                    cur_slot is not None
+                    and cur_slot.websocket is websocket
+                    and cur_slot.generation == conn_gen
+                ):
                     cur_slot.websocket = None
                     cur_slot.connected_at_ms = None
                     cur_slot.peer_info = None
@@ -376,13 +563,17 @@ class EdgeBridgeRegistry:
                     bot_id=clean_id,
                     final="allow",
                     reason="边缘反向通道已断开",
-                    extra={"edge_id": peer_info["edge_id"]},
+                    extra={"edge_id": peer_info["edge_id"], "generation": conn_gen},
                 )
                 if state_cb is not None:
                     with contextlib.suppress(Exception):
                         await state_cb(
                             False,
-                            {"connected": False, "edge_id": peer_info["edge_id"]},
+                            {
+                                "connected": False,
+                                "edge_id": peer_info["edge_id"],
+                                "generation": conn_gen,
+                            },
                         )
 
     async def close_all(self) -> None:

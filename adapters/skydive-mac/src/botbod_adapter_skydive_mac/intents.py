@@ -74,9 +74,7 @@ _STATUS_ZH_RE = re.compile(
     r"(?:状态|在干嘛|准备好了吗)"
     r"(?:怎么样|如何|吗|呢|呀|了)*$"
 )
-_STATUS_EN_RE = re.compile(
-    r"(?i)^(?:check\s+)?(?:skydive\s+)?(?:status|health(?:\s+check)?)$"
-)
+_STATUS_EN_RE = re.compile(r"(?i)^(?:check\s+)?(?:skydive\s+)?(?:status|health(?:\s+check)?)$")
 
 
 def _read_optional_str(turn_ctx: Any, field_name: str) -> str | None:
@@ -101,7 +99,7 @@ def classify_turn(turn_ctx: Any) -> ParsedIntent:
     original = raw_text.strip()
     cleaned = _EDGE_PUNCT_RE.sub("", original).strip()
     if not cleaned:
-        reason = "session_wake" if "session_wake" in summary else "empty_text"
+        reason = "session_wake" if "session_wake" in summary else "empty_punctuation"
         return ParsedIntent(action=SkydiveAction.START_VOICE, prompt="", reason=reason)
 
     compact_zh = _INNER_SEP_RE.sub("", cleaned)

@@ -181,7 +181,8 @@ final class DesktopSession {
                 hostResolution: hostResolution,
                 skydiveRunning: false
             )
-            let ready = desktopUnlocked && accessibility && postEvent && hostFound
+            let hasEmbedded = host?.hasEmbeddedSkydive ?? false
+            let ready = desktopUnlocked && accessibility && postEvent && hostFound && hasEmbedded
             return HealthData(
                 ready: ready,
                 state: SessionState.closed.rawValue,
@@ -240,7 +241,8 @@ final class DesktopSession {
 
             let menu = readSessionMenu(for: app.processIdentifier, includeQuit: false)
             let (state, detail, onboarding) = classifyState(from: menu)
-            let ready = desktopUnlocked && accessibility && postEvent && hostFound && !onboarding
+            let hasEmbedded = host?.hasEmbeddedSkydive ?? false
+            let ready = desktopUnlocked && accessibility && postEvent && hostFound && hasEmbedded && !onboarding
             let finalDetail: String
             if !desktopUnlocked {
                 finalDetail = "desktop_locked"
@@ -585,8 +587,7 @@ final class DesktopSession {
             try requireInteractivePermissions()
             try checkCancelled(cancelToken, submitted: false)
 
-            var launched = false
-            var previousFrontApp: NSRunningApplication?
+            let previousFrontApp = captureRestorableFrontApp(config: config)
             let skydiveApp: NSRunningApplication
 
             switch guardChecker.findRunningSkydive(config: config) {
@@ -599,9 +600,7 @@ final class DesktopSession {
                     throw HostError(kind: "skydive_not_running", message: "Skydive 未运行，且 launch_if_needed 为 false。", retryable: true)
                 }
                 onStage("launching", "正在通过宿主应用拉起 Skydive")
-                previousFrontApp = captureRestorableFrontApp(config: config)
                 skydiveApp = try launchSkydiveViaHost(config: config, cancelToken: cancelToken)
-                launched = true
             }
 
             try checkCancelled(cancelToken, submitted: false)
@@ -677,7 +676,7 @@ final class DesktopSession {
                             _ = self.pressMenuItem(hideItem)
                         }
                     }
-                    if launched && restoreHostFocus {
+                    if restoreHostFocus && previousFrontApp != nil {
                         _ = self.restoreFrontApp(previousFrontApp, avoiding: skydiveApp)
                     }
                     handle.finish(.success(RunTaskData(
@@ -691,7 +690,7 @@ final class DesktopSession {
                     )))
 
                 case let .cancelled(reason):
-                    if launched && restoreHostFocus {
+                    if restoreHostFocus && previousFrontApp != nil {
                         _ = self.restoreFrontApp(previousFrontApp, avoiding: skydiveApp)
                     }
                     handle.finish(.failure(HostError(
@@ -740,16 +739,20 @@ final class DesktopSession {
                 blockedToken: blockedToken
             )
             let expectedDraft = HostConstants.probePrefix + bodyPayload
-            try writeAndVerifyDraft(
-                pid: pid,
-                appElement: appElement,
-                textArea: textArea,
-                payload: bodyPayload,
-                expectedDraft: expectedDraft,
-                cancelToken: cancelToken
-            )
-
-            try checkCancelled(cancelToken, submitted: false)
+            do {
+                try writeAndVerifyDraft(
+                    pid: pid,
+                    appElement: appElement,
+                    textArea: textArea,
+                    payload: bodyPayload,
+                    expectedDraft: expectedDraft,
+                    cancelToken: cancelToken
+                )
+                try checkCancelled(cancelToken, submitted: false)
+            } catch {
+                clearOwnedProbeDraft(textArea, expectedPrefix: HostConstants.probePrefix)
+                throw error
+            }
 
             // 仅按一次回车提交，立即标记 submitted = true，绝不自动重发。
             guard postKeyPress(to: pid, keyCode: CGKeyCode(kVK_Return), flags: []) else {
@@ -803,7 +806,7 @@ final class DesktopSession {
             let elapsed = Date().timeIntervalSince(startedAt)
             let remaining = max(1.0, timeoutSeconds - elapsed)
             let timeoutTimer = Timer.scheduledTimer(withTimeInterval: remaining, repeats: false) { [weak self] _ in
-                if let self, launched && restoreHostFocus {
+                if let self, restoreHostFocus && previousFrontApp != nil {
                     _ = self.restoreFrontApp(previousFrontApp, avoiding: skydiveApp)
                 }
                 handle.finish(.failure(HostError(
@@ -817,7 +820,7 @@ final class DesktopSession {
             let watchTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
                 guard let self else { return }
                 if skydiveApp.isTerminated {
-                    if launched && restoreHostFocus {
+                    if restoreHostFocus && previousFrontApp != nil {
                         _ = self.restoreFrontApp(previousFrontApp, avoiding: skydiveApp)
                     }
                     handle.finish(.failure(HostError(
@@ -888,6 +891,16 @@ final class DesktopSession {
         return found
     }
 
+    /// 仅当输入框内容以本轮写入的探针前缀开头（且写入前已校验为空）时安全清空，避免残留触发后续 draft_present。
+    private func clearOwnedProbeDraft(_ textArea: AXUIElement, expectedPrefix: String) {
+        let current = normalizeLineEndings(readTextAreaValue(textArea))
+        guard !current.isEmpty,
+              current == expectedPrefix || expectedPrefix.hasPrefix(current) || current.hasPrefix(expectedPrefix) else {
+            return
+        }
+        _ = AXUIElementSetAttributeValue(textArea, kAXValueAttribute as CFString, "" as CFTypeRef)
+    }
+
     private func focusAndVerifyProbe(
         app: NSRunningApplication,
         appElement: AXUIElement,
@@ -904,6 +917,7 @@ final class DesktopSession {
         }
 
         guard postUnicodeText(to: app.processIdentifier, text: HostConstants.probePrefix, cancelToken: cancelToken) else {
+            clearOwnedProbeDraft(textArea, expectedPrefix: HostConstants.probePrefix)
             throw HostError(kind: "focus_verification_failed", message: "投递探针前缀事件失败。", retryable: true)
         }
 
@@ -917,11 +931,17 @@ final class DesktopSession {
             }
             return false
         }
-        try checkCancelled(cancelToken, submitted: false)
+        do {
+            try checkCancelled(cancelToken, submitted: false)
+        } catch {
+            clearOwnedProbeDraft(textArea, expectedPrefix: HostConstants.probePrefix)
+            throw error
+        }
 
         guard verified else {
             let actualVal = readTextAreaValue(textArea)
             let focused = isElementFocused(textArea, in: appElement)
+            clearOwnedProbeDraft(textArea, expectedPrefix: HostConstants.probePrefix)
             throw HostError(
                 kind: "focus_verification_failed",
                 message: "输入框焦点或探针前缀校验未通过（focused=\(focused)，值长度=\(actualVal.count)）。",
@@ -1571,6 +1591,7 @@ final class DesktopSession {
     // MARK: - 键盘与鼠标事件投递（绝不碰系统剪贴板）
 
     private func postLeftClick(at point: CGPoint) -> Bool {
+        let savedLocation = CGEvent(source: nil)?.location
         guard let source = CGEventSource(stateID: .hidSystemState),
               let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left),
               let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
@@ -1578,10 +1599,15 @@ final class DesktopSession {
             return false
         }
         move.post(tap: .cghidEventTap)
-        usleep(20_000)
+        usleep(15_000)
         down.post(tap: .cghidEventTap)
-        usleep(30_000)
+        usleep(20_000)
         up.post(tap: .cghidEventTap)
+        if let saved = savedLocation,
+           let restore = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: saved, mouseButton: .left) {
+            usleep(10_000)
+            restore.post(tap: .cghidEventTap)
+        }
         return true
     }
 
@@ -1603,10 +1629,11 @@ final class DesktopSession {
     private func postUnicodeText(to pid: pid_t, text: String, cancelToken: TaskCancelToken) -> Bool {
         let normalized = normalizeLineEndings(text)
         var chunk: [UniChar] = []
-        let maxChunkUnits = 12
+        let maxChunkUnits = 32
 
         func flushChunk() -> Bool {
             if chunk.isEmpty { return true }
+            if cancelToken.isCancelled { return false }
             guard let source = CGEventSource(stateID: .privateState),
                   let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
                   let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
@@ -1619,9 +1646,9 @@ final class DesktopSession {
                 }
             }
             down.postToPid(pid)
-            usleep(8_000)
+            usleep(2_000)
             up.postToPid(pid)
-            usleep(12_000)
+            usleep(3_000)
             chunk.removeAll(keepingCapacity: true)
             return true
         }

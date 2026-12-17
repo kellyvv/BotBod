@@ -59,7 +59,7 @@ jobs:
 
           TAG="${INPUT_TAG:-${EVENT_TAG:-}}"
           if [ -z "$TAG" ]; then
-            TAG="$(gh release list --repo "${{ github.repository }}" --limit 1 --json tagName --jq '.[0].tagName // ""' || true)"
+            TAG="$(gh release list --repo "${{ github.repository }}" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // ""' || true)"
           fi
 
           if [ -z "$TAG" ]; then
@@ -69,26 +69,55 @@ jobs:
 
           echo "正在从 Release ${TAG} 下载微雪 1.75C 固件与 10 套 60 FPS 形象包..."
           TMP_REL="$(mktemp -d)"
+          trap 'rm -rf "$TMP_REL"' EXIT
+          REQUIRED_FILES=(
+            "bootloader.bin"
+            "partition-table.bin"
+            "ota_data_initial.bin"
+            "botbod-esp32.bin"
+            "astro_buddy_466.bbdv"
+            "blackcat_vinyl_466.bbdv"
+            "crystal_prism_466.bbdv"
+            "fox_plush_466.bbdv"
+            "jelly_blob_466.bbdv"
+            "lumi_axolotl_466.bbdv"
+            "mech_robot_466.bbdv"
+            "mochi_plush_466.bbdv"
+            "sage_philosopher_466.bbdv"
+            "starling_fluff_466.bbdv"
+          )
+          PATTERNS=(--pattern "SHA256SUMS.txt")
+          for item in "${REQUIRED_FILES[@]}"; do
+            PATTERNS+=(--pattern "$item")
+          done
           gh release download "$TAG" \
             --repo "${{ github.repository }}" \
             --dir "$TMP_REL" \
-            --pattern "bootloader.bin" \
-            --pattern "partition-table.bin" \
-            --pattern "ota_data_initial.bin" \
-            --pattern "botbod-esp32.bin" \
-            --pattern "*_466.bbdv" \
-            --pattern "SHA256SUMS.txt"
+            "${PATTERNS[@]}"
 
-          if [ -f "$TMP_REL/SHA256SUMS.txt" ]; then
-            (
-              cd "$TMP_REL"
-              grep -E ' (bootloader\.bin|partition-table\.bin|ota_data_initial\.bin|botbod-esp32\.bin|.*_466\.bbdv)$' SHA256SUMS.txt | sha256sum -c -
-            )
+          if [ ! -f "$TMP_REL/SHA256SUMS.txt" ]; then
+            echo "::error::Release ${TAG} 缺少 SHA256SUMS.txt，拒绝静默放行"
+            exit 1
           fi
+          (
+            cd "$TMP_REL"
+            for item in "${REQUIRED_FILES[@]}"; do
+              if [ ! -f "$item" ]; then
+                echo "::error::Release ${TAG} 缺少必需资产 ${item}"
+                exit 1
+              fi
+              expected="$(awk -v target="$item" '$2 == target {print $1}' SHA256SUMS.txt | head -n 1)"
+              if [ -z "$expected" ]; then
+                echo "::error::SHA256SUMS.txt 缺少资产校验条目 ${item}"
+                exit 1
+              fi
+              printf '%s  %s\n' "$expected" "$item" | sha256sum -c -
+            done
+          )
 
-          cp "$TMP_REL"/*.bin "$TARGET_DIR/"
-          cp "$TMP_REL"/*_466.bbdv "$TARGET_DIR/"
-          rm -rf "$TMP_REL"
+          for item in "${REQUIRED_FILES[@]}"; do
+            cp "$TMP_REL/$item" "$TARGET_DIR/$item"
+          done
           ls -lh "$TARGET_DIR"
 
       - name: 配置 GitHub Pages

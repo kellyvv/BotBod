@@ -636,11 +636,11 @@ class ConsoleOrchestrator:
             raw_pub_cfg = pub_entry.get("config")
             saved_pub = raw_pub_cfg if isinstance(raw_pub_cfg, Mapping) else {}
             if not eff_recipe:
-                eff_recipe = str(
-                    custom_meta.get("recipe_id")
-                    or custom_meta.get("template_id")
-                    or clean_bid
-                ).strip().lower()
+                eff_recipe = (
+                    str(custom_meta.get("recipe_id") or custom_meta.get("template_id") or clean_bid)
+                    .strip()
+                    .lower()
+                )
             saved_base = ""
             for k in ("base_url", "api_base", "api_base_url", "webhook_url"):
                 val = saved_pub.get(k)
@@ -789,13 +789,10 @@ class ConsoleOrchestrator:
                     last_success_at_ms,
                     probe_detail,
                 ) = self.core.router.evaluate_bot_availability(bot_id)
-                health_detail = (
-                    probe_detail
-                    or (
-                        t("console.bot.health_ready", lang=resolved_lang)
-                        if health_ok
-                        else t("console.bot.health_pending", lang=resolved_lang)
-                    )
+                health_detail = probe_detail or (
+                    t("console.bot.health_ready", lang=resolved_lang)
+                    if health_ok
+                    else t("console.bot.health_pending", lang=resolved_lang)
                 )
             else:
                 health_ok = loaded and not sub_err
@@ -844,6 +841,7 @@ class ConsoleOrchestrator:
                     else t("console.bot.driver_legacy", lang=resolved_lang)
                 )
             )
+
             def _localize_builtin_field(
                 target_id: str,
                 field: str,
@@ -978,9 +976,7 @@ class ConsoleOrchestrator:
                         config=merged_cfg,
                         recipe=recipe,
                         inbox=getattr(self.core, "voice_inbox", None),
-                        has_active_listener=getattr(
-                            self.core, "has_active_mcp_listener", None
-                        ),
+                        has_active_listener=getattr(self.core, "has_active_mcp_listener", None),
                         memory_store=getattr(self.core, "memory", None),
                     )
                     return instance, manifest, None
@@ -996,6 +992,7 @@ class ConsoleOrchestrator:
                     cfg_with_id,
                     media_resolver=getattr(self.core.router, "media_resolver", None),
                     edge_bridge=getattr(self.core, "edge_bridge", None),
+                    fail_fast=True,
                 )
                 return instance, manifest, None
             except Exception as exc:  # noqa: BLE001
@@ -1003,9 +1000,7 @@ class ConsoleOrchestrator:
 
         extra = dict(self.config.extra_sections or {})
         adapters_sec = (
-            dict(extra.get("adapters") or {})
-            if isinstance(extra.get("adapters"), Mapping)
-            else {}
+            dict(extra.get("adapters") or {}) if isinstance(extra.get("adapters"), Mapping) else {}
         )
         adapters_sec[bot_id] = dict(merged_cfg)
         extra["adapters"] = adapters_sec
@@ -1021,6 +1016,7 @@ class ConsoleOrchestrator:
             fallback_adapters_dir=plugin_dir.parent,
             media_resolver=getattr(self.core.router, "media_resolver", None),
             edge_bridge=getattr(self.core, "edge_bridge", None),
+            fail_fast=True,
         )
         load_res = loader.discover_and_load(enabled_bots=[bot_id])
         rec = load_res.loaded.get(bot_id)
@@ -1119,9 +1115,7 @@ class ConsoleOrchestrator:
         """删除控制台新增的自定义 Bot（内置适配器受保护禁止删除）。"""
         clean_id = bot_id.strip()
         if clean_id not in self._store.list_custom_bots():
-            raise ValueError(
-                t("console.bot.cannot_delete_builtin", lang=lang, bot_id=clean_id)
-            )
+            raise ValueError(t("console.bot.cannot_delete_builtin", lang=lang, bot_id=clean_id))
         await self.core.router.unload_adapter(clean_id)
         self._store.delete_custom_bot(clean_id)
         return {"ok": True, "bot_id": clean_id}
@@ -1217,6 +1211,16 @@ class ConsoleOrchestrator:
             )
             if adapter_obj is not None:
                 self._bind_adapter_secret_persister(bot_id, adapter_obj)
+                # 若通用边缘通道令牌发生变更，先以 4003 断开旧连接，避免 unload_adapter 误发 1001
+                edge_bridge = getattr(self.core, "edge_bridge", None)
+                new_edge_token = merged_cfg.get("edge_token")
+                if (
+                    edge_bridge is not None
+                    and isinstance(new_edge_token, str)
+                    and new_edge_token.strip()
+                    and hasattr(edge_bridge, "rotate_close_if_token_changed")
+                ):
+                    edge_bridge.rotate_close_if_token_changed(bot_id, new_edge_token)
                 # 先卸载关闭旧实例（等待在途刷新结束并释锁），再执行显式清密与新实例注册订阅
                 await self.core.router.unload_adapter(bot_id)
                 if effective_clear_keys:
@@ -1224,9 +1228,7 @@ class ConsoleOrchestrator:
                         await self._invoke_clear_persisted_secrets(
                             existing_proxy.adapter, effective_clear_keys
                         )
-                    await self._invoke_clear_persisted_secrets(
-                        adapter_obj, effective_clear_keys
-                    )
+                    await self._invoke_clear_persisted_secrets(adapter_obj, effective_clear_keys)
                 self.core.router.register_adapter(
                     bot_id,
                     adapter_obj,
@@ -1421,9 +1423,10 @@ class ConsoleOrchestrator:
                         chunks.append(txt)
                 elif ev.event_type == "task_done":
                     if not final_text:
-                        final_text = "".join(chunks).strip() or str(
-                            ev.payload.get("summary_text") or ""
-                        ).strip()
+                        final_text = (
+                            "".join(chunks).strip()
+                            or str(ev.payload.get("summary_text") or "").strip()
+                        )
                     break
                 elif ev.event_type == "task_error":
                     error_msg = str(
@@ -1504,12 +1507,10 @@ class ConsoleOrchestrator:
             return
         try:
             bind_persister(
-                lambda updates, expected=None, _bid=bot_id: (
-                    self._store.update_bot_rotated_secrets(
-                        _bid,
-                        updates,
-                        expected_previous=expected,
-                    )
+                lambda updates, expected=None, _bid=bot_id: self._store.update_bot_rotated_secrets(
+                    _bid,
+                    updates,
+                    expected_previous=expected,
                 )
             )
         except Exception as exc:  # noqa: BLE001
@@ -1680,9 +1681,7 @@ class ConsoleOrchestrator:
             raw_mode == "stub"
             and stt_eng.lower() == "deterministic-local"
             and tts_eng.lower() == "deterministic-local"
-        ) or (
-            stt_eng.lower() == "deterministic-local" and tts_eng.lower() == "deterministic-local"
-        )
+        ) or (stt_eng.lower() == "deterministic-local" and tts_eng.lower() == "deterministic-local")
         stub_mode = "enabled" if use_stub else "disabled"
 
         shared_key = str(secrets_map.get("api_key") or "").strip() or None
@@ -1699,8 +1698,7 @@ class ConsoleOrchestrator:
             "stt_api_key": str(secrets_map.get("stt_api_key") or "").strip() or shared_key,
             "stt_model": str(saved_media.get("stt_model") or "whisper-1"),
             "tts_voice": (
-                str(saved_media.get("tts_voice") or saved_media.get("voice") or "").strip()
-                or None
+                str(saved_media.get("tts_voice") or saved_media.get("voice") or "").strip() or None
             ),
             "tts_api_base": str(saved_media.get("tts_api_base") or "").strip() or None,
             "tts_api_key": str(secrets_map.get("tts_api_key") or "").strip() or shared_key,
@@ -1910,8 +1908,7 @@ class ConsoleOrchestrator:
             "mime_type": mime_type,
             "engine_id": engine_id,
             "mode": live_mode,
-            "detail": sep.join(detail_parts)
-            or t("console.media.default_ok", lang=resolved_lang),
+            "detail": sep.join(detail_parts) or t("console.media.default_ok", lang=resolved_lang),
         }
         if device_result is not None:
             resp_payload["device_delivery"] = device_result
@@ -1922,9 +1919,7 @@ class ConsoleOrchestrator:
     def _is_builtin_bot_explicitly_configured(self, bot_id: str) -> bool:
         """判断内置旧适配器是否通过环境变量或中枢配置文件被显式启用/配置。"""
         extra = (
-            self.config.extra_sections
-            if isinstance(self.config.extra_sections, Mapping)
-            else {}
+            self.config.extra_sections if isinstance(self.config.extra_sections, Mapping) else {}
         )
         bots_sec = extra.get("bots") if isinstance(extra.get("bots"), Mapping) else {}
         raw_enabled = bots_sec.get("enabled_bots")
@@ -1938,8 +1933,7 @@ class ConsoleOrchestrator:
         adapters_sec = extra.get("adapters") if isinstance(extra.get("adapters"), Mapping) else {}
         bot_cfg = adapters_sec.get(bot_id)
         if isinstance(bot_cfg, Mapping) and any(
-            v is not None and (not isinstance(v, str) or bool(v.strip()))
-            for v in bot_cfg.values()
+            v is not None and (not isinstance(v, str) or bool(v.strip())) for v in bot_cfg.values()
         ):
             return True
         endpoints_map = adapters_sec.get("endpoints")
@@ -2127,8 +2121,8 @@ class ConsoleOrchestrator:
     ) -> dict[str, Any]:
         """为新硬件铸造受中枢核验的配网凭据（bbsdk_ / bbdt_），支持绑定真实设备 ID 与默认 Bot。"""
         resolved_lang = normalize_lang(lang, default="zh-CN")
-        clean_name = (
-            device_name.strip() or t("console.common.default_device_name", lang=resolved_lang)
+        clean_name = device_name.strip() or t(
+            "console.common.default_device_name", lang=resolved_lang
         )
         if device_id and device_id.strip():
             resolved_device_id = device_id.strip()
@@ -2221,9 +2215,7 @@ class ConsoleOrchestrator:
                     "active_bot_id": dumped.get("active_bot_id")
                     or self.core.router.get_active_bot(nid),
                     "allowed_bots": list(dumped.get("allowed_bots") or []),
-                    "allowed_bots_restricted": bool(
-                        dumped.get("allowed_bots_restricted", False)
-                    ),
+                    "allowed_bots_restricted": bool(dumped.get("allowed_bots_restricted", False)),
                     "firmware_version": dumped.get("firmware_version") or "",
                     "dnd_enabled": bool(dumped.get("dnd_active", False)),
                     "camera_authorized": bool(dumped.get("camera_authorized", False)),
@@ -2385,13 +2377,9 @@ class ConsoleOrchestrator:
             elif stt_eng in {"openai-compatible", "openai-stt"} and not media_view.get(
                 "stt_api_base"
             ):
-                media_warns.append(
-                    t("console.diagnostics.media.warn_stt_base", lang=resolved_lang)
-                )
+                media_warns.append(t("console.diagnostics.media.warn_stt_base", lang=resolved_lang))
             elif stt_eng == "http-legacy" and not media_view.get("stt_url"):
-                media_warns.append(
-                    t("console.diagnostics.media.warn_stt_url", lang=resolved_lang)
-                )
+                media_warns.append(t("console.diagnostics.media.warn_stt_url", lang=resolved_lang))
 
             if tts_eng == "edge-tts":
                 if not caps.get("edge_tts_installed"):
@@ -2423,13 +2411,9 @@ class ConsoleOrchestrator:
             elif tts_eng in {"openai-compatible", "openai-tts"} and not media_view.get(
                 "tts_api_base"
             ):
-                media_warns.append(
-                    t("console.diagnostics.media.warn_tts_base", lang=resolved_lang)
-                )
+                media_warns.append(t("console.diagnostics.media.warn_tts_base", lang=resolved_lang))
             elif tts_eng == "http-legacy" and not media_view.get("tts_url"):
-                media_warns.append(
-                    t("console.diagnostics.media.warn_tts_url", lang=resolved_lang)
-                )
+                media_warns.append(t("console.diagnostics.media.warn_tts_url", lang=resolved_lang))
 
             warn_sep = t("console.media.separator", lang=resolved_lang)
             checks.append(

@@ -279,6 +279,26 @@ def _is_non_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
     )
 
 
+def _is_private_ip_literal(host: str) -> bool:
+    """判断主机名是否为非公网 IP 字面量。"""
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return _is_non_public_ip(ip_obj)
+
+
+def _is_exact_private_host_allowed(clean_host: str, allowed_hosts: frozenset[str]) -> bool:
+    """仅当白名单以精确条目显式列出内网/环回主机时豁免私网校验，通配符与公网域名一律不豁免。"""
+    if not clean_host or not allowed_hosts or clean_host not in allowed_hosts:
+        return False
+    return bool(
+        clean_host == "localhost"
+        or clean_host.endswith(_FORBIDDEN_PRIVATE_HOST_SUFFIXES)
+        or _is_private_ip_literal(clean_host)
+    )
+
+
 def _is_host_allowed(host: str, allowed_hosts: frozenset[str]) -> bool:
     """检查目标主机是否命中显式白名单（支持精确域名与受控 `*.example.com` 二级以上后缀）。"""
     clean_host = host.strip().lower().rstrip(".")
@@ -352,7 +372,11 @@ def validate_webhook_url(
     if _is_nonstandard_numeric_ipv4_host(host):
         raise ValueError("出于防 SSRF 保护，禁止使用整数、十六进制、八进制或简写 IPv4 地址")
 
-    if not allow_private_urls and not _is_host_allowed(host, allowed_hosts):
+    if allowed_hosts and not _is_host_allowed(host, allowed_hosts):
+        raise ValueError("出于安全要求，delivery.url 主机未在允许的 Webhook 域名白名单中")
+
+    skip_private_check = allow_private_urls or _is_exact_private_host_allowed(host, allowed_hosts)
+    if not skip_private_check:
         if host == "localhost" or host.endswith(_FORBIDDEN_PRIVATE_HOST_SUFFIXES):
             raise ValueError("出于防 SSRF 保护，禁止将本机或内网域名注册为 Webhook 回调地址")
         try:
@@ -378,8 +402,12 @@ async def _resolve_and_validate_public_ips(
         raise ValueError("Webhook 主机名不能为空")
     if _is_nonstandard_numeric_ipv4_host(clean_host):
         raise ValueError("目标主机属于非标准混淆 IPv4 字面量，已触发 SSRF 拦截")
-    host_allowed = _is_host_allowed(clean_host, allowed_hosts)
-    if not allow_private_urls and not host_allowed:
+    if allowed_hosts and not _is_host_allowed(clean_host, allowed_hosts):
+        raise ValueError("Webhook 主机未在允许的域名白名单中，已触发出站拦截")
+    skip_private_check = allow_private_urls or _is_exact_private_host_allowed(
+        clean_host, allowed_hosts
+    )
+    if not skip_private_check:
         if clean_host == "localhost" or clean_host.endswith(_FORBIDDEN_PRIVATE_HOST_SUFFIXES):
             raise ValueError("Webhook 主机命中本机或内网域名后缀，已触发 SSRF 拦截")
     try:
@@ -387,7 +415,7 @@ async def _resolve_and_validate_public_ips(
     except ValueError:
         ip_literal = None
     if ip_literal is not None:
-        if not allow_private_urls and not host_allowed and _is_non_public_ip(ip_literal):
+        if not skip_private_check and _is_non_public_ip(ip_literal):
             raise ValueError("目标 IP 属于非公网保留网段，已触发 SSRF 拦截")
         return [str(ip_literal)]
 
@@ -408,7 +436,7 @@ async def _resolve_and_validate_public_ips(
             resolved_ip = ipaddress.ip_address(raw_ip)
         except ValueError as exc:
             raise ValueError("Webhook 域名解析返回非法 IP 地址，已触发 fail-closed 拦截") from exc
-        if not allow_private_urls and not host_allowed and _is_non_public_ip(resolved_ip):
+        if not skip_private_check and _is_non_public_ip(resolved_ip):
             raise ValueError("Webhook 域名解析命中私网或环回地址，已触发 DNS 重绑定拦截")
         ip_text = str(resolved_ip)
         if ip_text not in pinned_ips:
@@ -425,11 +453,13 @@ async def _check_dns_resolves_public(
     allowed_hosts: frozenset[str],
 ) -> list[str]:
     """校验 URL 对应主机的 DNS 解析结果全部位于公网，返回已校验公网 IP 列表。"""
-    if allow_private_urls:
-        return []
     parsed = urlparse(url)
     host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host or _is_host_allowed(host, allowed_hosts):
+    if not host:
+        return []
+    if allowed_hosts and not _is_host_allowed(host, allowed_hosts):
+        raise ValueError("Webhook 主机未在允许的域名白名单中，已触发出站拦截")
+    if allow_private_urls or _is_exact_private_host_allowed(host, allowed_hosts):
         return []
     port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
     return await _resolve_and_validate_public_ips(
@@ -478,7 +508,11 @@ class _SsrfSafeNetworkBackend(AnyIOBackend):
         socket_options: Any = None,
     ) -> httpcore.AsyncNetworkStream:
         clean_host = host.strip().lower().rstrip(".")
-        if self._allow_private_urls or _is_host_allowed(clean_host, self._allowed_hosts):
+        if self._allowed_hosts and not _is_host_allowed(clean_host, self._allowed_hosts):
+            raise _SsrfBlockedError("Webhook 主机未在允许的域名白名单中，已触发出站拦截")
+        if self._allow_private_urls or _is_exact_private_host_allowed(
+            clean_host, self._allowed_hosts
+        ):
             return await super().connect_tcp(
                 host,
                 port,
@@ -962,9 +996,7 @@ class McpEventsConfig:
         """从 HubConfig.extra_sections['mcp']['events'] 与环境变量解析可选配置覆盖。"""
         env_raw_hosts = os.environ.get("BOTBOD_MCP_EVENTS_ALLOWED_HOSTS", "")
         env_hosts: set[str] = {
-            item.strip().lower().rstrip(".")
-            for item in env_raw_hosts.split(",")
-            if item.strip()
+            item.strip().lower().rstrip(".") for item in env_raw_hosts.split(",") if item.strip()
         }
 
         def _env_bool(env_name: str, default: bool) -> bool:
@@ -1034,12 +1066,9 @@ class McpEventsConfig:
             allowed_webhook_hosts=hosts,
             verify_webhook_challenge=_env_bool("BOTBOD_MCP_EVENTS_VERIFY_CHALLENGE", cfg_verify),
             verification_event_type=(
-                os.environ.get("BOTBOD_MCP_EVENTS_VERIFICATION_TYPE", "").strip()
-                or cfg_verify_type
+                os.environ.get("BOTBOD_MCP_EVENTS_VERIFICATION_TYPE", "").strip() or cfg_verify_type
             ),
-            strict_wire_format=_env_bool(
-                "BOTBOD_MCP_EVENTS_STRICT_WIRE_FORMAT", cfg_strict_wire
-            ),
+            strict_wire_format=_env_bool("BOTBOD_MCP_EVENTS_STRICT_WIRE_FORMAT", cfg_strict_wire),
             webhook_timeout_s=_pos_float("webhook_timeout_s", DEFAULT_WEBHOOK_TIMEOUT_S),
             webhook_max_retries=_pos_int(
                 "webhook_max_retries", DEFAULT_WEBHOOK_MAX_RETRIES, minimum=0
@@ -1144,17 +1173,16 @@ def _serialize_bounded_event_body(
 
     # 2. 按剩余 UTF-8 字节预算优雅裁剪大文本字段（优先保留尽可能多的有效文本内容）
     text_fields = [
-        fn
-        for fn in ("text", "summary", "detail", "title")
-        if isinstance(payload_data.get(fn), str)
+        fn for fn in ("text", "summary", "detail", "title") if isinstance(payload_data.get(fn), str)
     ]
     if text_fields:
         skeleton = dict(payload_data)
         for fn in text_fields:
             skeleton[fn] = ""
         overhead = len(
-            json.dumps({**envelope, "data": skeleton}, ensure_ascii=False, separators=(",", ":"))
-            .encode("utf-8")
+            json.dumps(
+                {**envelope, "data": skeleton}, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
         )
         # 考虑 JSON 字符串转义可能带来少量膨胀，迭代收紧预算直至严格 <= 256 KiB
         budget = max(0, MAX_EVENT_PAYLOAD_BYTES - overhead - 64)
@@ -1370,9 +1398,7 @@ class McpEventManager:
                 principal_key = str(entry.get("principal_key") or "").strip()
                 raw_bot = entry.get("bot_id")
                 bot_id = (
-                    str(raw_bot).strip()
-                    if isinstance(raw_bot, str) and raw_bot.strip()
-                    else None
+                    str(raw_bot).strip() if isinstance(raw_bot, str) and raw_bot.strip() else None
                 )
                 created_at = entry.get("created_at_ms")
                 expires_at = entry.get("expires_at_ms")
@@ -1444,6 +1470,29 @@ class McpEventManager:
                 continue
 
         with self._lock:
+            # 历史持久化去重：同 (主体, bot, 事件名, 参数, 回调地址) 仅保留到期最晚一条
+            dedup_by_key: dict[tuple[str, str | None, str, str, str], McpEventSubscription] = {}
+            for sub in restored.values():
+                dkey = (
+                    sub.principal_key,
+                    sub.bot_id,
+                    sub.event_name,
+                    json.dumps(
+                        dict(sub.arguments),
+                        sort_keys=True,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                    sub.url,
+                )
+                prev = dedup_by_key.get(dkey)
+                if prev is None or sub.expires_at_ms > prev.expires_at_ms:
+                    if prev is not None:
+                        skipped_any = True
+                    dedup_by_key[dkey] = sub
+                else:
+                    skipped_any = True
+            restored = {sub.subscription_id: sub for sub in dedup_by_key.values()}
             self._subscriptions.update(restored)
             if skipped_any:
                 self._persist_subscriptions_locked()
@@ -1555,9 +1604,7 @@ class McpEventManager:
 
     def _purge_expired_locked(self, now_ms: int | None = None) -> None:
         cur = int(time.time() * 1000) if now_ms is None else now_ms
-        expired_ids = [
-            sid for sid, sub in self._subscriptions.items() if sub.is_expired(cur)
-        ]
+        expired_ids = [sid for sid, sub in self._subscriptions.items() if sub.is_expired(cur)]
         if not expired_ids:
             return
         for sid in expired_ids:
@@ -1595,7 +1642,7 @@ class McpEventManager:
         device = self.core.registry.get_device(clean_node)
         if device is None or device.unregistered:
             return True
-        if not device.allowed_bots:
+        if not device.allowed_bots and not getattr(device, "allowed_bots_restricted", False):
             return True
         return bool(bot_id and bot_id in device.allowed_bots)
 
@@ -1755,6 +1802,26 @@ class McpEventManager:
 
         is_renewal = existing_sid is not None
         sub_id = existing_sid or f"sub_{uuid.uuid4().hex[:24]}"
+        canonical_args = json.dumps(
+            dict(params.arguments), sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        )
+
+        def _find_duplicate_ids_locked() -> list[str]:
+            return [
+                item_id
+                for item_id, item in self._subscriptions.items()
+                if item.principal_key == principal_key
+                and item.bot_id == bot_id
+                and item.event_name == params.name
+                and item.url == clean_url
+                and json.dumps(
+                    dict(item.arguments),
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                == canonical_args
+            ]
 
         with self._lock:
             self._purge_expired_locked(now_ms)
@@ -1772,13 +1839,15 @@ class McpEventManager:
                         f"续期事件类型不匹配：期望 {existing_sub.event_name}，实际 {params.name}",
                     )
             else:
-                if len(self._subscriptions) >= self.config.max_total_subscriptions:
+                dup_ids = _find_duplicate_ids_locked()
+                effective_total = len(self._subscriptions) - len(dup_ids)
+                if effective_total >= self.config.max_total_subscriptions:
                     raise MCPError(INTERNAL_ERROR, "服务端 MCP 事件订阅总数已达上限")
                 principal_count = sum(
                     1
                     for item in self._subscriptions.values()
                     if item.principal_key == principal_key
-                )
+                ) - len(dup_ids)
                 if principal_count >= self.config.max_subscriptions_per_principal:
                     raise MCPError(
                         INVALID_PARAMS,
@@ -1786,9 +1855,7 @@ class McpEventManager:
                     )
 
         # 7. 若配置或客户端显式开启回调挑战验证，则先完成 SEP-3415 签名挑战握手
-        should_verify = bool(
-            self.config.verify_webhook_challenge or params.delivery.verify is True
-        )
+        should_verify = bool(self.config.verify_webhook_challenge or params.delivery.verify is True)
         if should_verify:
             await self._perform_verification_challenge(
                 subscription_id=sub_id,
@@ -1828,18 +1895,23 @@ class McpEventManager:
                 target_sub.refresh_before_ms = refresh_before_ms
                 active_sub = target_sub
             else:
-                if len(self._subscriptions) >= self.config.max_total_subscriptions:
+                # 幂等替换同键旧订阅，防止提前续订未传 subscriptionId 引发双投
+                dup_ids = _find_duplicate_ids_locked()
+                effective_total = len(self._subscriptions) - len(dup_ids)
+                if effective_total >= self.config.max_total_subscriptions:
                     raise MCPError(INTERNAL_ERROR, "服务端 MCP 事件订阅总数已达上限")
                 principal_count = sum(
                     1
                     for item in self._subscriptions.values()
                     if item.principal_key == principal_key
-                )
+                ) - len(dup_ids)
                 if principal_count >= self.config.max_subscriptions_per_principal:
                     raise MCPError(
                         INVALID_PARAMS,
                         "当前主体活跃事件订阅数量已达配额上限，请先退订闲置订阅",
                     )
+                for old_id in dup_ids:
+                    self._subscriptions.pop(old_id, None)
                 active_sub = McpEventSubscription(
                     subscription_id=sub_id,
                     event_name=params.name,
@@ -2027,11 +2099,7 @@ class McpEventManager:
         with self._lock:
             self._purge_expired_locked()
             items = list(self._subscriptions.values())
-        return [
-            item.to_safe_summary()
-            for item in items
-            if bot_id is None or item.bot_id == bot_id
-        ]
+        return [item.to_safe_summary() for item in items if bot_id is None or item.bot_id == bot_id]
 
     # ------------------------------------------------------------------
     # SEP-3415 Webhook 回调挑战握手

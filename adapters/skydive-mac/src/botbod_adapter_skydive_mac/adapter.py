@@ -10,6 +10,7 @@ import secrets
 import sys
 import time
 import uuid
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -50,6 +51,10 @@ from .transport import (
 _UUID4_RE = re.compile(UUID4_PATTERN)
 _VALID_DECISIONS: frozenset[str] = frozenset(item.value for item in ApprovalDecisionValue)
 _RETRYABLE_UNSUBMITTED_KINDS: frozenset[str] = frozenset({"busy", "lock_busy"})
+_MAX_TRACKED_HISTORY = 2048
+_MAX_PENDING_EVENTS = 512
+_START_VOICE_MIN_TIMEOUT_S = 55.0
+_PRE_SUBMIT_STAGES: frozenset[str] = frozenset({"launching", "opening_composer", "reply_opened"})
 _HOST_ERROR_CODE_MAP: dict[str, AdapterErrorCode] = {
     "timeout": AdapterErrorCode.UPSTREAM_TIMEOUT,
     "task_timeout": AdapterErrorCode.UPSTREAM_TIMEOUT,
@@ -73,6 +78,7 @@ _HOST_ERROR_CODE_MAP: dict[str, AdapterErrorCode] = {
     "tasks_disabled": AdapterErrorCode.UNSUPPORTED_CAPABILITY,
     "invalid_request": AdapterErrorCode.PROTOCOL_ERROR,
     "unknown_op": AdapterErrorCode.PROTOCOL_ERROR,
+    "target_config_override_forbidden": AdapterErrorCode.PERMISSION_DENIED,
     "frame_too_large": AdapterErrorCode.PROTOCOL_ERROR,
     "protocol_error": AdapterErrorCode.PROTOCOL_ERROR,
     "host_exited": AdapterErrorCode.BRIDGE_DISCONNECTED,
@@ -279,13 +285,13 @@ class SkydiveMacAdapter(BotAdapter):
         self._edge_bridge: Any | None = edge_bridge
 
         self._sink: EventSink | None = None
-        self._pending_events: list[OutboundEvent] = []
+        self._pending_events: deque[OutboundEvent] = deque(maxlen=_MAX_PENDING_EVENTS)
         self._active_tasks: dict[str, _ActiveTaskRecord] = {}
-        self._finished_tasks: set[str] = set()
+        self._finished_tasks: OrderedDict[str, None] = OrderedDict()
         # 遵循中枢约定：仅维护适配器内部挂起审批表，避免非本适配器发起的审批误投递
         self._pending_approvals: dict[str, _PendingApprovalRecord] = {}
-        self._consumed_approvals: set[str] = set()
-        self._used_nonces: set[str] = set()
+        self._consumed_approvals: OrderedDict[str, None] = OrderedDict()
+        self._used_nonces: OrderedDict[str, None] = OrderedDict()
         self._approval_lock = asyncio.Lock()
         self._run_lock = asyncio.Lock()
         self._voice_active: bool = False
@@ -329,7 +335,12 @@ class SkydiveMacAdapter(BotAdapter):
                 if fail_fast:
                     raise
                 self._config_violation = exc
-                self.bot_id = DEFAULT_BOT_ID
+                cleaned_target = (
+                    target_bot_id.strip()
+                    if isinstance(target_bot_id, str) and target_bot_id.strip()
+                    else DEFAULT_BOT_ID
+                )
+                self.bot_id = cleaned_target
 
         if self._transport is None and self._config is not None:
             if self._config.transport_mode == "unix_socket":
@@ -453,13 +464,22 @@ class SkydiveMacAdapter(BotAdapter):
             )
         )
 
+    @staticmethod
+    def _remember_bounded(store: OrderedDict[str, None], key: str) -> None:
+        if key in store:
+            store.move_to_end(key)
+            return
+        store[key] = None
+        while len(store) > _MAX_TRACKED_HISTORY:
+            store.popitem(last=False)
+
     def _mark_task_finished(self, task_id: str) -> None:
         rec = self._active_tasks.pop(task_id, None)
         if rec is not None and rec.approval_id is not None:
             pending = self._pending_approvals.pop(rec.approval_id, None)
             if pending is not None and not pending.future.done():
                 pending.future.set_result(ApprovalDecisionValue.CANCELLED.value)
-        self._finished_tasks.add(task_id)
+        self._remember_bounded(self._finished_tasks, task_id)
 
     async def _on_transport_event(self, frame: dict[str, Any]) -> None:
         """处理原生桥接核主动推送的 ready、stage 与 state_changed 事件。"""
@@ -473,7 +493,7 @@ class SkydiveMacAdapter(BotAdapter):
                 return
             stage = str(frame.get("stage") or "").strip()
             detail_raw = str(frame.get("detail") or stage or "处理中").strip()
-            if rec.executing_run_task:
+            if rec.executing_run_task and stage.lower() not in _PRE_SUBMIT_STAGES:
                 rec.submitted = True
             extra_fields: dict[str, Any] = {"stage": stage} if stage else {}
             await self._emit_or_buffer(
@@ -701,6 +721,22 @@ class SkydiveMacAdapter(BotAdapter):
 
     async def _execute_turn(self, rec: _ActiveTaskRecord, intent: ParsedIntent) -> None:
         try:
+            if intent.reason == "empty_punctuation":
+                hint = "未识别到有效指令内容，请重新说明。"
+                await self._emit_or_buffer(
+                    OutboundEvent.text_delta(
+                        bot_id=self.bot_id,
+                        session_id=rec.session_id,
+                        text=hint,
+                        final=True,
+                        task_id=rec.task_id,
+                        node_id=rec.node_id,
+                    )
+                )
+                await self._emit_task_done_once(
+                    rec, TaskDoneFinalState.COMPLETED, summary_text=hint
+                )
+                return
             if intent.action == SkydiveAction.START_VOICE:
                 await self._handle_start_voice(rec)
             elif intent.action == SkydiveAction.STOP_SESSION:
@@ -747,6 +783,18 @@ class SkydiveMacAdapter(BotAdapter):
         finally:
             self._mark_task_finished(rec.task_id)
 
+    async def _best_effort_stop_after_abort(
+        self, cfg: SkydiveMacConfig, transport: SkydiveTransport
+    ) -> None:
+        if not transport.is_connected:
+            return
+        with contextlib.suppress(Exception):
+            await transport.request(
+                "stop",
+                self._build_stop_params(cfg, quit_app=False),
+                timeout_s=min(cfg.request_timeout_s, _STOP_TIMEOUT_CAP_S),
+            )
+
     async def _handle_start_voice(self, rec: _ActiveTaskRecord) -> None:
         cfg, transport = await self._ensure_transport()
         params = {
@@ -754,8 +802,16 @@ class SkydiveMacAdapter(BotAdapter):
             "restore_host_focus": cfg.restore_host_focus,
             **cfg.base_host_params(),
         }
-        await transport.request("start_voice", params, timeout_s=cfg.request_timeout_s)
+        # 宿主冷启动链路最长约 41.5 秒，start_voice 外层超时至少保留 55 秒避免误超时
+        voice_timeout_s = max(cfg.request_timeout_s, _START_VOICE_MIN_TIMEOUT_S)
+        try:
+            await transport.request("start_voice", params, timeout_s=voice_timeout_s)
+        except HostCallError as exc:
+            if exc.kind == "timeout":
+                await self._best_effort_stop_after_abort(cfg, transport)
+            raise
         if rec.cancelled:
+            await self._best_effort_stop_after_abort(cfg, transport)
             await self._emit_task_done_once(rec, TaskDoneFinalState.CANCELLED, "任务已取消。")
             return
 
@@ -795,14 +851,12 @@ class SkydiveMacAdapter(BotAdapter):
             )
 
     async def _cancel_other_active_work(self, *, exclude_task_id: str) -> None:
-        others = [
-            item for tid, item in list(self._active_tasks.items()) if tid != exclude_task_id
-        ]
+        others = [item for tid, item in list(self._active_tasks.items()) if tid != exclude_task_id]
         for other in others:
             other.cancelled = True
             if other.approval_id is not None:
                 pending = self._pending_approvals.pop(other.approval_id, None)
-                self._consumed_approvals.add(other.approval_id)
+                self._remember_bounded(self._consumed_approvals, other.approval_id)
                 if pending is not None and not pending.future.done():
                     pending.future.set_result(ApprovalDecisionValue.CANCELLED.value)
             if other.bg_task is not None and not other.bg_task.done():
@@ -817,7 +871,7 @@ class SkydiveMacAdapter(BotAdapter):
         # 清理任何游离的挂起审批记录
         for approval_id, pending in list(self._pending_approvals.items()):
             self._pending_approvals.pop(approval_id, None)
-            self._consumed_approvals.add(approval_id)
+            self._remember_bounded(self._consumed_approvals, approval_id)
             if not pending.future.done():
                 pending.future.set_result(ApprovalDecisionValue.CANCELLED.value)
 
@@ -825,9 +879,7 @@ class SkydiveMacAdapter(BotAdapter):
         return {
             "hide_composer": True,
             "quit": bool(quit_app),
-            "skydive_bundle_id": cfg.skydive_bundle_id,
-            "team_identifier": cfg.team_identifier,
-            "allow_unverified_host": cfg.allow_unverified_host,
+            **cfg.base_host_params(),
         }
 
     async def _handle_stop_session(self, rec: _ActiveTaskRecord, *, quit_app: bool) -> None:
@@ -855,7 +907,7 @@ class SkydiveMacAdapter(BotAdapter):
         )
         await self._emit_task_done_once(rec, TaskDoneFinalState.COMPLETED, summary_text=reply)
         await asyncio.sleep(0)
-        if not self._closed:
+        if not self._closed and not self._voice_active:
             await self._emit_or_buffer(
                 OutboundEvent.agent_status(
                     bot_id=self.bot_id,
@@ -940,7 +992,7 @@ class SkydiveMacAdapter(BotAdapter):
         except TimeoutError:
             async with self._approval_lock:
                 self._pending_approvals.pop(approval_id, None)
-                self._consumed_approvals.add(approval_id)
+                self._remember_bounded(self._consumed_approvals, approval_id)
                 rec.approval_id = None
             await self._emit_task_error_once(
                 rec,
@@ -1031,9 +1083,9 @@ class SkydiveMacAdapter(BotAdapter):
         if bool(data.get("blocked", False)):
             reason = str(
                 data.get("reason")
-                or data.get("fallback_reason")
-                or data.get("detail")
                 or data.get("answer")
+                or data.get("detail")
+                or data.get("fallback_reason")
                 or "Skydive 返回该操作已被阻塞或无法完成。"
             ).strip()
             await self._emit_task_error_once(
@@ -1085,10 +1137,7 @@ class SkydiveMacAdapter(BotAdapter):
             )
 
         async with self._approval_lock:
-            if (
-                approval_id in self._consumed_approvals
-                or fields.nonce_token in self._used_nonces
-            ):
+            if approval_id in self._consumed_approvals or fields.nonce_token in self._used_nonces:
                 raise AdapterError(
                     AdapterErrorCode.APPROVAL_EXPIRED,
                     f"审批请求 {approval_id} 已处理或防重放凭证已消费",
@@ -1103,7 +1152,7 @@ class SkydiveMacAdapter(BotAdapter):
                 )
             if _now_ms() > pending.expires_at_ms:
                 self._pending_approvals.pop(approval_id, None)
-                self._consumed_approvals.add(approval_id)
+                self._remember_bounded(self._consumed_approvals, approval_id)
                 if not pending.future.done():
                     pending.future.set_result(ApprovalDecisionValue.TIMEOUT.value)
                 raise AdapterError(
@@ -1121,8 +1170,8 @@ class SkydiveMacAdapter(BotAdapter):
                 )
 
             self._pending_approvals.pop(approval_id, None)
-            self._consumed_approvals.add(approval_id)
-            self._used_nonces.add(fields.nonce_token)
+            self._remember_bounded(self._consumed_approvals, approval_id)
+            self._remember_bounded(self._used_nonces, fields.nonce_token)
             if not pending.future.done():
                 pending.future.set_result(fields.decision)
             return ApprovalAck(accepted=True, approval_id=approval_id)
@@ -1147,7 +1196,7 @@ class SkydiveMacAdapter(BotAdapter):
         if rec.approval_id is not None:
             async with self._approval_lock:
                 pending = self._pending_approvals.pop(rec.approval_id, None)
-                self._consumed_approvals.add(rec.approval_id)
+                self._remember_bounded(self._consumed_approvals, rec.approval_id)
                 rec.approval_id = None
                 if pending is not None and not pending.future.done():
                     pending.future.set_result(ApprovalDecisionValue.CANCELLED.value)
@@ -1190,7 +1239,7 @@ class SkydiveMacAdapter(BotAdapter):
         ):
             await self._ensure_transport()
         while self._pending_events:
-            pending = self._pending_events.pop(0)
+            pending = self._pending_events.popleft()
             await sink.emit(pending)
 
     async def open_voice_stream(self, session: VoiceSessionInput) -> VoiceStreamHandle:
@@ -1207,7 +1256,7 @@ class SkydiveMacAdapter(BotAdapter):
         async with self._approval_lock:
             for approval_id, pending in list(self._pending_approvals.items()):
                 self._pending_approvals.pop(approval_id, None)
-                self._consumed_approvals.add(approval_id)
+                self._remember_bounded(self._consumed_approvals, approval_id)
                 if not pending.future.done():
                     pending.future.set_result(ApprovalDecisionValue.CANCELLED.value)
 

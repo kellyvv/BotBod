@@ -3,7 +3,7 @@
 set -euo pipefail
 
 REPO="${BOTBOD_REPO:-kellyvv/BotBod}"
-TAG="${BOTBOD_RELEASE_TAG:-v0.4.0}"
+TAG="${BOTBOD_RELEASE_TAG:-v0.4.1}"
 WITH_SF32=0
 WITH_SOURCES=0
 WITH_WARDROBE=0
@@ -36,10 +36,10 @@ while [ $# -gt 0 ]; do
 
 选项：
   --repo <owner/name>   指定 GitHub 仓库（默认：kellyvv/BotBod）
-  --tag <release-tag>   指定 Release 标签（默认：v0.4.0）
+  --tag <release-tag>   指定 Release 标签（默认：v0.4.1）
   --with-wardrobe       同时拉取 3 套 60 FPS 全身穿搭流（法式默剧装、亮黄小雨衣、雾蓝星空睡衣）至 var/wardrobe_outfits/
   --with-sf32           同时拉取立创·黄山派 SF32 388P 60 FPS 媒体流至 var/sf32/
-  --with-sources        同时拉取 9 套原创角色底图压缩包并解压至 firmware/assets/src/
+  --with-sources        同时拉取 10 套原创角色底图压缩包并解压至 firmware/assets/src/
 EOF
       exit 0
       ;;
@@ -83,7 +83,8 @@ download_file() {
 }
 
 TMP_SUMS="$(mktemp)"
-trap 'rm -f "$TMP_SUMS"' EXIT
+TMP_TAR=""
+trap 'rm -f "$TMP_SUMS" ${TMP_TAR:+"$TMP_TAR"}' EXIT
 download_file "SHA256SUMS.txt" "$TMP_SUMS"
 
 for item in "${ASSETS[@]}"; do
@@ -96,8 +97,8 @@ verify_file() {
   local expected
   expected="$(awk -v target="$name" '$2 == target {print $1}' "$TMP_SUMS" | head -n 1)"
   if [ -z "$expected" ]; then
-    echo "警告：SHA256SUMS.txt 中未找到 ${name}" >&2
-    return 0
+    echo "错误：SHA256SUMS.txt 中缺少 ${name} 校验条目，拒绝放行" >&2
+    exit 1
   fi
   local actual
   if command -v sha256sum >/dev/null 2>&1; then
@@ -133,9 +134,14 @@ if [ "$WITH_SF32" -eq 1 ]; then
 fi
 
 if [ "$WITH_SOURCES" -eq 1 ]; then
+  SOURCES_NAME="botbod-avatar-sources-${TAG}.tar.gz"
+  if ! awk -v target="$SOURCES_NAME" '$2 == target {found=1} END {exit !found}' "$TMP_SUMS"; then
+    echo "错误：Release ${TAG} 的 SHA256SUMS.txt 未包含 ${SOURCES_NAME}，当前版本未附带底图源码压缩包" >&2
+    exit 1
+  fi
   TMP_TAR="$(mktemp)"
-  download_file "botbod-avatar-sources-${TAG}.tar.gz" "$TMP_TAR"
-  verify_file "botbod-avatar-sources-${TAG}.tar.gz" "$TMP_TAR"
+  download_file "$SOURCES_NAME" "$TMP_TAR"
+  verify_file "$SOURCES_NAME" "$TMP_TAR"
   mkdir -p "$ROOT_DIR/firmware/assets/src"
   tar -xzf "$TMP_TAR" -C "$ROOT_DIR/firmware/assets/src"
   rm -f "$TMP_TAR"
