@@ -29,6 +29,7 @@ _DEFAULT_VOICE_ALIASES: dict[str, list[str]] = {
     "coze": ["coze", "ask coze", "扣子", "问扣子"],
     "local-companion": ["companion", "local companion", "伴侣", "本地伴侣"],
     "muse-gadget": ["muse", "ask muse", "muse gadget", "缪斯", "问muse", "找缪斯"],
+    "skydive-mac": ["skydive", "ask skydive", "sky dive", "跳伞", "看屏幕", "电脑助手"],
 }
 
 

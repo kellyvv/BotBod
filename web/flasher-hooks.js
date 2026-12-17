@@ -13,6 +13,15 @@ const usbFilter = (id) => {
 
 const MB = 1024 * 1024;
 
+// 严格提取 ESP 芯片家族主标识，杜绝 "ESP32-S3".startsWith("ESP32") 导致的跨家族错刷漏洞。
+function normalizeChipFamily(rawName) {
+  if (typeof rawName !== "string") return "";
+  const head = rawName.trim().toUpperCase().split(/[\s(]/, 1)[0] || "";
+  const compact = head.replace(/[^A-Z0-9]/g, "");
+  const espMatch = compact.match(/^(ESP32(?:S[0-9]+|C[0-9]+|H[0-9]+|P[0-9]+)?|ESP8266)/);
+  return espMatch ? espMatch[1] : compact;
+}
+
 export function installFlasherHooks({ getSelection, onInstalled, onErase, onWrite, dialog = {}, log = () => {} }) {
   patchInstallDialog(dialog, log);
 
@@ -35,16 +44,32 @@ export function installFlasherHooks({ getSelection, onInstalled, onErase, onWrit
       // 仅缓存物理芯片探测容量；读取失败时不缓存以允许重试，每次按当前板卡最新门槛实时比对。
       let detectedSize;
       const checkFlash = async () => {
-        const { minFlashBytes } = getSelection();
+        const selection = getSelection() || {};
+        const { minFlashBytes, expectedChipFamily } = selection;
+        if (expectedChipFamily) {
+          const detectedName = value.chip?.CHIP_NAME;
+          const normDetected = normalizeChipFamily(detectedName);
+          const normExpected = normalizeChipFamily(expectedChipFamily);
+          if (!normDetected || (normExpected && normDetected !== normExpected)) {
+            return {
+              code: "flash.chipMismatch",
+              params: { detected: detectedName || "unknown", expected: expectedChipFamily },
+            };
+          }
+        }
         if (!minFlashBytes) return null;
         if (detectedSize === undefined) {
           const id = await value.readFlashId();
           detectedSize = value.flashSizeBytes(value.DETECTED_FLASH_SIZES[(id >> 16) & 0xff] ?? "");
         }
-        if (detectedSize > 0 && detectedSize < minFlashBytes) {
-          let needed = MB;
-          while (needed < minFlashBytes) needed *= 2;
-          return { needed: needed / MB, size: detectedSize / MB };
+        let needed = MB;
+        while (needed < minFlashBytes) needed *= 2;
+        if (!Number.isFinite(detectedSize) || detectedSize <= 0) {
+          // 容量未知时拒绝写入，严禁盲刷损坏硬件
+          return { code: "flash.unknownSize", params: { needed: needed / MB } };
+        }
+        if (detectedSize < minFlashBytes) {
+          return { code: "flash.tooSmall", params: { needed: needed / MB, size: detectedSize / MB } };
         }
         return null;
       };
@@ -57,7 +82,7 @@ export function installFlasherHooks({ getSelection, onInstalled, onErase, onWrit
       const writeFlash = value.writeFlash.bind(value);
       value.writeFlash = async (options) => {
         const problem = await checkFlash();
-        if (problem) throw new LocalizedError("flash.tooSmall", problem);
+        if (problem) throw new LocalizedError(problem.code, problem.params);
         onWrite?.();
         await writeFlash(options);
         onInstalled?.(lastPort);

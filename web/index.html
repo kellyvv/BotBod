@@ -626,7 +626,12 @@
       installFlasherHooks({
         getSelection: () => {
           const b = loader.currentBoard();
-          return { usb: allPorts.checked ? null : b?.usb, minFlashBytes: loader.minimumFlashBytes() };
+          const m = loader.currentManifest();
+          return {
+            usb: allPorts.checked ? null : b?.usb,
+            minFlashBytes: loader.minimumFlashBytes(),
+            expectedChipFamily: m?.builds?.[0]?.chipFamily ?? null,
+          };
         },
         onErase: () => {
           if (installRun) installRun.erased = true;

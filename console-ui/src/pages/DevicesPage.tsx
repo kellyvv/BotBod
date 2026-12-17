@@ -42,6 +42,7 @@ import {
 } from "@/components/PanelPrimitives";
 import { WardrobeModal } from "@/components/WardrobeModal";
 import { useConsoleStore } from "@/lib/useConsoleStore";
+import { cn } from "@/lib/utils";
 import {
   formatTimeMs,
   loadBoardsCatalog,
@@ -278,10 +279,16 @@ export function DevicesPage() {
     return translated === key ? transport || t("common.unknown") : translated;
   };
 
-  // 更新单台硬件设置（默认 Bot / 免打扰 / 视觉拍照授权）
+  // 更新单台硬件设置（默认 Bot / 授权云端 Bot 矩阵 / 免打扰 / 视觉拍照授权）
   const handlePatchDevice = async (
     dev: DeviceItem,
-    patch: { active_bot_id?: string; dnd_enabled?: boolean; camera_authorized?: boolean },
+    patch: {
+      active_bot_id?: string;
+      allowed_bots?: string[] | null;
+      allowed_bots_restricted?: boolean;
+      dnd_enabled?: boolean;
+      camera_authorized?: boolean;
+    },
   ) => {
     setUpdatingNodeId(dev.node_id);
     try {
@@ -405,9 +412,9 @@ export function DevicesPage() {
             ? prov.device_id.trim()
             : "";
 
-        // 步骤 3：安全写入 Wi-Fi、中枢地址、设备标识与令牌
+        // 步骤 3：安全写入 Wi-Fi、中枢地址、设备标识与令牌，并区分真实串口确认与未确认降级
         appendUsbLog("info", t("provision.usbStep3"));
-        await serialProv.sendProvisioning(port, {
+        const provRes = await serialProv.sendProvisioning(port, {
           deviceId: boundDeviceId,
           hubUrl: serialProv.validateHubUrl(hubUrl) ? hubUrl : "",
           token,
@@ -417,10 +424,25 @@ export function DevicesPage() {
         });
 
         setWifiPassword("");
-        const doneMsg = t("provision.usbDone", { name: displayName });
-        appendUsbLog("ok", doneMsg);
-        setUsbBanner({ tone: "ok", text: doneMsg });
-        toast.success(doneMsg);
+        if (
+          provRes &&
+          typeof provRes === "object" &&
+          provRes.confirmed === false &&
+          Array.isArray(provRes.unconfirmedSteps) &&
+          provRes.unconfirmedSteps.length > 0
+        ) {
+          const warnMsg = t("provision.usbUnconfirmed", {
+            steps: provRes.unconfirmedSteps.join(", "),
+          });
+          appendUsbLog("error", warnMsg);
+          setUsbBanner({ tone: "warn", text: warnMsg });
+          toast.info(warnMsg);
+        } else {
+          const doneMsg = t("provision.usbDone", { name: displayName });
+          appendUsbLog("ok", doneMsg);
+          setUsbBanner({ tone: "ok", text: doneMsg });
+          toast.success(doneMsg);
+        }
         await refreshAll(true);
       } catch (err) {
         const msg = err instanceof Error ? err.message : t("common.requestFailed", { error: "" });
@@ -749,18 +771,112 @@ export function DevicesPage() {
                   </div>
 
                   <div className="space-y-3 border-t border-slate-900/[0.06] pt-4 dark:border-white/[0.07]">
-                    <GlassSelect
-                      label={t("devices.defaultBot")}
-                      className="w-full"
-                      disabled={isBusy}
-                      value={dev.active_bot_id || ""}
-                      onValueChange={(next) => {
-                        const nextVal = next ?? "";
-                        if (nextVal === (dev.active_bot_id || "")) return;
-                        void handlePatchDevice(dev, { active_bot_id: nextVal });
-                      }}
-                      options={botSelectOptions}
-                    />
+                    {(() => {
+                      const restricted =
+                        Boolean(dev.allowed_bots_restricted) ||
+                        (Array.isArray(dev.allowed_bots) && dev.allowed_bots.length > 0);
+                      const allowedSet = new Set(
+                        Array.isArray(dev.allowed_bots) ? dev.allowed_bots : [],
+                      );
+                      const permittedBots = (botsData?.bots || []).filter(
+                        (b) => !restricted || allowedSet.has(b.bot_id),
+                      );
+                      const deviceBotOptions = restricted
+                        ? permittedBots.length > 0
+                          ? permittedBots.map((b) => ({
+                              value: b.bot_id,
+                              label: b.display_name ? `${b.display_name} (${b.bot_id})` : b.bot_id,
+                            }))
+                          : [{ value: "", label: t("devices.allowedBotsNone") }]
+                        : botSelectOptions;
+                      return (
+                        <GlassSelect
+                          label={t("devices.defaultBot")}
+                          className="w-full"
+                          disabled={isBusy || (restricted && permittedBots.length === 0)}
+                          value={dev.active_bot_id || ""}
+                          onValueChange={(next) => {
+                            const nextVal = next ?? "";
+                            if (!nextVal || nextVal === (dev.active_bot_id || "")) return;
+                            void handlePatchDevice(dev, { active_bot_id: nextVal });
+                          }}
+                          options={deviceBotOptions}
+                        />
+                      );
+                    })()}
+
+                    {/* 设备 × 云端 Bot 授权矩阵：支持白名单限制、单 Bot 撤权或恢复全部不限制 */}
+                    {(botsData?.bots?.length ?? 0) > 0 && !dev.pending_activation && (
+                      <div className="rounded-2xl border border-slate-900/[0.06] bg-white/50 px-4 py-3 dark:border-white/[0.07] dark:bg-white/[0.02]">
+                        <div className="mb-2 flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                            {t("devices.allowedBots")}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() =>
+                              void handlePatchDevice(dev, {
+                                allowed_bots: [],
+                                allowed_bots_restricted: false,
+                              })
+                            }
+                            className={cn(
+                              "cursor-pointer rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors",
+                              !dev.allowed_bots_restricted &&
+                                (!dev.allowed_bots || dev.allowed_bots.length === 0)
+                                ? "bg-sky-500/15 text-sky-700 dark:bg-sky-400/20 dark:text-sky-300"
+                                : "bg-slate-900/[0.05] text-slate-500 hover:text-slate-900 dark:bg-white/10 dark:text-slate-400 dark:hover:text-white",
+                            )}
+                          >
+                            {t("devices.allowedBotsAll")}
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {(botsData?.bots || []).map((botItem) => {
+                            const restricted =
+                              Boolean(dev.allowed_bots_restricted) ||
+                              (Array.isArray(dev.allowed_bots) && dev.allowed_bots.length > 0);
+                            const currentAllowed = Array.isArray(dev.allowed_bots)
+                              ? dev.allowed_bots
+                              : [];
+                            const isAllowed = !restricted || currentAllowed.includes(botItem.bot_id);
+                            return (
+                              <button
+                                key={botItem.bot_id}
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  const allIds = (botsData?.bots || []).map((x) => x.bot_id);
+                                  const base = restricted ? currentAllowed : allIds;
+                                  const nextAllowed = isAllowed
+                                    ? base.filter((id) => id !== botItem.bot_id)
+                                    : Array.from(new Set([...base, botItem.bot_id]));
+                                  void handlePatchDevice(dev, {
+                                    allowed_bots: nextAllowed,
+                                    allowed_bots_restricted: true,
+                                  });
+                                }}
+                                className={cn(
+                                  "cursor-pointer rounded-full border px-2.5 py-1 text-xs font-medium transition-all",
+                                  isAllowed
+                                    ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:border-emerald-400/35 dark:bg-emerald-400/15 dark:text-emerald-300"
+                                    : "border-slate-900/10 bg-transparent text-slate-400 line-through dark:border-white/10 dark:text-slate-500",
+                                )}
+                              >
+                                {botItem.display_name || botItem.bot_id}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {dev.allowed_bots_restricted &&
+                          (!dev.allowed_bots || dev.allowed_bots.length === 0) && (
+                            <p className="mt-1.5 text-[11px] text-rose-600 dark:text-rose-400">
+                              {t("devices.allowedBotsNone")}
+                            </p>
+                          )}
+                      </div>
+                    )}
 
                     <div className="rounded-2xl border border-slate-900/[0.06] bg-white/50 px-4 dark:border-white/[0.07] dark:bg-white/[0.02]">
                       <SettingRow label={t("devices.dndSwitch")} className="py-3">

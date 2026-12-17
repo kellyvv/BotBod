@@ -245,7 +245,7 @@ test("web/index.html 顶层初始化在 HTTP 200 初始板卡加载分支下零�
   assert.equal(elements.get("commit").textContent, "abcdef1");
 });
 
-test("web/index.html 顶层初始化在 HTTP 404 无清单分支下零报错完成且不误禁安装", async () => {
+test("web/index.html 顶层初始化在 HTTP 404 缺清单分支下零报错完成并严格禁用安装按钮", async () => {
   const boards = JSON.parse(await readFile(boardsPath, "utf8"));
   const elements = await runIndexInlineScript(async (url) => {
     if (url === "boards.json") return { ok: true, status: 200, json: async () => boards.slice(0, 1) };
@@ -253,8 +253,9 @@ test("web/index.html 顶层初始化在 HTTP 404 无清单分支下零报错完�
     return { ok: false, status: 404 };
   }, "http-404");
 
-  assert.equal(elements.get("install-activate").disabled, false);
-  assert.equal(elements.get("install-status").textContent, "");
+  assert.equal(elements.get("install-activate").disabled, true);
+  assert.equal(elements.get("install-status").className, "status error");
+  assert.ok(elements.get("install-status").textContent.length > 0);
 });
 
 test("web/index.html 顶层初始化在 HTTP 500 异常分支下零报错完成并禁用安装按钮", async () => {

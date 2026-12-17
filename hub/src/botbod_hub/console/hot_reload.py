@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import inspect
+import ipaddress
 import json
 import logging
 import os
@@ -38,6 +39,7 @@ from botbod_hub.northbridge import (
     get_default_recipe_registry,
     get_driver_metadata,
     instantiate_northbridge_adapter,
+    list_remote_assistants,
     sniff_bot_url,
 )
 from botbod_hub.security.redaction import mask_secrets, redact_value
@@ -53,10 +55,105 @@ _BUILTIN_BOT_ENV_PREFIXES: dict[str, tuple[str, ...]] = {
     "generic-webhook": ("BOTBOD_GENERIC_WEBHOOK_",),
     "im-socket": ("BOTBOD_IM_SOCKET_", "BOTBOD_TELEGRAM_", "BOTBOD_SLACK_"),
     "local-companion": ("BOTBOD_LOCAL_COMPANION_",),
+    "skydive-mac": ("BOTBOD_SKYDIVE_MAC_",),
     "muse-gadget": ("BOTBOD_MUSE_",),
     "openai-dots": ("BOTBOD_OPENAI_DOTS_",),
     "bytedance-xiaodou": ("BOTBOD_XIAODOU_", "BOTBOD_BYTEDANCE_XIAODOU_"),
 }
+
+
+_LOCAL_ONLY_RECIPES = frozenset(
+    {"claude-code", "codex-cli", "gemini-cli", "openclaw-acp", "claude-channel"}
+)
+_URL_SCOPE_CONFIG_KEYS = (
+    "base_url",
+    "webhook_url",
+    "agent_url",
+    "api_base",
+    "api_base_url",
+    "satori_base_url",
+    "endpoint",
+)
+
+
+def classify_bot_deployment_scope(
+    *,
+    bot_id: str,
+    driver_id: str = "",
+    recipe_id: str = "",
+    template_id: str | None = None,
+    config: Mapping[str, Any] | None = None,
+    lang: str = "zh-CN",
+) -> dict[str, Any]:
+    """按实例驱动与目标地址分类部署边界：cloud / lan / local_only。"""
+    clean_bot = (bot_id or "").strip().lower()
+    clean_driver = (driver_id or "").strip().lower()
+    clean_recipe = (recipe_id or "").strip().lower()
+    clean_tpl = (template_id or "").strip().lower()
+    cfg = config if isinstance(config, Mapping) else {}
+
+    def _classify_url_host(raw_url: str) -> str | None:
+        cleaned = raw_url.strip()
+        if not cleaned or "://" not in cleaned:
+            return None
+        host = (urlparse(cleaned).hostname or "").strip().lower().rstrip(".")
+        if not host:
+            return None
+        if host in {"127.0.0.1", "localhost", "::1", "0.0.0.0", "localhost.localdomain"} or (
+            host.startswith("127.")
+        ):
+            return "local_only"
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            if host.endswith((".local", ".lan", ".home", ".internal")) or "." not in host:
+                return "lan"
+            return "cloud"
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        if addr.is_loopback or addr.is_unspecified:
+            return "local_only"
+        if addr.is_private or addr.is_link_local or addr.is_reserved:
+            return "lan"
+        return "cloud"
+
+    transport_mode = str(cfg.get("transport_mode") or "").strip().lower()
+    scope = "cloud"
+    if transport_mode == "reverse_ws":
+        scope = "cloud"
+    elif (
+        clean_bot in {"local-companion", "skydive-mac"}
+        or clean_tpl in {"local-companion", "skydive-mac"}
+        or clean_driver == "acp-local"
+        or clean_recipe in _LOCAL_ONLY_RECIPES
+        or bool(str(cfg.get("socket_path") or "").strip())
+    ):
+        scope = "local_only"
+    else:
+        url_scopes: list[str] = []
+        for key in _URL_SCOPE_CONFIG_KEYS:
+            val = cfg.get(key)
+            if isinstance(val, str) and val.strip():
+                url_scope = _classify_url_host(val)
+                if url_scope:
+                    url_scopes.append(url_scope)
+        if "local_only" in url_scopes:
+            scope = "local_only"
+        elif "lan" in url_scopes:
+            scope = "lan"
+        elif url_scopes:
+            scope = "cloud"
+        elif clean_recipe in {"openclaw", "ollama", "open-webui", "n8n", "satori"}:
+            # 未显式改配公网地址的本地自托管配方，默认仍指向本机端口
+            scope = "local_only"
+
+    resolved_lang = normalize_lang(lang, default="zh-CN")
+    return {
+        "deployment_scope": scope,
+        "works_without_pc": scope == "cloud",
+        "deployment_scope_label": t(f"console.bot.scope.{scope}.label", lang=resolved_lang),
+        "deployment_scope_hint": t(f"console.bot.scope.{scope}.hint", lang=resolved_lang),
+    }
 
 
 def _is_ephemeral_trycloudflare_url(url: str) -> bool:
@@ -245,6 +342,7 @@ class ConsoleOrchestrator:
             "mcp_channel_url": f"{base}/mcp/channel",
             "webhook_base": f"{base}/adapters",
             "bbp_lite_ws_url": f"{ws_scheme}://{host_part}/ws/bbp-lite/v1",
+            "edge_ws_base_url": f"{ws_scheme}://{host_part}/ws/edge/v1",
         }
 
     def get_mdns_status(self, *, lang: str = "zh-CN") -> dict[str, Any]:
@@ -485,6 +583,116 @@ class ConsoleOrchestrator:
         """智能地址嗅探（Paste Anything）：贴任意 URL 自动识别协议与配方。"""
         return await sniff_bot_url(url, api_key=api_key, lang=lang)
 
+    @staticmethod
+    def _canonical_url_origin(raw_url: str) -> tuple[str, str, int] | None:
+        """提取用于同源校验的规范化 (scheme, host, port) 元组，无效地址返回 None。"""
+        cleaned = (raw_url or "").strip()
+        if not cleaned or "://" not in cleaned:
+            return None
+        parsed = urlparse(cleaned)
+        scheme = (parsed.scheme or "").strip().lower()
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if scheme not in {"http", "https"} or not host:
+            return None
+        try:
+            port = parsed.port or (443 if scheme == "https" else 80)
+        except ValueError:
+            return None
+        return scheme, host, int(port)
+
+    @staticmethod
+    def _default_base_url_for_recipe(recipe_id: str) -> str:
+        clean = (recipe_id or "").strip().lower()
+        defaults = {
+            "coze-api": "https://api.coze.cn",
+            "coze": "https://api.coze.cn",
+            "gemini-direct": "https://generativelanguage.googleapis.com/v1beta",
+            "openclaw": "http://127.0.0.1:18789",
+            "ollama": "http://127.0.0.1:11434",
+        }
+        return defaults.get(clean, "")
+
+    async def list_remote_assistants(
+        self,
+        *,
+        recipe_id: str = "",
+        bot_id: str | None = None,
+        base_url: str = "",
+        api_key: str = "",
+        workspace_id: str = "",
+        lang: str = "zh-CN",
+    ) -> dict[str, Any]:
+        """按当前填写凭据（或编辑态同源已加密保存凭据）安全拉取远端账号下的助手或模型列表。"""
+        eff_recipe = (recipe_id or "").strip().lower()
+        req_base = (base_url or "").strip()
+        eff_base = req_base
+        eff_key = (api_key or "").strip()
+        eff_ws = (workspace_id or "").strip()
+
+        if bot_id and bot_id.strip():
+            clean_bid = bot_id.strip()
+            custom_meta = self._store.list_custom_bots().get(clean_bid) or {}
+            pub_entry, sec_entry = self._store.get_bot_entry(clean_bid)
+            raw_pub_cfg = pub_entry.get("config")
+            saved_pub = raw_pub_cfg if isinstance(raw_pub_cfg, Mapping) else {}
+            if not eff_recipe:
+                eff_recipe = str(
+                    custom_meta.get("recipe_id")
+                    or custom_meta.get("template_id")
+                    or clean_bid
+                ).strip().lower()
+            saved_base = ""
+            for k in ("base_url", "api_base", "api_base_url", "webhook_url"):
+                val = saved_pub.get(k)
+                if isinstance(val, str) and val.strip():
+                    saved_base = val.strip()
+                    break
+            if not saved_base:
+                saved_base = self._default_base_url_for_recipe(eff_recipe)
+
+            saved_key = ""
+            for k in ("api_key", "token", "access_token", "auth_token"):
+                val = sec_entry.get(k)
+                if isinstance(val, str) and val.strip():
+                    saved_key = val.strip()
+                    break
+
+            if not eff_base:
+                eff_base = saved_base
+
+            if not eff_key and saved_key:
+                # 仅在未变更目标源站（同 scheme/host/port）时允许复用密库密钥，严防跨源凭据外泄
+                if not req_base:
+                    eff_key = saved_key
+                else:
+                    saved_origin = self._canonical_url_origin(saved_base)
+                    req_origin = self._canonical_url_origin(req_base)
+                    if saved_origin is not None and req_origin == saved_origin:
+                        eff_key = saved_key
+                    else:
+                        target_field = (
+                            "coze_bot_id" if eff_recipe in {"coze-api", "coze"} else "model"
+                        )
+                        return {
+                            "ok": False,
+                            "supported": True,
+                            "code": "CREDENTIALS_REQUIRED_FOR_NEW_ORIGIN",
+                            "recipe_id": eff_recipe or clean_bid,
+                            "target_field": target_field,
+                            "count": 0,
+                            "items": [],
+                            "workspaces": [],
+                            "detail": t("northbridge.remote_list.origin_changed_reauth", lang=lang),
+                        }
+
+        return await list_remote_assistants(
+            recipe_id=eff_recipe,
+            base_url=eff_base,
+            api_key=eff_key,
+            workspace_id=eff_ws,
+            lang=lang,
+        )
+
     def scan_all_manifests(self) -> dict[str, tuple[AdapterManifest, Path]]:
         """聚合磁盘内置适配器清单、传统模板自定义 Bot 与下一代北桥声明式配方 Bot 清单。"""
         found = self.scan_builtin_manifests()
@@ -556,30 +764,77 @@ class ConsoleOrchestrator:
                 elif isinstance(v, str) and v.strip():
                     nested_secret_keys.append(str(k))
 
-            bot_endpoints = {
+            bot_endpoints: dict[str, Any] = {
                 "webhook_url": f"{endpoints['base_url']}/adapters/{bot_id}/webhook",
                 "events_url": f"{endpoints['base_url']}/adapters/{bot_id}/events",
                 "mcp_url": endpoints["mcp_url"],
                 "mcp_channel_url": endpoints["mcp_channel_url"],
                 "oauth_token_available": can_issue_mcp,
             }
+            if bool((manifest.capabilities.model_extra or {}).get("edge_bridge", False)):
+                edge_bridge = getattr(self.core, "edge_bridge", None)
+                bot_endpoints["edge_ws_url"] = f"{endpoints['edge_ws_base_url']}/{bot_id}"
+                bot_endpoints["edge_connected"] = bool(
+                    edge_bridge is not None and edge_bridge.is_connected(bot_id)
+                )
+                bot_endpoints["edge_peer"] = (
+                    edge_bridge.get_peer_info(bot_id) if edge_bridge is not None else None
+                )
             sub_err = self.core.router.subscription_errors.get(bot_id)
-            health_ok = loaded and not sub_err
-            health_detail = (
-                t("console.bot.health_ready", lang=resolved_lang)
-                if health_ok
-                else (
-                    sub_err
+            if loaded and hasattr(self.core.router, "evaluate_bot_availability"):
+                (
+                    health_ok,
+                    availability_status,
+                    last_probe_at_ms,
+                    last_success_at_ms,
+                    probe_detail,
+                ) = self.core.router.evaluate_bot_availability(bot_id)
+                health_detail = (
+                    probe_detail
                     or (
-                        t("console.bot.health_disabled", lang=resolved_lang)
-                        if not enabled
+                        t("console.bot.health_ready", lang=resolved_lang)
+                        if health_ok
                         else t("console.bot.health_pending", lang=resolved_lang)
                     )
                 )
-            )
+            else:
+                health_ok = loaded and not sub_err
+                availability_status = (
+                    "disabled"
+                    if not enabled
+                    else ("error" if sub_err else ("loaded" if loaded else "unconfigured"))
+                )
+                last_probe_at_ms = None
+                last_success_at_ms = None
+                health_detail = (
+                    t("console.bot.health_ready", lang=resolved_lang)
+                    if health_ok
+                    else (
+                        sub_err
+                        or (
+                            t("console.bot.health_disabled", lang=resolved_lang)
+                            if not enabled
+                            else t("console.bot.health_pending", lang=resolved_lang)
+                        )
+                    )
+                )
             custom_meta = custom_bots.get(bot_id)
             recipe_id = str(custom_meta.get("recipe_id") or "") if custom_meta else ""
             driver_id = str(custom_meta.get("driver") or "") if custom_meta else ""
+            template_id = (
+                str(custom_meta.get("template_id"))
+                if custom_meta and custom_meta.get("template_id")
+                else None
+            )
+            effective_public_cfg = dict(pub_entry.get("config") or {})
+            scope_info = classify_bot_deployment_scope(
+                bot_id=bot_id,
+                driver_id=driver_id,
+                recipe_id=recipe_id,
+                template_id=template_id,
+                config=effective_public_cfg,
+                lang=resolved_lang,
+            )
             driver_label = (
                 str(get_driver_metadata(driver_id, lang=resolved_lang)["short_label"])
                 if driver_id in DRIVER_METADATA
@@ -620,21 +875,25 @@ class ConsoleOrchestrator:
                     "version": manifest.version,
                     "maturity": manifest.maturity.value,
                     "is_custom": custom_meta is not None,
-                    "template_id": str(custom_meta.get("template_id")) if custom_meta else None,
+                    "template_id": template_id,
                     "recipe_id": recipe_id or None,
                     "driver": driver_id or None,
                     "driver_label": driver_label,
+                    **scope_info,
                     "enabled": enabled,
                     "loaded": loaded,
                     "is_default": bool(default_bot and bot_id == default_bot),
                     "capabilities": manifest.capabilities.model_dump(mode="json"),
                     "config_schema": safe_schema,
-                    "configured_values": redact_value(dict(pub_entry.get("config") or {})),
+                    "configured_values": redact_value(effective_public_cfg),
                     "secret_fields_configured": sorted(set(secret_keys + nested_secret_keys)),
                     "auto_endpoints": bot_endpoints,
                     "health": {
                         "ok": health_ok,
                         "detail": health_detail,
+                        "availability_status": availability_status,
+                        "last_probe_at_ms": last_probe_at_ms,
+                        "last_success_at_ms": last_success_at_ms,
                     },
                 }
             )
@@ -722,6 +981,7 @@ class ConsoleOrchestrator:
                         has_active_listener=getattr(
                             self.core, "has_active_mcp_listener", None
                         ),
+                        memory_store=getattr(self.core, "memory", None),
                     )
                     return instance, manifest, None
                 except Exception as exc:  # noqa: BLE001
@@ -735,6 +995,7 @@ class ConsoleOrchestrator:
                     manifest,
                     cfg_with_id,
                     media_resolver=getattr(self.core.router, "media_resolver", None),
+                    edge_bridge=getattr(self.core, "edge_bridge", None),
                 )
                 return instance, manifest, None
             except Exception as exc:  # noqa: BLE001
@@ -759,6 +1020,7 @@ class ConsoleOrchestrator:
             hub_version=__version__,
             fallback_adapters_dir=plugin_dir.parent,
             media_resolver=getattr(self.core.router, "media_resolver", None),
+            edge_bridge=getattr(self.core, "edge_bridge", None),
         )
         load_res = loader.discover_and_load(enabled_bots=[bot_id])
         rec = load_res.loaded.get(bot_id)
@@ -1958,6 +2220,10 @@ class ConsoleOrchestrator:
                     "pending_activation": False,
                     "active_bot_id": dumped.get("active_bot_id")
                     or self.core.router.get_active_bot(nid),
+                    "allowed_bots": list(dumped.get("allowed_bots") or []),
+                    "allowed_bots_restricted": bool(
+                        dumped.get("allowed_bots_restricted", False)
+                    ),
                     "firmware_version": dumped.get("firmware_version") or "",
                     "dnd_enabled": bool(dumped.get("dnd_active", False)),
                     "camera_authorized": bool(dumped.get("camera_authorized", False)),
@@ -1984,6 +2250,8 @@ class ConsoleOrchestrator:
                     "pending_activation": True,
                     "active_bot_id": pending.get("active_bot_id")
                     or self.core.router.default_bot_id,
+                    "allowed_bots": [],
+                    "allowed_bots_restricted": False,
                     "firmware_version": "",
                     "dnd_enabled": False,
                     "camera_authorized": False,

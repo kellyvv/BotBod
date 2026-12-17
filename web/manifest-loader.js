@@ -37,10 +37,12 @@ export function createManifestLoader({
   let manifest = null;
   let minFlashBytes = 0;
   let manifestRequest = 0;
+  let status = "idle";
 
-  function failManifest(error) {
+  function failManifest(error, nextStatus = "invalid") {
     manifest = null;
     minFlashBytes = 0;
+    status = nextStatus;
     button?.removeAttribute?.("manifest");
     onInstallDisabled(true);
     const wrapped = error instanceof LocalizedError
@@ -61,7 +63,8 @@ export function createManifestLoader({
     }
 
     const manifestPath = `firmware/${board.board}/manifest.json`;
-    button?.setAttribute("manifest", manifestPath);
+    button?.removeAttribute?.("manifest");
+    onInstallDisabled(true);
     pacing?.set(board.pacing ?? null);
     showBoardNote();
     onWorn(Boolean(board.worn));
@@ -69,6 +72,7 @@ export function createManifestLoader({
 
     manifest = null;
     minFlashBytes = 0;
+    status = "loading";
     onManifestError("");
 
     let response;
@@ -83,8 +87,8 @@ export function createManifestLoader({
     if (request !== manifestRequest) return false;
 
     if (response?.status === 404) {
-      onInstallDisabled(false);
-      return true;
+      // 缺少固件安装清单时严禁启用烧录按钮，防止误导用户可刷写
+      return failManifest(new LocalizedError("manifest.missing", { board: board.board }), "missing");
     }
 
     if (!response || response.ok === false) {
@@ -108,6 +112,8 @@ export function createManifestLoader({
 
     manifest = loaded;
     minFlashBytes = loaded.min_flash_bytes ?? 0;
+    status = "ready";
+    button?.setAttribute("manifest", manifestPath);
     onInstallDisabled(false);
     return true;
   }
@@ -117,5 +123,6 @@ export function createManifestLoader({
     currentBoard: () => board,
     currentManifest: () => manifest,
     minimumFlashBytes: () => minFlashBytes,
+    boardStatus: () => status,
   };
 }

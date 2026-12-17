@@ -12,9 +12,9 @@
 |---|---|
 | 主控与存储 | ESP32-S3，32 MB Flash，8 MB 八线 PSRAM（80 MHz），240 MHz 主频 |
 | 显示与安全可视区 | 466×466 圆形电容触摸 AMOLED 屏（圆形安全可视区直径 446 px，居中正方形安全区 315×315 px） |
-| 物理按键分工 | 上方 **PWR** 键：常规态按住推键对讲（松开结束回合），审批弹窗期间抢占为**拒绝**；下方 **BOOT** 键：常规态短按循环切换活跃智能体，审批弹窗期间抢占为**允许** |
+| 物理按键分工 | 上方 **PWR** 键：主页常规态**点按一下开始持续监听，再按一下结束并提交**（非主页短按安全停录并返回），审批弹窗期间抢占为**拒绝**（同批双键冲突默认拒绝）；下方 **BOOT** 键：常规态短按循环切换活跃智能体，审批弹窗期间抢占为**允许**；另设独立关麦开关（与麦克风增益分离） |
 | USB 串口控制台 | 原生 USB-Serial-JTAG（VID/PID：`303a:1001`），波特率 `115200`，指令行以 `\n` 或 `\r\n` 结束 |
-| 固件工程与协议 | 原生 ESP-IDF `>= 6.0.3` 工程 `firmware/botbod-esp32/`（版本号 `0.2.0`），直连自托管中枢 `BBP-Lite/1.0`（`/ws/bbp-lite/v1`） |
+| 固件工程与协议 | 原生 ESP-IDF `>= 6.0.3` 工程 `firmware/botbod-esp32/`（版本号 `0.3.2`），直连自托管中枢 `BBP-Lite/1.0`（`/ws/bbp-lite/v1`） |
 
 ### 1.2 自托管中枢网络与 TLS 边界
 
@@ -88,8 +88,8 @@
    以 `115200` 波特率打开串口（保持 `DTR=false, RTS=false` 避免误复位），依次发送 `>version\n` 与 `>status\n`（若为二次升级，同时核查旧 NVS 配网键值是否保留）。
 3. **期望串口回执**：
    - `esptool` 日志中全部 4 个区段均返回 `Hash of data verified`，无整包覆盖错误；
-   - `>version` 返回 `@version 0.2.0`（与 `firmware/botbod-esp32/version.txt` 一致）；
-   - `>status` 返回带 `device` 嵌套对象的合法 JSON：`@status {"node_id":"bb-175c-...","board":"botbod-waveshare-s3-175c","protocol":"bbp_lite","wifi":...,"ws":...,"provisioned":...,"hub":"...","active_bot":"...","avatar_pack":"starling-fluff","dnd":false,"lang":"zh","device":{"brightness":80,"sleep":300,"volume":75,"speaker":true,"mic_gain":24}}`；
+   - `>version` 返回 `@version 0.3.2`（与 `firmware/botbod-esp32/version.txt` 一致）；
+   - `>status` 返回带 `device` 嵌套对象及 `mic_muted` 字段的合法 JSON：`@status {"node_id":"bb-175c-...","board":"botbod-waveshare-s3-175c","protocol":"bbp_lite","wifi":...,"ws":...,"provisioned":...,"hub":"...","active_bot":"...","avatar_pack":"starling-fluff","outfit_id":"default","dnd":false,"mic_muted":false,"lang":"zh","device":{"brightness":80,"sleep":300,"volume":75,"speaker":true,"mic_gain":24}}`；
    - 若本机此前已写入 NVS 键值，重刷后既有 Wi-Fi 或配网配置完好未清空。
 4. **圆屏现象**：
    - 设备通过看门狗复位平滑冷启，AMOLED 圆屏点亮，不卡死在 ROM 下载模式，启动保护不误记异常重启。
@@ -181,10 +181,10 @@
 
 ---
 
-### 第 6 项：全链路推键语音问答与审计防篡改闭环
+### 第 6 项：全链路点按持续监听语音问答、独立关麦与审计防篡改闭环
 
 1. **操作步骤**：
-   - 设备回到待机主屏后，长按机身上方 **PWR** 键，面向麦克风清晰口述一条常规问答或工具调用指令，松开按键结束采集；
+   - 设备回到待机主屏后，**短按一次**机身上方 **PWR** 键开启持续监听，面向麦克风清晰口述一条常规问答或工具调用指令，**再短按一次 PWR 键**结束采集并提交（同时验证开启独立“关闭麦克风”开关后，PWR 对话、录音笔记与环境探测采音均被彻底阻断）；
    - 待中枢识别、路由并返回回复后，前往 BotBod 中枢控制台查看对话记录，并在中枢宿主机运行审计账本离线验真命令检查第 5 项审批与本次工具调用记录：
      ```bash
      .venv/bin/python -m botbod_hub.audit_cli verify \
@@ -192,13 +192,13 @@
        --db /var/lib/botbod/db/botbod.sqlite3
      ```
 2. **期望串口与中枢回执**：
-   - 按住 **PWR** 键即发出 `turn.start`（`modality: "voice"`、`codec: "pcm16le"`、`sample_rate: 16000`）与连续 16 字节大端帧头二进制音频帧；松开即发出 `turn.end`（`reason: "button_released"`）；
+   - 主页首次短按 **PWR** 键即发出 `turn.start`（`modality: "voice"`、`codec: "pcm16le"`、`sample_rate: 16000`）与连续 16 字节大端帧头二进制音频帧；再次短按即发出 `turn.end`；
    - 收到中枢下行 `turn.delta` / `turn.done` 文本及 16 字节帧头 PCM16LE 播报音频帧并经扬声器清晰播放，WSS 长连接全程稳定不断连；
    - `audit_cli verify` 返回哈希链校验通过，完整追溯第 5 项审批的裁决来源、时间戳与脱敏摘要。
 3. **圆屏现象**：
-   - 按住 **PWR** 键进入倾听态，松开进入思索态，收到流式回复进入播报态并在底部刷新字幕，结束后平滑落回待机态。
+   - 首次短按 **PWR** 键进入倾听态，再次短按进入思索态，收到流式回复进入播报态并在底部刷新字幕，结束后平滑落回待机态；打开独立关麦后立即呈现关麦状态且不可启动录音。
 4. **通过判定标准**：
-   - 语音对话往返流畅清晰，中枢 SQLite WAL 与 JSONL 双态审计账本哈希链 100% 校验通过。
+   - 语音对话往返流畅清晰，独立关麦后采音/探测/上行计数零增长，中枢 SQLite WAL 与 JSONL 双态审计账本哈希链 100% 校验通过。
 
 ---
 
@@ -206,9 +206,9 @@
 
 | 验收项 | 关键验证点 | 结果（通过/不通过） | 备注与串口日志归档文件名 |
 |---|---|---|---|
-| 第 1 项 | 逐分区刷写、`0x10000` 偏移、`watchdog-reset`、`>version`（`0.2.0`）与 `>status` 匹配、NVS 零破坏 | | |
+| 第 1 项 | 逐分区刷写、`0x10000` 偏移、`watchdog-reset`、`>version`（`0.3.2`）与 `>status` 匹配、NVS 零破坏、本地自检通过才确认 OTA | | |
 | 第 2 项 | 四合一串口配网 5 项 `@... ok`、令牌 SHA-256 脱敏、免蓝牙 `/device_token/mint` 自激活并发送 `device.manifest` | | |
-| 第 3 项 | `botbod_idle.bbpix`（`BBPIX01`）与 `starling_fluff_466_jpg.bbhd`（`BBHD01`）解析就绪、30 FPS 渲染流畅、`>brightness=` 调光闭环 | | |
+| 第 3 项 | `botbod_idle.bbpix`（`BBPIX01`）与 `starling_fluff_466_jpg.bbhd`（`BBHD01`）解析就绪、独立关麦与增益分离、五大调参闭环 | | |
 | 第 4 项 | `GET /device/bots` / `bot.list` 与 BOOT 键 / 中枢 `bot.switch` 秒级热切、屏幕字幕同步刷新 | | |
-| 第 5 项 | `315×315 px` 安全区居中弹窗、BOOT 允许 / PWR 拒绝与按键归还 / TTL 超时故障闭锁、`nonce_token` 唯一核销 | | |
-| 第 6 项 | PWR 推键 `BBP-Lite/1.0` 语音问答、扬声器播报、`audit_cli verify` 审计哈希链校验通过 | | |
+| 第 5 项 | `315×315 px` 安全区居中弹窗、编号/版本/有效期绑定防错选、双键冲突默认拒绝、提交中等待中枢回执、`nonce_token` 唯一核销 | | |
+| 第 6 项 | PWR 点按启停 `BBP-Lite/1.0` 语音问答、关麦硬阻断、扬声器播报、`audit_cli verify` 审计哈希链校验通过 | | |

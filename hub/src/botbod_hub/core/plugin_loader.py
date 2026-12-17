@@ -768,6 +768,7 @@ def _instantiate_plugin_from_dir(
     adapter_config: Mapping[str, Any],
     *,
     media_resolver: Callable[[Any], Any] | None = None,
+    edge_bridge: Any | None = None,
 ) -> Any:
     entrypoint = manifest.entrypoint
     if not entrypoint or ":" not in entrypoint:
@@ -815,6 +816,8 @@ def _instantiate_plugin_from_dir(
                 injected_kw: dict[str, Any] = {}
                 if media_resolver is not None and "media_resolver" in params:
                     injected_kw["media_resolver"] = media_resolver
+                if edge_bridge is not None and "edge_bridge" in params:
+                    injected_kw["edge_bridge"] = edge_bridge
                 if "config" in params or any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
                 ):
@@ -841,6 +844,8 @@ def _instantiate_plugin_from_dir(
                 injected_kw = {}
                 if media_resolver is not None and "media_resolver" in params:
                     injected_kw["media_resolver"] = media_resolver
+                if edge_bridge is not None and "edge_bridge" in params:
+                    injected_kw["edge_bridge"] = edge_bridge
                 if "config" in params or any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
                 ):
@@ -957,6 +962,7 @@ class PluginLoader:
         fallback_adapters_dir: Path | None = None,
         dispatch_timeout_s: float = 5.0,
         media_resolver: Callable[[Any], Any] | None = None,
+        edge_bridge: Any | None = None,
     ) -> None:
         self._config = config
         self._hub_version = hub_version or getattr(botbod_hub, "__version__", "0.1.0")
@@ -969,6 +975,7 @@ class PluginLoader:
             )
         self._dispatch_timeout_s = max(0.1, float(dispatch_timeout_s))
         self._media_resolver = media_resolver
+        self._edge_bridge = edge_bridge
         self._manifest_schema = _load_manifest_schema()
         self._validator = jsonschema.Draft202012Validator(self._manifest_schema)
         self._lock = threading.RLock()
@@ -979,6 +986,11 @@ class PluginLoader:
     def media_resolver(self) -> Callable[[Any], Any] | None:
         """返回注入给支持适配器的受控媒体解析器。"""
         return self._media_resolver
+
+    @property
+    def edge_bridge(self) -> Any | None:
+        """返回注入给支持适配器的通用边缘反向桥接网关注册表。"""
+        return self._edge_bridge
 
     @property
     def loaded_plugins(self) -> dict[str, LoadedPluginRecord]:
@@ -1134,6 +1146,7 @@ class PluginLoader:
                 manifest,
                 merged_cfg,
                 media_resolver=self._media_resolver,
+                edge_bridge=self._edge_bridge,
             )
         except Exception as exc:  # noqa: BLE001
             err_code = (

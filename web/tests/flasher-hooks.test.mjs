@@ -88,13 +88,13 @@ test("4 MB 实机对接 8 MB 清单在 eraseFlash 跳过且 writeFlash 抛错硬
   assert.deepEqual(calls.writes, []);
 });
 
-test("未知容量芯片（返回 0）保持放行兼容", async () => {
+test("未知容量芯片（返回 0）硬拦截禁止擦除与写入", async () => {
   const { calls, loader } = fixture({ size: 0 });
   await loader.eraseFlash();
-  await loader.writeFlash({});
+  await assert.rejects(loader.writeFlash({}), (err) => err.i18n?.key === "flash.unknownSize");
   assert.equal(calls.reads, 1);
-  assert.equal(calls.erases.length, 1);
-  assert.equal(calls.writes.length, 1);
+  assert.deepEqual(calls.erases, []);
+  assert.deepEqual(calls.writes, []);
 });
 
 test("未配置 min_flash_bytes 时不触发芯片 ID 探测直接烧录", async () => {
@@ -180,5 +180,55 @@ test("首次无 min_flash_bytes 放行后切换至 8 MB 清单仍会补测芯片
   minFlashBytes = 8 * MB;
   await assert.rejects(loader.writeFlash({}), /needs 8 MB.*has 4 MB/);
   assert.equal(calls.reads, 1);
+  assert.equal(calls.writes, 1);
+});
+
+test("跨芯片家族硬拦截：选 ESP32 清单插 ESP32-S3/ESP32-C3 实机禁止擦除与写入", async () => {
+  for (const detectedChip of ["ESP32-S3", "ESP32-C3", "ESP32-S3 (QFN56)", ""]) {
+    const calls = { erases: 0, writes: 0 };
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { serial: { requestPort: async () => ({}) } },
+    });
+    globalThis.window = {};
+    installFlasherHooks({
+      getSelection: () => ({ usb: null, minFlashBytes: 4 * MB, expectedChipFamily: "ESP32" }),
+    });
+    const loader = {
+      chip: detectedChip ? { CHIP_NAME: detectedChip } : undefined,
+      DETECTED_FLASH_SIZES: { 0x16: "4MB" },
+      async readFlashId() { return 0x160000; },
+      flashSizeBytes: () => 4 * MB,
+      async eraseFlash() { calls.erases++; },
+      async writeFlash() { calls.writes++; },
+    };
+    window.esploader = loader;
+    await loader.eraseFlash();
+    await assert.rejects(loader.writeFlash({}), (err) => err.i18n?.key === "flash.chipMismatch");
+    assert.equal(calls.erases, 0);
+    assert.equal(calls.writes, 0);
+  }
+});
+
+test("同芯片家族带封装后缀（ESP32-S3 (QFN56) 对齐 ESP32-S3）正常放行写入", async () => {
+  const calls = { writes: 0 };
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { serial: { requestPort: async () => ({}) } },
+  });
+  globalThis.window = {};
+  installFlasherHooks({
+    getSelection: () => ({ usb: null, minFlashBytes: 4 * MB, expectedChipFamily: "ESP32-S3" }),
+  });
+  const loader = {
+    chip: { CHIP_NAME: "ESP32-S3 (QFN56)" },
+    DETECTED_FLASH_SIZES: { 0x16: "4MB" },
+    async readFlashId() { return 0x160000; },
+    flashSizeBytes: () => 4 * MB,
+    async eraseFlash() {},
+    async writeFlash() { calls.writes++; },
+  };
+  window.esploader = loader;
+  await loader.writeFlash({});
   assert.equal(calls.writes, 1);
 });

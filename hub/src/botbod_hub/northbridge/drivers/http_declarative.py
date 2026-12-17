@@ -49,6 +49,18 @@ _GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 _GEMINI_DEFAULT_MODEL = "gemini-3.5-flash-lite"
 _GEMINI_DEFAULT_MAX_OUTPUT_TOKENS = 512
 _GEMINI_ENV_KEY_NAMES = ("GEMINI_API_KEY", "BOTBOD_MEDIA_API_KEY")
+_ERROR_EVENT_NAMES = frozenset(
+    {"error", "conversation.chat.failed", "response.failed", "run.failed"}
+)
+
+
+class _ZeroOutputUpstreamError(Exception):
+    """上游在尚未向终端输出正文前返回业务/流内错误，供会话失效重建重试捕获。"""
+
+    def __init__(self, adapter_error: AdapterError, raw_message: str) -> None:
+        super().__init__(raw_message)
+        self.adapter_error = adapter_error
+        self.raw_message = raw_message
 
 
 def _normalize_gemini_model(raw_model: Any) -> str:
@@ -147,6 +159,7 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
         recipe: BotRecipe | None = None,
         http_client: httpx.AsyncClient | None = None,
         http_transport: httpx.AsyncBaseTransport | None = None,
+        memory_store: Any | None = None,
     ) -> None:
         self._recipe = recipe
         merged: dict[str, Any] = {}
@@ -200,9 +213,246 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
             trust_env=not is_loopback_url(self._base_url),
         )
 
-        # 多轮会话状态：remote_id（如 Dify conversation_id / OpenResponses response_id）与聊天历史
+        # 多轮会话状态：按 (node_id, session_id) 隔离云端会话标识与历史，支持 SQLite 恢复
+        self._memory_store: Any | None = memory_store
+        self._scoped_remote_session_ids: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._remote_session_ids: OrderedDict[str, str] = OrderedDict()
+        self._scoped_chat_histories: OrderedDict[tuple[str, str], list[dict[str, str]]] = (
+            OrderedDict()
+        )
         self._chat_histories: OrderedDict[str, list[dict[str, str]]] = OrderedDict()
+
+    def bind_memory_store(self, memory_store: Any | None) -> None:
+        """在注册或热重载阶段按需挂载持久化会话存储，用于恢复云端会话标识。"""
+        if memory_store is not None and self._memory_store is None:
+            self._memory_store = memory_store
+
+    @staticmethod
+    def _session_scope_key(node_id: str, session_id: str) -> tuple[str, str]:
+        clean_node = (node_id or "").strip() or "default"
+        clean_sess = (session_id or "").strip() or "default"
+        return clean_node, clean_sess
+
+    def _get_remote_session_id(self, node_id: str, session_id: str) -> str:
+        """按 (node_id, bot_id, session_id) 隔离读取云端会话标识，未命中时回查 SQLite。"""
+        scope_key = self._session_scope_key(node_id, session_id)
+        cached = self._scoped_remote_session_ids.get(scope_key)
+        if cached:
+            self._scoped_remote_session_ids.move_to_end(scope_key)
+            return cached
+
+        store = self._memory_store
+        if store is not None and callable(getattr(store, "get_remote_session_id", None)):
+            try:
+                persisted = store.get_remote_session_id(scope_key[0], self.bot_id, scope_key[1])
+            except Exception:  # noqa: BLE001
+                persisted = None
+            if isinstance(persisted, str) and persisted.strip():
+                clean = persisted.strip()
+                self._scoped_remote_session_ids[scope_key] = clean
+                self._scoped_remote_session_ids.move_to_end(scope_key)
+                while len(self._scoped_remote_session_ids) > _MAX_SESSIONS:
+                    self._scoped_remote_session_ids.popitem(last=False)
+                self._remote_session_ids[scope_key[1]] = clean
+                self._remote_session_ids.move_to_end(scope_key[1])
+                while len(self._remote_session_ids) > _MAX_SESSIONS:
+                    self._remote_session_ids.popitem(last=False)
+                return clean
+
+        # 兼容单设备或旧测试手动注入 self._remote_session_ids[session_id] 的场景；
+        # 一旦已有其他 node_id 为同一 session_id 建立作用域记录，则严格禁止跨设备回退复用。
+        has_other_node_scope = any(
+            sess == scope_key[1] and nid != scope_key[0]
+            for nid, sess in self._scoped_remote_session_ids
+        )
+        if not has_other_node_scope:
+            fallback = self._remote_session_ids.get(scope_key[1], "")
+            if isinstance(fallback, str) and fallback.strip():
+                return fallback.strip()
+        return ""
+
+    def _clear_remote_session_id(self, node_id: str, session_id: str) -> None:
+        """清除已失效的云端会话标识（同步清理内存缓存与 SQLite 持久化记录）。"""
+        scope_key = self._session_scope_key(node_id, session_id)
+        removed = self._scoped_remote_session_ids.pop(scope_key, None)
+        if removed is None or self._remote_session_ids.get(scope_key[1]) == removed:
+            self._remote_session_ids.pop(scope_key[1], None)
+        store = self._memory_store
+        if store is not None and callable(getattr(store, "delete_remote_session_id", None)):
+            try:
+                store.delete_remote_session_id(scope_key[0], self.bot_id, scope_key[1])
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _get_chat_history(self, node_id: str, session_id: str) -> list[dict[str, str]]:
+        scope_key = self._session_scope_key(node_id, session_id)
+        scoped = self._scoped_chat_histories.get(scope_key)
+        if scoped is not None:
+            return list(scoped)
+        has_other_node_scope = any(
+            sess == scope_key[1] and nid != scope_key[0]
+            for nid, sess in self._scoped_chat_histories
+        )
+        if not has_other_node_scope:
+            return list(self._chat_histories.get(scope_key[1], []))
+        return []
+
+    @staticmethod
+    def _is_stale_remote_session_error(status_code: int, err_body: str) -> bool:
+        """判定上游错误（含 HTTP 4xx 与 HTTP 200 业务/流内错误）是否属于已保存云端会话失效。"""
+        if status_code not in {200, 400, 404, 410, 422}:
+            return False
+        low = (err_body or "").lower()
+        session_markers = (
+            "conversation",
+            "previous_response_id",
+            "previous response",
+            "response_id",
+            "session",
+            "thread",
+            "会话",
+        )
+        failure_markers = (
+            "not found",
+            "not exist",
+            "not exists",
+            "does not exist",
+            "not_found",
+            "expired",
+            "invalid",
+            "deleted",
+            "unknown",
+            "不存在",
+            "已过期",
+            "过期",
+            "已失效",
+            "失效",
+            "无效",
+            "找不到",
+        )
+        return any(m in low for m in session_markers) and any(m in low for m in failure_markers)
+
+    def _extract_stream_frame_error(
+        self,
+        parsed: Any,
+        stream_spec: RecipeStreamSpec,
+        *,
+        event_name: str = "",
+    ) -> tuple[str | None, bool]:
+        """提取流内错误帧文本及是否属于鉴权错误，避免将 code==0 的成功事件误判为错误。"""
+        if parsed is None:
+            return None, False
+        ev_low = (event_name or "").strip().lower()
+        is_err_event = ev_low in _ERROR_EVENT_NAMES
+        if isinstance(parsed, Mapping):
+            raw_code = parsed.get("code")
+            has_last_err = isinstance(parsed.get("last_error"), Mapping) and bool(
+                parsed.get("last_error")
+            )
+            has_err_obj = parsed.get("error") is not None and parsed.get("error") != ""
+            body_ev = str(parsed.get("event") or parsed.get("type") or "").strip().lower()
+            if body_ev in _ERROR_EVENT_NAMES:
+                is_err_event = True
+            if (
+                isinstance(raw_code, int)
+                and not isinstance(raw_code, bool)
+                and raw_code == 0
+                and not has_last_err
+                and not has_err_obj
+                and not is_err_event
+            ):
+                return None, False
+            if isinstance(raw_code, int) and not isinstance(raw_code, bool) and raw_code != 0:
+                msg_val = (
+                    extract_jsonpath(parsed, stream_spec.error_text)
+                    if stream_spec.error_text
+                    else None
+                )
+                msg_str = str(
+                    msg_val or parsed.get("msg") or parsed.get("message") or f"code={raw_code}"
+                ).strip()
+                is_auth = raw_code in {401, 403, 4100, 4101} or any(
+                    kw in msg_str.lower()
+                    for kw in ("unauthorized", "invalid token", "invalid bearer", "api_key_invalid")
+                )
+                return msg_str, is_auth
+
+        if stream_spec.error_text:
+            err_val = extract_jsonpath(parsed, stream_spec.error_text)
+            if (
+                err_val is None
+                and self._preset == "gemini-native"
+                and isinstance(parsed, list)
+                and parsed
+            ):
+                err_val = extract_jsonpath(parsed[0], stream_spec.error_text)
+            if isinstance(err_val, str) and err_val.strip():
+                msg_str = err_val.strip()
+                is_auth = any(
+                    kw in msg_str.lower()
+                    for kw in ("unauthorized", "invalid token", "invalid bearer", "api_key_invalid")
+                )
+                return msg_str, is_auth
+        return None, False
+
+    def _extract_non_stream_error(
+        self,
+        parsed: Any,
+        stream_spec: RecipeStreamSpec,
+    ) -> tuple[str | None, bool]:
+        """识别非流式 HTTP 200 JSON 业务错误，绝不把原始错误 JSON 当作正常回复播报。"""
+        if not isinstance(parsed, Mapping):
+            return None, False
+        raw_code = parsed.get("code")
+        if isinstance(raw_code, int) and not isinstance(raw_code, bool) and raw_code != 0:
+            msg_val = (
+                extract_jsonpath(parsed, stream_spec.error_text)
+                if stream_spec.error_text
+                else None
+            )
+            msg_str = str(
+                msg_val or parsed.get("msg") or parsed.get("message") or f"code={raw_code}"
+            ).strip()
+            is_auth = raw_code in {401, 403, 4100, 4101} or any(
+                kw in msg_str.lower()
+                for kw in ("unauthorized", "invalid token", "invalid bearer", "api_key_invalid")
+            )
+            return msg_str, is_auth
+
+        last_err = parsed.get("last_error")
+        if isinstance(last_err, Mapping):
+            le_msg = str(last_err.get("msg") or last_err.get("message") or "").strip()
+            if le_msg:
+                return le_msg, False
+
+        err_obj = parsed.get("error")
+        if isinstance(err_obj, Mapping):
+            eo_msg = str(err_obj.get("message") or err_obj.get("msg") or "").strip()
+            if eo_msg:
+                is_auth = any(
+                    kw in eo_msg.lower()
+                    for kw in (
+                        "unauthorized",
+                        "invalid api key",
+                        "api_key_invalid",
+                        "invalid token",
+                    )
+                )
+                return eo_msg, is_auth
+        elif isinstance(err_obj, str) and err_obj.strip():
+            return err_obj.strip(), False
+
+        raw_status = parsed.get("status")
+        body_ev = str(parsed.get("event") or parsed.get("type") or "").strip().lower()
+        if (
+            (isinstance(raw_status, int) and not isinstance(raw_status, bool) and raw_status >= 400)
+            or body_ev in _ERROR_EVENT_NAMES
+        ):
+            msg_str = str(parsed.get("message") or parsed.get("msg") or "").strip()
+            if msg_str:
+                is_auth = raw_status in {401, 403}
+                return msg_str, is_auth
+        return None, False
 
     def _effective_api_key(self) -> str:
         for key in ("api_key", "token", "auth_token", "access_token"):
@@ -225,8 +475,8 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
         user_text: str,
     ) -> tuple[str, str, dict[str, str], dict[str, str], Any, RecipeStreamSpec]:
         """依据预设或声明式 YAML 配方渲染本次请求的 method/url/params/headers/body 与流提取规格。"""
-        remote_id = self._remote_session_ids.get(ctx.session_id, "")
-        history = list(self._chat_histories.get(ctx.session_id, []))
+        remote_id = self._get_remote_session_id(ctx.node_id, ctx.session_id)
+        history = self._get_chat_history(ctx.node_id, ctx.session_id)
         system_prompt = str(self._config.get("system_prompt") or "").strip()
 
         # 组装 OpenAI 风格消息数组
@@ -458,21 +708,55 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
         )
         return req_spec.method.upper(), url, query_params, headers, body, stream_spec
 
-    def _record_session_state(self, session_id: str, *, remote_id: str | None = None) -> None:
-        if remote_id:
-            self._remote_session_ids[session_id] = remote_id
-            self._remote_session_ids.move_to_end(session_id)
-            while len(self._remote_session_ids) > _MAX_SESSIONS:
-                self._remote_session_ids.popitem(last=False)
+    def _record_session_state(
+        self,
+        session_id: str,
+        *,
+        remote_id: str | None = None,
+        node_id: str = "",
+    ) -> None:
+        clean_remote = (remote_id or "").strip()
+        if not clean_remote:
+            return
+        scope_key = self._session_scope_key(node_id, session_id)
+        self._scoped_remote_session_ids[scope_key] = clean_remote
+        self._scoped_remote_session_ids.move_to_end(scope_key)
+        while len(self._scoped_remote_session_ids) > _MAX_SESSIONS:
+            self._scoped_remote_session_ids.popitem(last=False)
 
-    def _append_history(self, session_id: str, user_text: str, assistant_text: str) -> None:
-        hist = self._chat_histories.setdefault(session_id, [])
+        self._remote_session_ids[scope_key[1]] = clean_remote
+        self._remote_session_ids.move_to_end(scope_key[1])
+        while len(self._remote_session_ids) > _MAX_SESSIONS:
+            self._remote_session_ids.popitem(last=False)
+
+        store = self._memory_store
+        if store is not None and callable(getattr(store, "set_remote_session_id", None)):
+            try:
+                store.set_remote_session_id(scope_key[0], self.bot_id, scope_key[1], clean_remote)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _append_history(
+        self,
+        session_id: str,
+        user_text: str,
+        assistant_text: str,
+        *,
+        node_id: str = "",
+    ) -> None:
+        scope_key = self._session_scope_key(node_id, session_id)
+        hist = self._scoped_chat_histories.setdefault(scope_key, [])
         hist.append({"role": "user", "content": user_text})
         if assistant_text.strip():
             hist.append({"role": "assistant", "content": assistant_text.strip()})
         if len(hist) > _MAX_HISTORY_TURNS * 2:
             del hist[: len(hist) - _MAX_HISTORY_TURNS * 2]
-        self._chat_histories.move_to_end(session_id)
+        self._scoped_chat_histories.move_to_end(scope_key)
+        while len(self._scoped_chat_histories) > _MAX_SESSIONS:
+            self._scoped_chat_histories.popitem(last=False)
+
+        self._chat_histories[scope_key[1]] = list(hist)
+        self._chat_histories.move_to_end(scope_key[1])
         while len(self._chat_histories) > _MAX_SESSIONS:
             self._chat_histories.popitem(last=False)
 
@@ -483,6 +767,7 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
         ctx: TurnContext,
         task_id: str,
         stream_spec: RecipeStreamSpec,
+        leading_notice: str = "",
     ) -> str:
         """严格按 W3C SSE 规范逐行解析流，保留 token 前导空格并边吐字边发射 text_delta。"""
         accumulated: list[str] = []
@@ -490,9 +775,10 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
         data_lines: list[str] = []
         saw_sse_prefix = False
         non_sse_lines: list[str] = []
+        notice_emitted = False
 
         async def _flush_event() -> bool:
-            nonlocal current_event, data_lines
+            nonlocal current_event, data_lines, notice_emitted
             if not data_lines:
                 current_event = "message"
                 return False
@@ -513,7 +799,25 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
             except ValueError:
                 parsed = None
 
-            # 1. 先提取会话 ID（OpenResponses 非流式对象兼容 object == 'response'）
+            # 1. 先检测上游流内错误帧，避免误记录坏帧里的失效会话 ID
+            err_msg, is_auth_err = self._extract_stream_frame_error(
+                parsed,
+                stream_spec,
+                event_name=ev_name,
+            )
+            if err_msg:
+                adapter_err = AdapterError(
+                    AdapterErrorCode.AUTH_INVALID
+                    if is_auth_err
+                    else AdapterErrorCode.UPSTREAM_UNAVAILABLE,
+                    self.sanitize_text(err_msg),
+                    retryable=not is_auth_err,
+                )
+                if not accumulated:
+                    raise _ZeroOutputUpstreamError(adapter_err, err_msg)
+                raise adapter_err
+
+            # 2. 提取会话 ID（OpenResponses 非流式对象兼容 object == 'response'）
             if stream_spec.session_id and parsed is not None:
                 sid = extract_jsonpath(parsed, stream_spec.session_id)
                 if (
@@ -524,23 +828,10 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
                 ):
                     sid = parsed.get("id")
                 if isinstance(sid, str) and sid.strip():
-                    self._record_session_state(ctx.session_id, remote_id=sid.strip())
-
-            # 2. 检测上游流内错误帧
-            if stream_spec.error_text and parsed is not None:
-                err_val = extract_jsonpath(parsed, stream_spec.error_text)
-                if (
-                    err_val is None
-                    and self._preset == "gemini-native"
-                    and isinstance(parsed, list)
-                    and parsed
-                ):
-                    err_val = extract_jsonpath(parsed[0], stream_spec.error_text)
-                if isinstance(err_val, str) and err_val.strip():
-                    raise AdapterError(
-                        AdapterErrorCode.UPSTREAM_UNAVAILABLE,
-                        self.sanitize_text(err_val),
-                        retryable=True,
+                    self._record_session_state(
+                        ctx.session_id,
+                        remote_id=sid.strip(),
+                        node_id=ctx.node_id,
                     )
 
             # 3. 先按 delta_when 抽取并下发本帧增量，防止结束帧同时携带末尾文本时被丢弃
@@ -567,6 +858,18 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
                     piece = raw_data
 
                 if isinstance(piece, str) and piece:
+                    if leading_notice and not notice_emitted:
+                        notice_emitted = True
+                        await self._emit(
+                            OutboundEvent.text_delta(
+                                bot_id=self.bot_id,
+                                session_id=ctx.session_id,
+                                text=leading_notice,
+                                final=False,
+                                task_id=task_id,
+                                node_id=ctx.node_id,
+                            )
+                        )
                     accumulated.append(piece)
                     await self._emit(
                         OutboundEvent.text_delta(
@@ -626,7 +929,7 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
             # 兜底处理未标注 application/json 的多行格式化 JSON 或纯文本响应
             raw_joined = "\n".join(non_sse_lines).encode("utf-8")
             fallback_extracted = self._extract_non_stream_text(
-                raw_joined, stream_spec, ctx.session_id
+                raw_joined, stream_spec, ctx.session_id, node_id=ctx.node_id
             )
             if fallback_extracted:
                 accumulated.append(fallback_extracted)
@@ -639,8 +942,10 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
         ctx: TurnContext,
         task_id: str,
         stream_spec: RecipeStreamSpec,
+        leading_notice: str = "",
     ) -> str:
         accumulated: list[str] = []
+        notice_emitted = False
         async for raw_line in resp.aiter_lines():
             line = raw_line.strip()
             if not line:
@@ -649,10 +954,26 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
                 parsed = json.loads(line)
             except ValueError:
                 continue
+            err_msg, is_auth_err = self._extract_stream_frame_error(parsed, stream_spec)
+            if err_msg:
+                adapter_err = AdapterError(
+                    AdapterErrorCode.AUTH_INVALID
+                    if is_auth_err
+                    else AdapterErrorCode.UPSTREAM_UNAVAILABLE,
+                    self.sanitize_text(err_msg),
+                    retryable=not is_auth_err,
+                )
+                if not accumulated:
+                    raise _ZeroOutputUpstreamError(adapter_err, err_msg)
+                raise adapter_err
             if stream_spec.session_id:
                 sid = extract_jsonpath(parsed, stream_spec.session_id)
                 if isinstance(sid, str) and sid.strip():
-                    self._record_session_state(ctx.session_id, remote_id=sid.strip())
+                    self._record_session_state(
+                        ctx.session_id,
+                        remote_id=sid.strip(),
+                        node_id=ctx.node_id,
+                    )
             if stream_spec.delta_when and not eval_stream_condition(
                 stream_spec.delta_when,
                 event_name="message",
@@ -662,6 +983,18 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
                 continue
             piece = extract_jsonpath(parsed, stream_spec.delta_text or stream_spec.fallback_text)
             if isinstance(piece, str) and piece:
+                if leading_notice and not notice_emitted:
+                    notice_emitted = True
+                    await self._emit(
+                        OutboundEvent.text_delta(
+                            bot_id=self.bot_id,
+                            session_id=ctx.session_id,
+                            text=leading_notice,
+                            final=False,
+                            task_id=task_id,
+                            node_id=ctx.node_id,
+                        )
+                    )
                 accumulated.append(piece)
                 await self._emit(
                     OutboundEvent.text_delta(
@@ -683,7 +1016,12 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
         return "".join(accumulated)
 
     def _extract_non_stream_text(
-        self, body_bytes: bytes, stream_spec: RecipeStreamSpec, session_id: str
+        self,
+        body_bytes: bytes,
+        stream_spec: RecipeStreamSpec,
+        session_id: str,
+        *,
+        node_id: str = "",
     ) -> str:
         raw_text = body_bytes.decode("utf-8", errors="replace").strip()
         if not raw_text:
@@ -693,10 +1031,21 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
         except ValueError:
             return raw_text
 
+        err_msg, is_auth_err = self._extract_non_stream_error(parsed, stream_spec)
+        if err_msg:
+            adapter_err = AdapterError(
+                AdapterErrorCode.AUTH_INVALID
+                if is_auth_err
+                else AdapterErrorCode.UPSTREAM_UNAVAILABLE,
+                self.sanitize_text(err_msg),
+                retryable=not is_auth_err,
+            )
+            raise _ZeroOutputUpstreamError(adapter_err, err_msg)
+
         if stream_spec.session_id:
             sid = extract_jsonpath(parsed, stream_spec.session_id)
             if isinstance(sid, str) and sid.strip():
-                self._record_session_state(session_id, remote_id=sid.strip())
+                self._record_session_state(session_id, remote_id=sid.strip(), node_id=node_id)
 
         if self._preset == "gemini-native":
             gemini_text = _extract_gemini_parts_text(parsed)
@@ -743,6 +1092,7 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
         headers: dict[str, str],
         body: Any,
         stream_spec: RecipeStreamSpec,
+        used_remote_id: str = "",
     ) -> None:
         try:
             await self._emit(
@@ -755,88 +1105,183 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
                     node_id=ctx.node_id,
                 )
             )
-            async with self._client.stream(
-                method,
-                url,
-                params=query_params or None,
-                headers=headers,
-                json=body if method in {"POST", "PUT", "PATCH"} else None,
-            ) as resp:
-                if resp.status_code in {401, 403}:
-                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
-                    raise AdapterError(
-                        AdapterErrorCode.AUTH_INVALID,
-                        self.sanitize_text(f"上游鉴权失败（HTTP {resp.status_code}）: {err_body}"),
-                        upstream_status=resp.status_code,
-                        retryable=False,
-                    )
-                if resp.status_code == 429:
-                    raise AdapterError(
-                        AdapterErrorCode.RATE_LIMITED,
-                        "上游接口触发频率限制（HTTP 429）",
-                        upstream_status=429,
-                        retryable=True,
-                    )
-                if resp.status_code >= 400:
-                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:240]
-                    raise AdapterError(
-                        AdapterErrorCode.UPSTREAM_UNAVAILABLE,
-                        self.sanitize_text(f"上游接口返回 HTTP {resp.status_code}: {err_body}"),
-                        upstream_status=resp.status_code,
-                        retryable=resp.status_code >= 500,
-                    )
+            req_method = method
+            req_url = url
+            req_query_params = query_params
+            req_headers = headers
+            req_body = body
+            req_stream_spec = stream_spec
+            active_remote_id = used_remote_id
+            started_new_session_notice = ""
+            full_text = ""
 
-                ctype = (resp.headers.get("content-type") or "").lower()
-                if "text/event-stream" in ctype or (
-                    stream_spec.format == "sse" and "application/json" not in ctype
-                ):
-                    full_text = await self._consume_sse_response(
-                        resp, ctx=ctx, task_id=task_id, stream_spec=stream_spec
-                    )
-                    if full_text:
-                        await self._emit(
-                            OutboundEvent.text_delta(
-                                bot_id=self.bot_id,
-                                session_id=ctx.session_id,
-                                text=full_text,
-                                final=True,
-                                task_id=task_id,
-                                node_id=ctx.node_id,
+            for attempt in range(2):
+                try:
+                    async with self._client.stream(
+                        req_method,
+                        req_url,
+                        params=req_query_params or None,
+                        headers=req_headers,
+                        json=req_body if req_method in {"POST", "PUT", "PATCH"} else None,
+                    ) as resp:
+                        if resp.status_code in {401, 403}:
+                            err_body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
+                            raise AdapterError(
+                                AdapterErrorCode.AUTH_INVALID,
+                                self.sanitize_text(
+                                    f"上游鉴权失败（HTTP {resp.status_code}）: {err_body}"
+                                ),
+                                upstream_status=resp.status_code,
+                                retryable=False,
                             )
-                        )
-                elif "application/x-ndjson" in ctype or stream_spec.format == "ndjson":
-                    full_text = await self._consume_ndjson_response(
-                        resp, ctx=ctx, task_id=task_id, stream_spec=stream_spec
-                    )
-                    if full_text:
-                        await self._emit(
-                            OutboundEvent.text_delta(
-                                bot_id=self.bot_id,
-                                session_id=ctx.session_id,
-                                text=full_text,
-                                final=True,
-                                task_id=task_id,
-                                node_id=ctx.node_id,
+                        if resp.status_code == 429:
+                            raise AdapterError(
+                                AdapterErrorCode.RATE_LIMITED,
+                                "上游接口触发频率限制（HTTP 429）",
+                                upstream_status=429,
+                                retryable=True,
                             )
-                        )
-                else:
-                    raw_bytes = await resp.aread()
-                    full_text = self._extract_non_stream_text(
-                        raw_bytes, stream_spec, ctx.session_id
-                    )
-                    if full_text:
-                        await self._emit(
-                            OutboundEvent.text_delta(
-                                bot_id=self.bot_id,
-                                session_id=ctx.session_id,
-                                text=full_text,
-                                final=True,
-                                task_id=task_id,
-                                node_id=ctx.node_id,
+                        if resp.status_code >= 400:
+                            err_body = (await resp.aread()).decode("utf-8", errors="replace")[:240]
+                            if (
+                                attempt == 0
+                                and active_remote_id
+                                and self._is_stale_remote_session_error(resp.status_code, err_body)
+                            ):
+                                self._clear_remote_session_id(ctx.node_id, ctx.session_id)
+                                active_remote_id = ""
+                                started_new_session_notice = (
+                                    "（原云端会话无法恢复，已开启新会话）\n"
+                                )
+                                await self._emit(
+                                    OutboundEvent.agent_status(
+                                        bot_id=self.bot_id,
+                                        session_id=ctx.session_id,
+                                        state=TerminalState.THINKING,
+                                        detail="原云端会话无法恢复，已开启新会话",
+                                        task_id=task_id,
+                                        node_id=ctx.node_id,
+                                    )
+                                )
+                                (
+                                    req_method,
+                                    req_url,
+                                    req_query_params,
+                                    req_headers,
+                                    req_body,
+                                    req_stream_spec,
+                                ) = self._resolve_request_and_stream(ctx, user_text)
+                                continue
+                            raise AdapterError(
+                                AdapterErrorCode.UPSTREAM_UNAVAILABLE,
+                                self.sanitize_text(
+                                    f"上游接口返回 HTTP {resp.status_code}: {err_body}"
+                                ),
+                                upstream_status=resp.status_code,
+                                retryable=resp.status_code >= 500,
                             )
-                        )
 
-            self._append_history(ctx.session_id, user_text, full_text)
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        if "text/event-stream" in ctype or (
+                            req_stream_spec.format == "sse" and "application/json" not in ctype
+                        ):
+                            raw_reply = await self._consume_sse_response(
+                                resp,
+                                ctx=ctx,
+                                task_id=task_id,
+                                stream_spec=req_stream_spec,
+                                leading_notice=started_new_session_notice,
+                            )
+                            full_text = (
+                                f"{started_new_session_notice}{raw_reply}" if raw_reply else ""
+                            )
+                            if full_text:
+                                await self._emit(
+                                    OutboundEvent.text_delta(
+                                        bot_id=self.bot_id,
+                                        session_id=ctx.session_id,
+                                        text=full_text,
+                                        final=True,
+                                        task_id=task_id,
+                                        node_id=ctx.node_id,
+                                    )
+                                )
+                        elif "application/x-ndjson" in ctype or req_stream_spec.format == "ndjson":
+                            raw_reply = await self._consume_ndjson_response(
+                                resp,
+                                ctx=ctx,
+                                task_id=task_id,
+                                stream_spec=req_stream_spec,
+                                leading_notice=started_new_session_notice,
+                            )
+                            full_text = (
+                                f"{started_new_session_notice}{raw_reply}" if raw_reply else ""
+                            )
+                            if full_text:
+                                await self._emit(
+                                    OutboundEvent.text_delta(
+                                        bot_id=self.bot_id,
+                                        session_id=ctx.session_id,
+                                        text=full_text,
+                                        final=True,
+                                        task_id=task_id,
+                                        node_id=ctx.node_id,
+                                    )
+                                )
+                        else:
+                            raw_bytes = await resp.aread()
+                            raw_reply = self._extract_non_stream_text(
+                                raw_bytes,
+                                req_stream_spec,
+                                ctx.session_id,
+                                node_id=ctx.node_id,
+                            )
+                            full_text = (
+                                f"{started_new_session_notice}{raw_reply}" if raw_reply else ""
+                            )
+                            if full_text:
+                                await self._emit(
+                                    OutboundEvent.text_delta(
+                                        bot_id=self.bot_id,
+                                        session_id=ctx.session_id,
+                                        text=full_text,
+                                        final=True,
+                                        task_id=task_id,
+                                        node_id=ctx.node_id,
+                                    )
+                                )
+                        break
+                except _ZeroOutputUpstreamError as zero_err:
+                    if (
+                        attempt == 0
+                        and active_remote_id
+                        and self._is_stale_remote_session_error(200, zero_err.raw_message)
+                    ):
+                        self._clear_remote_session_id(ctx.node_id, ctx.session_id)
+                        active_remote_id = ""
+                        started_new_session_notice = "（原云端会话无法恢复，已开启新会话）\n"
+                        await self._emit(
+                            OutboundEvent.agent_status(
+                                bot_id=self.bot_id,
+                                session_id=ctx.session_id,
+                                state=TerminalState.THINKING,
+                                detail="原云端会话无法恢复，已开启新会话",
+                                task_id=task_id,
+                                node_id=ctx.node_id,
+                            )
+                        )
+                        (
+                            req_method,
+                            req_url,
+                            req_query_params,
+                            req_headers,
+                            req_body,
+                            req_stream_spec,
+                        ) = self._resolve_request_and_stream(ctx, user_text)
+                        continue
+                    raise zero_err.adapter_error from zero_err
+
+            self._append_history(ctx.session_id, user_text, full_text, node_id=ctx.node_id)
             await self._mark_task_status(task_id, "completed")
             await self._emit(
                 OutboundEvent.task_done(
@@ -1073,6 +1518,7 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
                 retryable=False,
             )
 
+        used_remote_id = self._get_remote_session_id(ctx.node_id, ctx.session_id)
         method, url, query_params, headers, body, stream_spec = self._resolve_request_and_stream(
             ctx, user_text
         )
@@ -1096,6 +1542,7 @@ class HttpDeclarativeDriver(NorthbridgeDriverBase):
                 headers=headers,
                 body=body,
                 stream_spec=stream_spec,
+                used_remote_id=used_remote_id,
             ),
         )
         return DispatchAck(

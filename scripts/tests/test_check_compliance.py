@@ -1955,4 +1955,19 @@ def test_r5_rejects_path_prefix_spoofing_like_muse_gadget_evil(tmp_path: Path) -
     }
 
 
+def test_large_file_fast_filter_catches_interleaved_null_byte_smuggling(tmp_path: Path) -> None:
+    """超过 256 KiB 的未知扩展名大文件内穿插非均匀空字节时，快筛绝不漏放 R2/R4 违规。"""
+    pad = b"safe_ascii_payload_line\n" * 12000  # ~288 KiB > 256 KiB 快筛阈值
+    codec_smuggled = b"x\x00264\n"
+    (tmp_path / "hub").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "hub" / "large_smuggled.dat").write_bytes(pad + codec_smuggled)
+
+    report = check_compliance.run_compliance_scan(tmp_path)
+    assert not report.passed
+    assert any(
+        v.rule_id == _RULE_R4 and v.path == "hub/large_smuggled.dat" for v in report.violations
+    )
+
+
+
 

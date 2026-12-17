@@ -6,6 +6,7 @@ import { AppShell } from "@/components/AppShell";
 import { AuthView } from "@/components/AuthView";
 import { ConsoleProvider, useConsoleStore } from "@/lib/useConsoleStore";
 import { BotsPage } from "@/pages/BotsPage";
+import { CompanionPage } from "@/pages/CompanionPage";
 import { DevicesPage } from "@/pages/DevicesPage";
 import { SecurityPage } from "@/pages/SecurityPage";
 import { StreamPage } from "@/pages/StreamPage";
@@ -66,6 +67,7 @@ function ConsoleRouter() {
       {page === "wizard" ? <WizardPage /> : null}
       {page === "bots" ? <BotsPage /> : null}
       {page === "devices" ? <DevicesPage /> : null}
+      {page === "companion" ? <CompanionPage /> : null}
       {page === "voice" ? <VoicePage /> : null}
       {page === "security" ? <SecurityPage /> : null}
       {page === "stream" ? <StreamPage /> : null}

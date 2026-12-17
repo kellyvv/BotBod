@@ -171,6 +171,7 @@ _BUILTIN_BOT_EN_LABELS: dict[str, str] = {
     "local-companion": "Local Companion",
     "muse-gadget": "Muse Gadget",
     "openai-dots": "OpenAI Dots",
+    "skydive-mac": "Skydive for Mac",
 }
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 

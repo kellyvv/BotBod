@@ -1,0 +1,118 @@
+{
+  "schema_version": "1.0",
+  "id": "skydive-mac",
+  "display_name": "Skydive for Mac",
+  "version": "0.1.0",
+  "maturity": "companion-sdk",
+  "compatible_hub": ">=0.1.0,<0.2.0",
+  "description": "面向 macOS 上 Skydive 应用的纯自主可选桥接适配器（不进入默认发行配置）。支持本机标准输入输出（stdio）、本机 Unix 域套接字（unix_socket）与云端常驻中枢反向加密长连（reverse_ws）三种模式；本机模式严格零凭据、零外网，云端模式仅被动校验边缘 Bearer 令牌而不主动外连，支持原生语音会话联动、桌面任务派发与实体按键审批。",
+  "entrypoint": "botbod_adapter_skydive_mac:SkydiveMacAdapter",
+  "capabilities": {
+    "async_task": true,
+    "realtime_voice": false,
+    "outbound_mcp": false,
+    "approval_native": true,
+    "session_wake": true,
+    "edge_bridge": true
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "transport_mode": {
+        "type": "string",
+        "enum": ["stdio", "unix_socket", "reverse_ws"],
+        "default": "stdio",
+        "description": "与原生桥接核的通信方式：stdio（本机子进程标准输入输出）、unix_socket（本机 Unix 域套接字）或 reverse_ws（用于云端常驻中枢等待远端 Mac 反向加密出站连接，中枢不主动外连）。"
+      },
+      "edge_token": {
+        "type": ["string", "null"],
+        "title": "边缘反向长连令牌",
+        "minLength": 32,
+        "maxLength": 256,
+        "writeOnly": true,
+        "description": "仅在 reverse_ws（云端中枢）模式下必填。用于校验 Mac 边缘代理发起的 Authorization: Bearer 反向长连，至少 32 个字符，建议用 openssl rand -base64 36 生成。"
+      },
+      "host_binary_path": {
+        "type": ["string", "null"],
+        "description": "可选的原生桥接核可执行文件绝对路径；留空时自动探测插件目录下 native/macos/build/botbod-skydive-host。"
+      },
+      "socket_path": {
+        "type": ["string", "null"],
+        "description": "可选的本机 Unix 域套接字路径，仅接受绝对路径或 unix:/// 前缀的绝对路径；在 unix_socket 模式下必填。"
+      },
+      "reply_mode": {
+        "type": "string",
+        "enum": ["shortcut", "panel"],
+        "default": "shortcut",
+        "description": "原生桥接核回传答复的交互模式，支持快捷指令回传（shortcut）或面板读取（panel）。"
+      },
+      "keep_open": {
+        "type": "boolean",
+        "default": true,
+        "description": "任务完成后是否保持 Skydive 窗口打开。"
+      },
+      "launch_if_needed": {
+        "type": "boolean",
+        "default": true,
+        "description": "当 Skydive 或宿主应用尚未运行时是否允许自动拉起。"
+      },
+      "restore_host_focus": {
+        "type": "boolean",
+        "default": true,
+        "description": "操作完成后是否尝试恢复此前的前台宿主窗口焦点。"
+      },
+      "require_approval_for_write": {
+        "type": "boolean",
+        "default": true,
+        "description": "对包含写入、提交、破坏或外发意图的桌面任务是否强制触发终端实体按键审批。"
+      },
+      "approval_timeout_s": {
+        "type": "number",
+        "minimum": 10,
+        "maximum": 300,
+        "default": 90,
+        "description": "高风险写操作等待终端审批的超时时间（秒），超时后按故障闭锁自动拒绝。"
+      },
+      "task_timeout_s": {
+        "type": "number",
+        "minimum": 10,
+        "maximum": 300,
+        "default": 90,
+        "description": "单次桌面任务传递给原生桥接核的执行超时时间（秒）。"
+      },
+      "request_timeout_s": {
+        "type": "number",
+        "minimum": 2,
+        "maximum": 60,
+        "default": 20,
+        "description": "健康检查、状态查询、启停语音等短控制请求的超时时间（秒）。"
+      },
+      "host_bundle_id": {
+        "type": "string",
+        "minLength": 1,
+        "default": "com.openai.codex",
+        "description": "宿主应用的 macOS 包标识符。"
+      },
+      "skydive_bundle_id": {
+        "type": "string",
+        "minLength": 1,
+        "default": "com.openai.sky.dive",
+        "description": "目标 Skydive 应用的 macOS 包标识符。"
+      },
+      "team_identifier": {
+        "type": "string",
+        "minLength": 1,
+        "default": "2DC432GLL2",
+        "description": "校验目标应用代码签名时要求匹配的 Apple 团队标识符。"
+      },
+      "allow_unverified_host": {
+        "type": "boolean",
+        "default": false,
+        "description": "是否允许跳过宿主应用代码签名团队校验；仅限受控开发排障，生产环境请保持关闭。"
+      }
+    },
+    "additionalProperties": false
+  },
+  "author": "BotBod Contributors",
+  "license": "Apache-2.0"
+}

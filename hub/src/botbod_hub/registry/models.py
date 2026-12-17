@@ -1330,6 +1330,7 @@ class DeviceRegistrationInput(BaseModel):
     is_wakeup_supported: bool = False
     active_bot_id: str | None = None
     allowed_bots: tuple[str, ...] = ()
+    allowed_bots_restricted: bool = False
     allowed_bots_explicit: bool = False
     battery_pct: int | None = None
     screen: ScreenSpec = Field(default_factory=ScreenSpec)
@@ -1514,6 +1515,7 @@ class DeviceRecord(BaseModel):
     unregistered: bool = False
     active_bot_id: str | None = None
     allowed_bots: tuple[str, ...] = ()
+    allowed_bots_restricted: bool = False
     dnd_active: bool = False
     screen_locked: bool = False
     has_camera: bool = False
@@ -1583,6 +1585,7 @@ class DeviceRecord(BaseModel):
             camera_authorized=self.camera_authorized,
             sensors=self.sensors,
             allowed_bots=self.allowed_bots,
+            allowed_bots_restricted=self.allowed_bots_restricted,
         )
 
     def to_public_summary(

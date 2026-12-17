@@ -35,6 +35,24 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 64
+    },
+    "emotion": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "maxLength": 32,
+      "description": "Optional spoken emotion cue. Recommended values: neutral/happy/excited/curious/thinking/shy/surprised/alert/comfort (supports common aliases; leave empty or pass 'auto' for automatic inference)."
+    },
+    "gesture": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "maxLength": 32,
+      "description": "Optional spoken gesture cue. Recommended values: none/wave/celebrate/curious/stretch/bounce/pet/startle/ponder/blink (defaults automatically based on emotion when omitted)."
     }
   },
   "additionalProperties": false

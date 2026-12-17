@@ -19,9 +19,23 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 from botbod_hub.config import ConfigError, HubConfig
+from botbod_hub.core.collaboration import ControlledCollaborationOrchestrator
+from botbod_hub.core.delivery import DeliveryStage, DeliveryTracker
+from botbod_hub.core.edge_bridge import EdgeBridgeRegistry
 from botbod_hub.core.emotion import resolve_speech_cue
 from botbod_hub.core.errors import CoreError, CoreErrorCode, sanitize_core_text
 from botbod_hub.core.event_bus import EventBus, EventSubscription
+from botbod_hub.core.identity import CompanionIdentityManager
+from botbod_hub.core.jobs import (
+    FocusSession,
+    JobManager,
+    JobStatus,
+    OutboxCommand,
+    OutboxStatus,
+    ReceiptKind,
+    RecoveryReport,
+)
+from botbod_hub.core.long_memory import LongTermMemoryManager
 from botbod_hub.core.memory import SessionMemoryStore
 from botbod_hub.core.models import (
     AdapterErrorCode,
@@ -45,7 +59,12 @@ from botbod_hub.core.models import (
     normalize_approval_source,
 )
 from botbod_hub.core.plugin_loader import normalize_webhook_response
-from botbod_hub.core.router import BotRouter
+from botbod_hub.core.router import BotRouter, VoiceRouteMatch
+from botbod_hub.core.rules import (
+    ControlIntentKind,
+    DeterministicRuleEngine,
+    RuleTriggerMatch,
+)
 from botbod_hub.core.state_machine import (
     TerminalStateMachine,
     normalize_terminal_state,
@@ -70,6 +89,11 @@ from botbod_hub.media.pipeline import (
     MAX_STAGED_TEXT_BYTES,
     MediaPipeline,
 )
+from botbod_hub.media.playout import (
+    AdaptiveBufferAdvisor,
+    PlayoutClockCoordinator,
+    VoicePipelineTracer,
+)
 from botbod_hub.network.mdns import detect_lan_ipv4
 from botbod_hub.northbridge.mcp_inbox import HardwareVoiceInbox
 from botbod_hub.registry.models import DeviceProtocol, DeviceRecord, DeviceRegistrationInput
@@ -92,6 +116,7 @@ from botbod_hub.security.net_guard import (
 )
 from botbod_hub.security.policy import PolicyContext, PolicyEngine, ReplayGuard
 from botbod_hub.security.redaction import RedactingLogFilter
+from botbod_hub.storage.sqlite import UnifiedStorage
 
 logger = logging.getLogger(__name__)
 if not any(isinstance(f, RedactingLogFilter) for f in logger.filters):
@@ -101,6 +126,13 @@ if not any(isinstance(f, RedactingLogFilter) for f in logger.filters):
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
+
+_EXPLICIT_CANCEL_ACTIVE_TURN_RE = re.compile(
+    r"^(?:请)?(?:帮我)?(?:立即|马上)?(?:停止|终止|取消|停掉|中断)"
+    r"(?:当前|正在运行|正在执行|刚才)(?:的)?(?:操作|执行|动作|控制|桌面操作)"
+    r"[。!！\s]*$",
+    re.IGNORECASE,
+)
 
 _PROACTIVE_INBOUND_EVENT_TYPES: frozenset[str] = frozenset(
     {
@@ -151,6 +183,7 @@ class HubCore:
         event_bus: EventBus | None = None,
         state_machine: TerminalStateMachine | None = None,
         router: BotRouter | None = None,
+        edge_bridge: EdgeBridgeRegistry | None = None,
     ) -> None:
         self.config = config
         self._lock = threading.RLock()
@@ -186,6 +219,7 @@ class HubCore:
                 is_node_online=self.registry.is_node_online,
             )
 
+        self.edge_bridge = edge_bridge or EdgeBridgeRegistry(ledger=self.ledger)
         self.router = router or BotRouter(
             config,
             registry=self.registry,
@@ -193,6 +227,7 @@ class HubCore:
             event_bus=self.event_bus,
             state_machine=self.state_machine,
             media_resolver=self._resolve_media_item,
+            edge_bridge=self.edge_bridge,
         )
 
         # 任务、轮次、设备反向控制、活跃 TTS 流与审批来源跟踪表
@@ -219,6 +254,23 @@ class HubCore:
         self._turn_had_tts: OrderedDict[tuple[str, str, str], bool] = OrderedDict()
         # 双向 MCP 硬件语音收件箱（只接收用户主动按键说话，绝不远程静默开麦）
         self.voice_inbox = HardwareVoiceInbox()
+        # 消息送达与设备播放回执持久化追踪器
+        self.delivery_tracker = DeliveryTracker(db_path=config.db_path)
+        # 第二、三、四阶段统一存储、伙伴主体与播放时钟/分阶段语音追踪器
+        self.unified_storage = UnifiedStorage(config.db_path)
+        self.identity = CompanionIdentityManager(self.unified_storage)
+        self.playout_clock = PlayoutClockCoordinator()
+        self.voice_tracer = VoicePipelineTracer()
+        self.buffer_advisor = AdaptiveBufferAdvisor()
+        # 第三、四阶段演进管理器装配（jobs / rules / long_memory / collaboration）
+        self.jobs = JobManager(self.unified_storage, identity_manager=self.identity)
+        self.rules = DeterministicRuleEngine(
+            self.unified_storage, identity_manager=self.identity
+        )
+        self.long_memory = LongTermMemoryManager(
+            self.unified_storage, identity_manager=self.identity
+        )
+        self.collaboration = ControlledCollaborationOrchestrator(self.unified_storage)
         # MCP 2.0 事件订阅与 Standard Webhooks 投递管理器挂载位（按需惰性装配，避免循环依赖）
         self.mcp_events: Any = None
         # 审批裁决内部只读监听器（仅广播脱敏摘要，严禁泄露 nonce_token，零干扰南向事件总线）
@@ -240,6 +292,9 @@ class HubCore:
             on_install_ready=self._on_wardrobe_studio_install_ready,
         )
         self._wardrobe_auto_task: asyncio.Task[None] | None = None
+        self._jobs_scheduler_task: asyncio.Task[None] | None = None
+        self._focus_timer_tasks: dict[str, asyncio.Task[None]] = {}
+        self._last_job_recovery: RecoveryReport | None = None
         self._ui_state_cb_id: str | None = self.event_bus.add_callback(
             self._on_internal_ui_state_event,
             event_types=("ui_state",),
@@ -309,8 +364,6 @@ class HubCore:
             while len(self._notified_resolved_approvals) > 2048:
                 self._notified_resolved_approvals.popitem(last=False)
             listeners = list(self._approval_resolved_listeners)
-        if not listeners:
-            return
         payload: dict[str, Any] = {
             "approval_id": approval_id,
             "interaction_id": interaction_id,
@@ -318,15 +371,1025 @@ class HubCore:
             "bot_id": bot_id,
             "decision": decision,
             "source": source,
+            "revoked": str(decision).strip().lower() in {"timeout", "cancelled"},
             "selected_option_index": selected_option_index,
             "selected_option_label": selected_option_label,
             "decided_at_ms": decided_at_ms if decided_at_ms is not None else _now_ms(),
         }
+        # 同步广播给南向网关（用于下发 approval.revoke / approval.result 通知终端清理或确认卡片）
+        bus = getattr(self, "event_bus", None)
+        if bus is not None and callable(getattr(bus, "publish", None)):
+            try:
+                bus.publish(
+                    HubEvent(
+                        event_type="approval_resolved",
+                        node_id=node_id,
+                        bot_id=bot_id,
+                        payload=dict(payload),
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("广播审批终态至事件总线失败已忽略: %s", exc)
+        if not listeners:
+            return
         for listener in listeners:
             try:
                 listener(dict(payload))
             except Exception as exc:  # noqa: BLE001
                 logger.warning("物理审批裁决监听器执行异常已隔离: %s", exc)
+
+    def get_delivery_receipt(self, message_id: str) -> dict[str, Any] | None:
+        """按消息编号查询中枢记录的真实送达与播放回执。"""
+        tracker = getattr(self, "delivery_tracker", None)
+        return tracker.get(message_id) if tracker is not None else None
+
+    def list_delivery_receipts(
+        self,
+        *,
+        node_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """列出近期交付与设备回执记录。"""
+        tracker = getattr(self, "delivery_tracker", None)
+        return tracker.list_recent(node_id=node_id, limit=limit) if tracker is not None else []
+
+    async def report_audio_progress(
+        self,
+        *,
+        node_id: str,
+        message_id: str,
+        played_samples: int,
+        buffer_ms: int = 0,
+        underruns: int = 0,
+        generation: int | None = None,
+        sample_rate_hz: int | None = None,
+        state: str = "playing",
+    ) -> dict[str, Any] | None:
+        """吸收设备实报的播放采样点与缓冲余量，更新声画同步时钟与首声延迟追踪。"""
+        clock = getattr(self, "playout_clock", None)
+        snap = (
+            clock.report_progress(
+                node_id=node_id,
+                message_id=message_id,
+                played_samples=played_samples,
+                buffer_ms=buffer_ms,
+                underruns=underruns,
+                generation=generation,
+                sample_rate_hz=sample_rate_hz,
+            )
+            if clock is not None
+            else None
+        )
+        tracer = getattr(self, "voice_tracer", None)
+        if tracer is not None and played_samples > 0:
+            turn_key = str((snap or {}).get("turn_id") or message_id)
+            tracer.mark_stage(
+                turn_key,
+                "device_first_audio",
+                node_id=node_id,
+                buffer_ms=buffer_ms,
+                underruns=underruns,
+            )
+        if snap is not None and getattr(self, "event_bus", None) is not None:
+            raw_tid = str(snap.get("turn_id") or "").strip()
+            await self.event_bus.apublish(
+                HubEvent(
+                    event_type="audio_progress",
+                    node_id=node_id,
+                    turn_id=raw_tid or None,
+                    payload={**snap, "state": str(state or "playing")},
+                )
+            )
+        return snap
+
+    async def report_audio_played(
+        self,
+        *,
+        node_id: str,
+        message_id: str,
+        played_samples: int | None = None,
+        buffer_ms: int = 0,
+        underruns: int = 0,
+        generation: int | None = None,
+        sample_rate_hz: int | None = None,
+        stopped_by_user: bool = False,
+        detail: str | None = None,
+    ) -> dict[str, Any]:
+        """处理设备真实播完或本地按停回执：更新交付账本、播放时钟、联动取消/代次失权并自适应调整缓冲。"""
+        stage = DeliveryStage.CANCELLED if stopped_by_user else DeliveryStage.PLAYED
+        clock = getattr(self, "playout_clock", None)
+        snap = (
+            clock.report_progress(
+                node_id=node_id,
+                message_id=message_id,
+                played_samples=max(0, int(played_samples or 0)),
+                buffer_ms=buffer_ms,
+                underruns=underruns,
+                generation=generation,
+                sample_rate_hz=sample_rate_hz,
+                stopped_by_user=stopped_by_user,
+                completed=not stopped_by_user,
+            )
+            if clock is not None
+            else None
+        )
+        new_generation: int | None = None
+        if stopped_by_user:
+            # 停声时立即递增播放代次并打断节点所有在途流与对应回合，彻底杜绝旧音频继续推帧复播
+            if clock is not None:
+                new_generation = clock.invalidate_node(node_id, stopped_by_user=True)
+            turn_key_to_cancel = str((snap or {}).get("turn_id") or "").strip()
+            if not turn_key_to_cancel:
+                with self._lock:
+                    stream_meta = self._active_tts_streams.get(node_id, {}).get(message_id)
+                    if stream_meta is not None and stream_meta[1]:
+                        turn_key_to_cancel = str(stream_meta[1])
+            tracer_pre = getattr(self, "voice_tracer", None)
+            if tracer_pre is not None:
+                tracer_pre.mark_stage(
+                    turn_key_to_cancel or message_id,
+                    "interrupt_requested",
+                    node_id=node_id,
+                )
+            if turn_key_to_cancel:
+                with contextlib.suppress(CoreError, Exception):
+                    await self.cancel_turn(
+                        node_id,
+                        turn_key_to_cancel,
+                        reason="user_stopped_playout",
+                    )
+            await self._interrupt_node_tts_streams(node_id)
+
+        receipt = await self.confirm_delivery_receipt(
+            message_id,
+            node_id=node_id,
+            stage=stage,
+            played_samples=played_samples,
+            detail=detail or ("user_stopped_playout" if stopped_by_user else "device_audio_played"),
+        )
+        # 同步将硬件播放回执回写至第三阶段任务系统
+        # （支持跨端交接的 stopped_by_user 与 played_samples 证据链）
+        await self._sync_job_receipt_from_audio_played(
+            node_id=node_id,
+            message_id=message_id,
+            played_samples=played_samples,
+            stopped_by_user=stopped_by_user,
+            detail=detail or "",
+        )
+        tracer = getattr(self, "voice_tracer", None)
+        if tracer is not None:
+            turn_key = str((snap or {}).get("turn_id") or message_id)
+            tracer.mark_stage(
+                turn_key,
+                "interrupt_confirmed" if stopped_by_user else "playout_done",
+                node_id=node_id,
+                played_samples=played_samples,
+                underruns=underruns,
+                stopped_by_user=stopped_by_user,
+            )
+        advisor = getattr(self, "buffer_advisor", None)
+        buf_decision_dict: dict[str, Any] | None = None
+        if advisor is not None:
+            decision = advisor.observe_playout(
+                node_id,
+                underruns=max(0, int(underruns)),
+                buffer_ms=buffer_ms,
+                stopped_by_user=stopped_by_user,
+            )
+            eff_gen = new_generation if new_generation is not None else (generation or 0)
+            buf_decision_dict = decision.to_payload(generation=eff_gen)
+            if decision.changed:
+                await self.push_audio_buffer_config(
+                    node_id,
+                    prebuf_ms=decision.prebuf_ms,
+                    rebuf_ms=decision.rebuf_ms,
+                    short_eos_immediate=decision.short_eos_immediate,
+                    reason=decision.reason,
+                    generation=eff_gen,
+                )
+        return {
+            "receipt": receipt,
+            "playout": snap,
+            "buffer_decision": buf_decision_dict,
+            "invalidated_generation": new_generation,
+        }
+
+    async def _sync_job_receipt_from_audio_played(
+        self,
+        *,
+        node_id: str,
+        message_id: str,
+        played_samples: int | None,
+        stopped_by_user: bool,
+        detail: str,
+    ) -> None:
+        """将终端真实播放完成或用户按停采样点同步回写至第三阶段持久任务账本。"""
+        jobs_mgr = getattr(self, "jobs", None)
+        if jobs_mgr is None:
+            return
+        with contextlib.suppress(Exception):
+            recent_jobs = jobs_mgr.list_jobs(node_id=node_id, limit=15)
+            for job in recent_jobs:
+                if job.status not in {
+                    JobStatus.DISPATCHED,
+                    JobStatus.DEVICE_RECEIVED,
+                    JobStatus.RUNNING,
+                    JobStatus.CANCELLING,
+                }:
+                    continue
+                cmd_id = job.notify_fact.command_id
+                if not cmd_id:
+                    continue
+                cmd = jobs_mgr.get_command(cmd_id)
+                if cmd is None or cmd.generation != job.generation:
+                    continue
+                # 必须精确匹配到本次任务出箱命令绑定的语音 message_id 或 command_id，
+                # 严禁普通闲聊/无关语音的 audio.played 误把活跃专注或构建任务结单
+                ev_mid = str(cmd.evidence.get("message_id") or "").strip()
+                if message_id not in {ev_mid, cmd_id}:
+                    continue
+                next_seq = cmd.last_receipt_seq + 1
+                if job.status == JobStatus.DISPATCHED:
+                    jobs_mgr.apply_receipt(
+                        job_id=job.job_id,
+                        command_id=cmd_id,
+                        node_id=node_id,
+                        generation=job.generation,
+                        receipt_seq=next_seq,
+                        kind=ReceiptKind.RECEIVED,
+                        detail="device_audio_stream_received",
+                    )
+                    next_seq += 1
+                    job = jobs_mgr.get_job(job.job_id) or job
+                if job.status == JobStatus.DEVICE_RECEIVED:
+                    jobs_mgr.apply_receipt(
+                        job_id=job.job_id,
+                        command_id=cmd_id,
+                        node_id=node_id,
+                        generation=job.generation,
+                        receipt_seq=next_seq,
+                        kind=ReceiptKind.STARTED,
+                        detail="device_audio_stream_started",
+                    )
+                    next_seq += 1
+                    job = jobs_mgr.get_job(job.job_id) or job
+                if stopped_by_user:
+                    jobs_mgr.apply_receipt(
+                        job_id=job.job_id,
+                        command_id=cmd_id,
+                        node_id=node_id,
+                        generation=job.generation,
+                        receipt_seq=next_seq,
+                        kind=ReceiptKind.STOPPED,
+                        played_samples=max(0, int(played_samples or 0)),
+                        stopped_by_user=True,
+                        card_retained=True,
+                        local_interrupt=True,
+                        detail=detail or "user_stopped_playout",
+                    )
+                else:
+                    jobs_mgr.apply_receipt(
+                        job_id=job.job_id,
+                        command_id=cmd_id,
+                        node_id=node_id,
+                        generation=job.generation,
+                        receipt_seq=next_seq,
+                        kind=ReceiptKind.COMPLETED,
+                        played_samples=played_samples,
+                        detail=detail or "device_audio_played",
+                    )
+                break
+
+    async def push_audio_buffer_config(
+        self,
+        node_id: str,
+        *,
+        prebuf_ms: int,
+        rebuf_ms: int | None = None,
+        short_eos_immediate: bool = True,
+        reason: str = "adaptive",
+        generation: int = 0,
+    ) -> dict[str, Any]:
+        """向终端下发自适应音频预缓冲档位配置（120 / 240 / 560 ms）。"""
+        advisor = getattr(self, "buffer_advisor", None)
+        if advisor is not None:
+            decision = advisor.set_tier(node_id, int(prebuf_ms), reason=reason)
+            payload = decision.to_payload(generation=generation)
+            if rebuf_ms is not None:
+                payload["rebuf_ms"] = max(80, min(560, int(rebuf_ms)))
+            payload["short_eos_immediate"] = bool(short_eos_immediate)
+        else:
+            payload = {
+                "prebuf_ms": int(prebuf_ms),
+                "rebuf_ms": int(rebuf_ms if rebuf_ms is not None else 180),
+                "short_eos_immediate": bool(short_eos_immediate),
+                "generation": max(0, int(generation)),
+                "reason": str(reason)[:128],
+            }
+        await self.event_bus.apublish(
+            HubEvent(
+                event_type="audio_config",
+                node_id=node_id,
+                payload=payload,
+            )
+        )
+        return payload
+
+    async def send_proactive_notice(
+        self,
+        *,
+        node_id: str,
+        title: str,
+        summary: str = "",
+        category: str = "proactive",
+        urgency: str = "normal",
+        job_id: str = "",
+        command_id: str = "",
+        generation: int = 1,
+        source: str = "",
+        reason: str = "",
+        hour_24: int | None = None,
+        silent_only: bool | None = None,
+        wake_screen: bool | None = None,
+        badge_count: int = 1,
+        speak_when_allowed: bool = False,
+        bot_id: str = "system",
+        bypass_focus: bool = False,
+        approval_id: str = "",
+        deadline_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """分级发送主动消息：结合设备授权、免打扰、夜间静默时段与专注状态决定折叠、静默待阅还是语音提示。"""
+        clean_node = str(node_id or "").strip()
+        norm_cat = str(category or "proactive").strip().lower()
+        allowed_cats = {"reply", "proactive", "approval", "focus", "build"}
+        if norm_cat not in allowed_cats:
+            raise CoreError(
+                CoreErrorCode.INVALID_ARGUMENT,
+                f"不支持的主动消息分类 '{norm_cat}'，仅允许：{', '.join(sorted(allowed_cats))}",
+                node_id=clean_node or None,
+            )
+        norm_urg = str(urgency or "normal").strip().lower()
+        if norm_urg not in {"low", "normal", "high", "critical"}:
+            raise CoreError(
+                CoreErrorCode.INVALID_ARGUMENT,
+                f"不支持的主动消息紧急度 '{norm_urg}'",
+                node_id=clean_node or None,
+            )
+
+        dev = self.registry.get_device(clean_node) if getattr(self, "registry", None) else None
+        dev_dnd = bool(getattr(dev, "dnd_enabled", False)) if dev is not None else False
+        profile = self.identity.get_profile() if getattr(self, "identity", None) else None
+        dev_grant = (
+            self.identity.get_device_grant(clean_node)
+            if getattr(self, "identity", None) is not None and clean_node
+            else None
+        )
+        if dev_grant is not None and not dev_grant.can_display and not dev_grant.can_speak:
+            raise CoreError(
+                CoreErrorCode.POLICY_DENIED,
+                f"设备 {clean_node} 已被伙伴设备授权禁止展示与播报主动消息",
+                node_id=clean_node,
+            )
+
+        now_hour = (
+            int(hour_24) % 24
+            if hour_24 is not None
+            else datetime.datetime.now().hour
+        )
+        in_quiet_hours = bool(profile.is_quiet_hour(now_hour)) if profile is not None else False
+        effective_silent = (
+            bool(silent_only)
+            if silent_only is not None
+            else (dev_dnd or in_quiet_hours or norm_urg == "low")
+        )
+        if (dev_dnd or in_quiet_hours) and norm_urg != "critical":
+            effective_silent = True
+        if dev_grant is not None and not dev_grant.can_speak:
+            effective_silent = True
+        effective_wake = (
+            bool(wake_screen)
+            if wake_screen is not None
+            else (not effective_silent)
+        )
+        if effective_silent and norm_urg != "critical":
+            effective_wake = False
+
+        notice_id = f"ntc_{uuid.uuid4().hex[:12]}"
+        payload: dict[str, Any] = {
+            "notice_id": notice_id,
+            "job_id": str(job_id or "")[:128],
+            "command_id": str(command_id or "")[:128],
+            "generation": max(0, int(generation)),
+            "category": norm_cat,
+            "urgency": norm_urg,
+            "title": sanitize_core_text(title, max_chars=128) or "通知",
+            "summary": sanitize_core_text(summary, max_chars=1024),
+            "silent_only": effective_silent,
+            "wake_screen": effective_wake,
+            "badge_count": max(0, int(badge_count)),
+            "source": sanitize_core_text(source, max_chars=128),
+            "reason": sanitize_core_text(reason, max_chars=256),
+        }
+
+        # 专注模式路由门控：普通主动消息在专注期内自动折叠归档不打扰；高危审批直接穿透放行
+        jobs_mgr = getattr(self, "jobs", None)
+        if (
+            not bypass_focus
+            and norm_cat != "focus"
+            and jobs_mgr is not None
+            and clean_node
+        ):
+            focus_decision = jobs_mgr.route_notice_during_focus(
+                node_id=clean_node,
+                notice_id=notice_id,
+                title=payload["title"],
+                body=payload["summary"],
+                source=payload["source"] or "proactive",
+                is_high_risk_approval=(norm_cat == "approval" or bool(approval_id)),
+                approval_id=approval_id,
+                deadline_ms=deadline_ms,
+                related_job_id=payload["job_id"],
+            )
+            if focus_decision.action == "buffered":
+                return {
+                    "notice": payload,
+                    "delivered_to_bus": False,
+                    "buffered_by_focus": True,
+                    "focus_session_id": focus_decision.session_id,
+                    "buffered_count": focus_decision.buffered_count,
+                    "spoken": False,
+                    "quiet_suppressed": True,
+                }
+
+        display_allowed = dev_grant is None or bool(dev_grant.can_display)
+        if display_allowed:
+            pub_report = await self.event_bus.apublish_with_report(
+                HubEvent(
+                    event_type="proactive_notice",
+                    node_id=clean_node,
+                    bot_id=bot_id,
+                    payload=payload,
+                )
+            )
+            delivered_to_bus = (
+                pub_report.clean_node_deliveries > 0
+                and pub_report.dropped_node_new_count == 0
+            )
+        else:
+            delivered_to_bus = False
+        spoken_result: dict[str, Any] | None = None
+        speak_error: str | None = None
+        if speak_when_allowed and not effective_silent and dev is not None and dev.online:
+            speak_text = payload["summary"] or payload["title"]
+            # 解析对目标节点具备合法白名单权限的播报智能体，避免 "system" 被白名单拦截吞错
+            resolved_speak_bot: str | None = bot_id
+            if not resolved_speak_bot or resolved_speak_bot == "system":
+                active_node_bot = self.router.get_active_bot(clean_node)
+                if active_node_bot and self.router.is_bot_allowed_for_node(
+                    clean_node, active_node_bot
+                ):
+                    resolved_speak_bot = active_node_bot
+                elif getattr(dev, "allowed_bots", None):
+                    resolved_speak_bot = str(dev.allowed_bots[0])
+                else:
+                    resolved_speak_bot = None
+            elif not self.router.is_bot_allowed_for_node(clean_node, resolved_speak_bot):
+                if getattr(dev, "allowed_bots", None):
+                    resolved_speak_bot = str(dev.allowed_bots[0])
+                else:
+                    resolved_speak_bot = None
+            try:
+                spoken_result = await self.mcp_speak(
+                    node_id=clean_node,
+                    bot_id=resolved_speak_bot,
+                    text=speak_text,
+                    urgency=norm_urg if norm_urg in {"low", "normal", "critical"} else "normal",
+                )
+            except Exception as exc:  # noqa: BLE001
+                speak_error = sanitize_core_text(str(exc), max_chars=240, fallback="speak_failed")
+                logger.warning(
+                    "主动通知语音播报失败 (node=%s, title=%s): %s",
+                    clean_node,
+                    payload["title"],
+                    speak_error,
+                )
+
+        spoken_mid = (
+            str(spoken_result.get("message_id") or "")
+            if isinstance(spoken_result, Mapping)
+            else ""
+        )
+        out: dict[str, Any] = {
+            "notice": payload,
+            "delivered_to_bus": delivered_to_bus,
+            "display_suppressed": not display_allowed,
+            "buffered_by_focus": False,
+            "spoken": spoken_result is not None and bool(spoken_result.get("delivered")),
+            "spoken_message_id": spoken_mid,
+            "quiet_suppressed": effective_silent,
+        }
+        if speak_error:
+            out["speak_error"] = speak_error
+        return out
+
+    async def confirm_delivery_receipt(
+        self,
+        message_id: str,
+        *,
+        node_id: str,
+        stage: DeliveryStage | str,
+        played_samples: int | None = None,
+        detail: str | None = None,
+    ) -> dict[str, Any] | None:
+        """接收南向网关或物理终端回报的下发/播放完成回执，并在播完时推进状态机归零。"""
+        tracker = getattr(self, "delivery_tracker", None)
+        updated = (
+            tracker.transition(
+                message_id,
+                stage,
+                node_id=node_id,
+                played_samples=played_samples,
+                detail=detail,
+            )
+            if tracker is not None
+            else None
+        )
+        norm_stage = str(DeliveryStage(stage))
+        if norm_stage in {str(DeliveryStage.PLAYED), str(DeliveryStage.CANCELLED)}:
+            owner_bot = (
+                str(updated["bot_id"])
+                if updated is not None and updated.get("bot_id")
+                else (self.router.get_active_bot(node_id) or "system")
+            )
+            idle_reason = (
+                "device_playback_cancelled"
+                if norm_stage == str(DeliveryStage.CANCELLED)
+                else "device_playback_confirmed"
+            )
+            cur_sm = self.state_machine.get_state(node_id, owner_bot)
+            if cur_sm in {
+                TerminalState.SPEAKING,
+                TerminalState.RESPONDING,
+                TerminalState.THINKING,
+            }:
+                try:
+                    self.state_machine.transition(
+                        node_id,
+                        owner_bot,
+                        TerminalState.IDLE,
+                        reason=idle_reason,
+                        allow_same=True,
+                    )
+                except CoreError:
+                    pass
+                await self.event_bus.apublish(
+                    HubEvent(
+                        event_type="agent_status",
+                        node_id=node_id,
+                        bot_id=owner_bot,
+                        payload={
+                            "state": TerminalState.IDLE.value,
+                            "detail": idle_reason,
+                            "message_id": message_id,
+                        },
+                    )
+                )
+        return updated
+
+    # ------------------------------------------------------------------
+    # 第三、四阶段任务出箱调度、专注到期、构建通知、跨端交接与确定性规则执行闭环
+    # ------------------------------------------------------------------
+
+    def _schedule_focus_timer(self, session: FocusSession) -> None:
+        """为活跃专注会话注册后台到期定时任务（中枢独立计时，不随终端断线中断）。"""
+        if self._loop is None or self._loop.is_closed():
+            return
+        sid = session.session_id
+        with self._lock:
+            old = self._focus_timer_tasks.get(sid)
+            if old is not None and not old.done():
+                return
+
+        delay_s = max(0.05, (session.ends_at_ms - _now_ms()) / 1000.0)
+
+        async def _wait_and_complete() -> None:
+            try:
+                await asyncio.sleep(delay_s)
+                await self.complete_focus_session(sid, cancelled=False)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("专注会话 %s 到期自动完成失败: %s", sid, exc)
+            finally:
+                with self._lock:
+                    self._focus_timer_tasks.pop(sid, None)
+
+        task = self._loop.create_task(_wait_and_complete(), name=f"botbod-focus-{sid}")
+        with self._lock:
+            self._focus_timer_tasks[sid] = task
+
+    async def _jobs_scheduler_loop(self) -> None:
+        """周期巡检已到期专注会话与在线设备待发出箱命令（绝不重放 unknown_outcome）。"""
+        while True:
+            try:
+                await asyncio.sleep(2.0)
+                if getattr(self, "jobs", None) is None:
+                    continue
+                now = _now_ms()
+                for fs in self.jobs.list_focus_sessions(status="active", limit=50):
+                    if now >= fs.ends_at_ms:
+                        await self.complete_focus_session(fs.session_id, cancelled=False)
+                await self.flush_pending_job_outbox()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("持久任务后台调度巡检异常已隔离: %s", exc)
+
+    async def execute_rule_matches(
+        self,
+        matches: Sequence[RuleTriggerMatch],
+        *,
+        fallback_node_id: str | None = None,
+        event_hour_24: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """执行确定性规则命中后生成的安全提醒动作，绝不静默丢弃命中结果。"""
+        executed: list[dict[str, Any]] = []
+        for match in matches:
+            targets = list(match.target_nodes)
+            if not targets:
+                if fallback_node_id:
+                    targets = [fallback_node_id]
+                else:
+                    online_devs = self.registry.list_devices(include_offline=False)
+                    if online_devs:
+                        targets = [online_devs[0].node_id]
+            if not targets:
+                continue
+            text_body = match.display_text or match.speak_text or match.rule_name
+            cat = "build" if match.trigger_type == "build_finished" else "proactive"
+            for nid in targets:
+                if not match.will_display and not match.will_speak and not match.badge_only:
+                    continue
+                try:
+                    res = await self.send_proactive_notice(
+                        node_id=nid,
+                        title=match.rule_name,
+                        summary=text_body,
+                        category=cat,
+                        urgency="high" if match.branch == "day_failure" else "normal",
+                        job_id=match.job_id,
+                        source=f"rule:{match.rule_id}",
+                        reason=f"{match.trigger_type}:{match.branch}",
+                        hour_24=event_hour_24,
+                        silent_only=not match.will_speak,
+                        wake_screen=match.wake_screen,
+                        speak_when_allowed=match.will_speak,
+                    )
+                    executed.append(
+                        {
+                            "rule_id": match.rule_id,
+                            "node_id": nid,
+                            "branch": match.branch,
+                            "result": res,
+                        }
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "规则 %s 命中动作下发至 %s 失败: %s",
+                        match.rule_id,
+                        nid,
+                        exc,
+                    )
+        return executed
+
+    async def dispatch_job_outbox_command(self, cmd: OutboxCommand) -> dict[str, Any]:
+        """将单条处于 pending 的任务出箱命令真实下发至在线设备，仅成功投递后才标记 dispatched。"""
+        jobs_mgr = getattr(self, "jobs", None)
+        if jobs_mgr is None:
+            return {"dispatched": False, "reason": "jobs_disabled"}
+        if cmd.status != OutboxStatus.PENDING:
+            return {"dispatched": False, "reason": f"status_{cmd.status}"}
+        job = jobs_mgr.get_job(cmd.job_id)
+        if job is None or job.generation != cmd.generation:
+            return {"dispatched": False, "reason": "stale_generation_or_missing"}
+
+        dev = self.registry.get_device(cmd.node_id)
+        if dev is None or not dev.online:
+            jobs_mgr.mark_command_deferred(cmd.command_id, reason="device_offline")
+            return {"dispatched": False, "reason": "device_offline"}
+
+        payload = dict(cmd.payload or {})
+        action = str(cmd.action or "")
+        if action == "enter_focus_quiet":
+            title = str(payload.get("purpose") or job.purpose or "专注计时")
+            focus_mins = int(payload.get("duration_sec") or 0) // 60
+            summary = f"已进入专注模式（{focus_mins} 分钟），期间普通提醒自动收起"
+            category = "focus"
+            urgency = "low"
+            silent_only = True
+            wake_screen = False
+            speak_when_allowed = False
+            bypass_focus = True
+        elif action == "focus_summary":
+            title = "专注计时已结束"
+            summary = str(payload.get("summary_text") or job.task_fact.summary or "专注已结束")
+            category = "focus"
+            urgency = "normal"
+            silent_only = bool(payload.get("silent_only", False))
+            wake_screen = bool(payload.get("wake_screen", True))
+            speak_when_allowed = not silent_only
+            bypass_focus = True
+        elif action == "notify_build_result":
+            proj = str(payload.get("project") or job.task_fact.project or "项目")
+            bno = str(payload.get("build_number") or job.task_fact.build_number or "")
+            title = str(payload.get("title") or (f"{proj} #{bno}" if bno else proj))
+            summary = str(
+                payload.get("text")
+                or payload.get("summary")
+                or job.task_fact.summary
+                or ""
+            )
+            outcome = str(payload.get("outcome") or job.task_fact.status or "")
+            category = "build"
+            urgency = "high" if outcome in {"failed", "error"} else "low"
+            silent_only = bool(payload.get("silent_only", False))
+            wake_screen = bool(payload.get("wake_screen", not silent_only))
+            speak_when_allowed = bool(payload.get("speak", False))
+            bypass_focus = False
+        else:
+            title = str(payload.get("title") or job.purpose or "任务提醒")
+            summary = str(
+                payload.get("text")
+                or payload.get("summary")
+                or job.task_fact.summary
+                or ""
+            )
+            category = "proactive"
+            urgency = str(payload.get("urgency") or "normal")
+            silent_only = bool(payload.get("silent_only", False))
+            wake_screen = bool(payload.get("wake_screen", not silent_only))
+            speak_when_allowed = bool(payload.get("speak", not silent_only))
+            bypass_focus = False
+
+        raw_local_hour = payload.get("local_hour")
+        if raw_local_hour is None and isinstance(job.task_fact.extra, Mapping):
+            raw_local_hour = job.task_fact.extra.get("local_hour")
+        resolved_hour_24 = (
+            int(raw_local_hour) % 24
+            if isinstance(raw_local_hour, int) and not isinstance(raw_local_hour, bool)
+            else None
+        )
+
+        res = await self.send_proactive_notice(
+            node_id=cmd.node_id,
+            title=title,
+            summary=summary,
+            category=category,
+            urgency=urgency,
+            job_id=cmd.job_id,
+            command_id=cmd.command_id,
+            generation=cmd.generation,
+            source=job.source or "jobs",
+            reason=action,
+            hour_24=resolved_hour_24,
+            silent_only=silent_only,
+            wake_screen=wake_screen,
+            speak_when_allowed=speak_when_allowed,
+            bot_id=cmd.bot_id or "system",
+            bypass_focus=bypass_focus,
+        )
+        if res.get("buffered_by_focus"):
+            return {"dispatched": False, "reason": "buffered_by_focus", "notice_result": res}
+        if res.get("delivered_to_bus") or res.get("spoken"):
+            dispatch_ev: dict[str, Any] = {}
+            notice_obj = res.get("notice")
+            if isinstance(notice_obj, Mapping) and notice_obj.get("notice_id"):
+                dispatch_ev["notice_id"] = str(notice_obj["notice_id"])
+            spoken_mid = str(res.get("spoken_message_id") or "").strip()
+            if spoken_mid:
+                dispatch_ev["message_id"] = spoken_mid
+            tr = jobs_mgr.mark_command_dispatched(cmd.command_id, evidence=dispatch_ev)
+            return {
+                "dispatched": bool(tr.accepted),
+                "reason": tr.reason,
+                "notice_result": res,
+            }
+        jobs_mgr.mark_command_deferred(cmd.command_id, reason="no_active_subscriber")
+        return {
+            "dispatched": False,
+            "reason": "no_active_subscriber",
+            "notice_result": res,
+        }
+
+    async def flush_pending_job_outbox(
+        self, *, node_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """轮询并尝试真实投递待发出箱命令（离线或无订阅者维持 pending 绝不伪造已发）。"""
+        jobs_mgr = getattr(self, "jobs", None)
+        if jobs_mgr is None:
+            return []
+        pending = jobs_mgr.list_pending_outbox(node_id=node_id)
+        results: list[dict[str, Any]] = []
+        for cmd in pending:
+            r = await self.dispatch_job_outbox_command(cmd)
+            results.append({"command_id": cmd.command_id, "job_id": cmd.job_id, **r})
+        return results
+
+    async def start_focus_session(
+        self,
+        *,
+        node_id: str,
+        duration_sec: int,
+        purpose: str | None = None,
+        bot_id: str = "",
+    ) -> tuple[FocusSession, Any, OutboxCommand, dict[str, Any]]:
+        """启动专注计时会话：持久化落库、尝试真实下发安静指令并注册中枢到期定时任务。"""
+        focus, job, cmd = self.jobs.start_focus_session(
+            node_id=node_id,
+            duration_sec=duration_sec,
+            purpose=purpose,
+            bot_id=bot_id,
+        )
+        self._schedule_focus_timer(focus)
+        dispatch_res = await self.dispatch_job_outbox_command(cmd)
+        latest_job = self.jobs.get_job(job.job_id) or job
+        latest_cmd = self.jobs.get_command(cmd.command_id) or cmd
+        return focus, latest_job, latest_cmd, dispatch_res
+
+    async def complete_focus_session(
+        self,
+        session_id: str,
+        *,
+        cancelled: bool = False,
+    ) -> tuple[Any, dict[str, Any] | None, list[dict[str, Any]]]:
+        """结束专注会话：落库汇总、真实投递汇总通知，并触发 timer_finished 确定性规则评估。"""
+        with self._lock:
+            task = self._focus_timer_tasks.pop(session_id, None)
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+        res = self.jobs.complete_focus_session(session_id, cancelled=cancelled)
+        dispatch_res: dict[str, Any] | None = None
+        if res.command is not None and not res.already_finished:
+            dispatch_res = await self.dispatch_job_outbox_command(res.command)
+
+        rule_execs: list[dict[str, Any]] = []
+        if not res.already_finished and not cancelled and getattr(self, "rules", None) is not None:
+            matches = self.rules.evaluate_event(
+                "timer_finished",
+                f"focus:{res.session.session_id}",
+                {
+                    "timer_id": res.session.session_id,
+                    "label": res.session.purpose or "专注计时",
+                    "timer_name": res.session.purpose or "专注计时",
+                    "session_id": res.session.session_id,
+                    "duration_sec": res.session.duration_sec,
+                    "status": "finished",
+                },
+            )
+            if matches:
+                rule_execs = await self.execute_rule_matches(
+                    matches, fallback_node_id=res.session.node_id
+                )
+        return res, dispatch_res, rule_execs
+
+    async def ingest_build_event_and_notify(
+        self,
+        *,
+        source: str,
+        source_event_id: str,
+        project: str,
+        build_number: str,
+        outcome: str,
+        error_reason: str | None = None,
+        raw_ref: str = "",
+        target_node_id: str | None = None,
+        watch_job_id: str | None = None,
+        local_hour: int | None = None,
+        device_dnd: bool = False,
+        raw_body: bytes | str | None = None,
+        signature: str | None = None,
+        webhook_secret: str | None = None,
+    ) -> dict[str, Any]:
+        """统一摄入构建结果事件：落库、真实投递待发通知（含白天失败正文朗读）并执行命中规则。"""
+        res = self.jobs.ingest_build_event(
+            source=source,
+            source_event_id=source_event_id,
+            project=project,
+            build_number=build_number,
+            outcome=outcome,
+            error_reason=error_reason,
+            raw_ref=raw_ref,
+            target_node_id=target_node_id,
+            watch_job_id=watch_job_id,
+            local_hour=local_hour,
+            device_dnd=device_dnd,
+            raw_body=raw_body,
+            signature=signature,
+            webhook_secret=webhook_secret,
+        )
+        dispatch_res: dict[str, Any] | None = None
+        if res.command is not None and not res.deduplicated:
+            dispatch_res = await self.dispatch_job_outbox_command(res.command)
+
+        rule_status = (
+            "failed"
+            if res.job.task_fact.status == "failed"
+            else ("cancelled" if res.job.task_fact.status == "cancelled" else "passed")
+        )
+        rule_matches = self.rules.evaluate_event(
+            "build_finished",
+            source_event_id,
+            {
+                "project": project,
+                "build_id": build_number,
+                "build_number": build_number,
+                "outcome": res.job.task_fact.status,
+                "status": rule_status,
+                "error_reason": error_reason or "",
+            },
+            event_hour_24=local_hour,
+        )
+        rule_execs = (
+            await self.execute_rule_matches(
+                rule_matches,
+                fallback_node_id=res.job.target_node_id,
+                event_hour_24=local_hour,
+            )
+            if rule_matches
+            else []
+        )
+        refreshed_job = self.jobs.get_job(res.job.job_id) or res.job
+        ingest_dict = res.to_dict()
+        ingest_dict["job"] = refreshed_job.to_dict()
+        if res.command is not None:
+            latest_cmd = self.jobs.get_command(res.command.command_id)
+            if latest_cmd is not None:
+                ingest_dict["command"] = latest_cmd.to_dict()
+        return {
+            "ingest": ingest_dict,
+            "dispatch": dispatch_res,
+            "rule_matches": [m.to_dict() for m in rule_matches],
+            "rule_executions": rule_execs,
+        }
+
+    async def handoff_job(
+        self,
+        job_id: str,
+        *,
+        new_node_id: str,
+        new_deadline_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """跨端交接任务：若原端正在播报/执行中，先主动停原端声音与递增代次，严禁双端齐鸣。"""
+        existing = self.jobs.get_job(job_id)
+        origin_stop_sent = False
+        if (
+            existing is not None
+            and existing.target_node_id
+            and existing.target_node_id != new_node_id
+        ):
+            old_node = existing.target_node_id
+            if existing.status in {
+                JobStatus.ACCEPTED,
+                JobStatus.DISPATCHED,
+                JobStatus.DEVICE_RECEIVED,
+                JobStatus.RUNNING,
+                JobStatus.CANCELLING,
+            }:
+                new_gen = self.playout_clock.invalidate_node(old_node, stopped_by_user=True)
+                await self._interrupt_node_tts_streams(old_node)
+                tier = self.buffer_advisor.get_tier(old_node)
+                await self.push_audio_buffer_config(
+                    old_node,
+                    prebuf_ms=tier.prebuf_ms,
+                    rebuf_ms=tier.rebuf_ms,
+                    short_eos_immediate=tier.short_eos_immediate,
+                    reason="handoff_stop_origin",
+                    generation=new_gen,
+                )
+                origin_stop_sent = True
+
+        res = self.jobs.handoff_job(
+            job_id,
+            new_node_id=new_node_id,
+            new_deadline_ms=new_deadline_ms,
+        )
+        if res.accepted and existing is not None and existing.approval_id:
+            await self.event_bus.apublish(
+                HubEvent(
+                    event_type="approval_revoked",
+                    node_id=existing.target_node_id,
+                    payload={
+                        "approval_id": existing.approval_id,
+                        "decision": "cancelled",
+                        "revoked": True,
+                        "reason": "handoff_reconfirm_required",
+                    },
+                )
+            )
+        out = res.to_dict()
+        out["origin_stop_requested"] = origin_stop_sent
+        return out
 
     @staticmethod
     def _resolve_sensor_probe_timeout_s(config: HubConfig) -> float:
@@ -550,6 +1613,12 @@ class HubCore:
                 logger.warning("节点 %s 离线故障闭锁审批异常: %s", node_id, exc)
 
         records = self.state_machine.mark_offline(node_id, reason=reason)
+        if getattr(self, "playout_clock", None) is not None:
+            with contextlib.suppress(Exception):
+                self.playout_clock.invalidate_node(node_id)
+        if getattr(self, "jobs", None) is not None:
+            with contextlib.suppress(Exception):
+                self.jobs.mark_node_disconnected(node_id)
         self._notify_offline_closed_approvals(node_id, offline_pending)
         for rec in records:
             self.event_bus.publish(
@@ -602,6 +1671,21 @@ class HubCore:
             return
         self.router.load_all()
         await self.router.subscribe_all_events(self._on_adapter_outbound_event)
+        if getattr(self, "jobs", None) is not None:
+            with contextlib.suppress(Exception):
+                recovery = self.jobs.recover_after_restart(auto_complete_due_focus=False)
+                self._last_job_recovery = recovery
+                for due_fs in recovery.due_focus_sessions:
+                    await self.complete_focus_session(due_fs.session_id)
+                for active_fs in recovery.active_focus_sessions:
+                    self._schedule_focus_timer(active_fs)
+                if recovery.pending_outbox_commands:
+                    await self.flush_pending_job_outbox()
+        if self._jobs_scheduler_task is None or self._jobs_scheduler_task.done():
+            self._jobs_scheduler_task = asyncio.create_task(
+                self._jobs_scheduler_loop(),
+                name="botbod-jobs-scheduler",
+            )
         if self._wardrobe_auto_task is None or self._wardrobe_auto_task.done():
             self._wardrobe_auto_task = asyncio.create_task(
                 self._wardrobe_auto_scheduler_loop(),
@@ -645,6 +1729,21 @@ class HubCore:
         for nid in tts_nodes:
             await self._interrupt_node_tts_streams(nid)
 
+        if self._jobs_scheduler_task is not None and not self._jobs_scheduler_task.done():
+            self._jobs_scheduler_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._jobs_scheduler_task
+        self._jobs_scheduler_task = None
+        with self._lock:
+            focus_tasks = list(self._focus_timer_tasks.values())
+            self._focus_timer_tasks.clear()
+        for ft in focus_tasks:
+            if not ft.done():
+                ft.cancel()
+        for ft in focus_tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await ft
+
         if self._wardrobe_auto_task is not None and not self._wardrobe_auto_task.done():
             self._wardrobe_auto_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -658,9 +1757,13 @@ class HubCore:
                 await self.mcp_events.aclose()
 
         await self.router.close_all()
+        await self.edge_bridge.close_all()
         await self.media.aclose()
         self.event_bus.close_all()
         self.memory.close()
+        if getattr(self, "unified_storage", None) is not None:
+            with contextlib.suppress(Exception):
+                self.unified_storage.close()
         self._started = False
 
     def _require_online_device(self, node_id: str) -> DeviceRecord:
@@ -938,7 +2041,14 @@ class HubCore:
                     )
                     live_payload.setdefault("node_id", target_node)
                     live_payload["audit_entry_hash"] = decision.audit_entry_hash or ("0" * 64)
-                    result_payload = live_payload
+                    from botbod_hub.mcp_server.tools import normalize_sensor_readings_payload
+
+                    normalized = normalize_sensor_readings_payload(
+                        live_payload,
+                        node_id=target_node,
+                        sensor_names=requested_list,
+                    )
+                    result_payload = {"ok": True, **normalized}
                 except CoreError as invoke_exc:
                     if invoke_exc.code != CoreErrorCode.DEVICE_INVOKE_TIMEOUT:
                         raise
@@ -1114,13 +2224,44 @@ class HubCore:
         )
 
         bot_id = event.bot_id
+        # 若该设备对发起 Bot 已被撤权，丢弃在途迟到出站回复，防止撤权后继续发声或弹卡
+        router_obj = getattr(self, "router", None)
         if (
             node_id
-            and turn_id
-            and event.event_type not in {"task_done", "task_error"}
-            and self.state_machine.is_turn_cancelled(node_id, bot_id, turn_id)
+            and bot_id
+            and router_obj is not None
+            and callable(getattr(router_obj, "is_bot_allowed_for_node", None))
+            and not router_obj.is_bot_allowed_for_node(node_id, bot_id)
         ):
-            # 忽略已取消回合的迟到适配器推流，防止将已归零设备拉回响应或播报态
+            reply_key = (node_id, bot_id, turn_id or event.task_id or event.session_id or "_")
+            with self._lock:
+                self._turn_had_tts.pop(reply_key, None)
+                self._turn_reply_text_buf.pop(reply_key, None)
+                self._turn_stream_tts_buf.pop(reply_key, None)
+                self._turn_stream_tts_emitted.pop(reply_key, None)
+            logger.warning(
+                "已拦截被撤权路由 (%s <- %s) 的迟到出站事件 %s",
+                node_id,
+                bot_id,
+                event.event_type,
+            )
+            return
+
+        if node_id and turn_id and self._is_turn_cancelled_any(node_id, bot_id, turn_id):
+            # 无论事件类型为何，已取消回合仅允许静默清理缓冲，严禁补读摘要或重推音频
+            if event.event_type in {"task_done", "task_error"}:
+                reply_key = (node_id, bot_id, turn_id or event.task_id or event.session_id or "_")
+                with self._lock:
+                    self._turn_had_tts.pop(reply_key, None)
+                    self._turn_reply_text_buf.pop(reply_key, None)
+                    self._turn_stream_tts_buf.pop(reply_key, None)
+                    self._turn_stream_tts_emitted.pop(reply_key, None)
+                    turn_to_task = getattr(self, "_turn_to_task", None)
+                    if isinstance(turn_to_task, dict):
+                        turn_to_task.pop((node_id, turn_id), None)
+                    task_to_ctx = getattr(self, "_task_to_context", None)
+                    if isinstance(task_to_ctx, dict) and event.task_id:
+                        task_to_ctx.pop(event.task_id, None)
             return
 
         if node_id and self.state_machine.get_state(node_id) != TerminalState.OFFLINE:
@@ -1140,6 +2281,18 @@ class HubCore:
                 except CoreError:
                     pass
             elif event.event_type == "text_delta":
+                tracer_td = getattr(self, "voice_tracer", None)
+                if (
+                    tracer_td is not None
+                    and turn_id
+                    and str(hub_ev.payload.get("text") or "").strip()
+                ):
+                    tracer_td.mark_stage(
+                        turn_id,
+                        "first_token",
+                        node_id=node_id,
+                        bot_id=bot_id,
+                    )
                 cur_st = self.state_machine.get_state(node_id, bot_id)
                 if cur_st in {TerminalState.LISTENING, TerminalState.THINKING}:
                     try:
@@ -1257,6 +2410,22 @@ class HubCore:
                     except CoreError:
                         pass
             elif event.event_type == "tts_audio":
+                tracer_tts = getattr(self, "voice_tracer", None)
+                if tracer_tts is not None:
+                    trace_key = str(turn_id or hub_ev.payload.get("message_id") or "").strip()
+                    if trace_key:
+                        tracer_tts.mark_stage(
+                            trace_key,
+                            "first_token",
+                            node_id=node_id,
+                            bot_id=bot_id,
+                        )
+                        tracer_tts.mark_stage(
+                            trace_key,
+                            "tts_ready",
+                            node_id=node_id,
+                            bot_id=bot_id,
+                        )
                 reply_key = (node_id, bot_id, turn_id or event.task_id or event.session_id or "_")
                 with self._lock:
                     self._turn_had_tts[reply_key] = True
@@ -1331,6 +2500,10 @@ class HubCore:
                         final=True,
                         source=tts_source,
                     )
+                if router_obj is not None and callable(
+                    getattr(router_obj, "record_turn_success", None)
+                ):
+                    router_obj.record_turn_success(bot_id)
                 cur_st = self.state_machine.get_state(node_id, bot_id)
                 if cur_st not in {TerminalState.WAITING_APPROVAL, TerminalState.OFFLINE}:
                     try:
@@ -1402,6 +2575,7 @@ class HubCore:
         registration: DeviceRegistrationInput | Mapping[str, Any],
         *,
         protocol: DeviceProtocol | str | None = None,
+        defer_online_hooks: bool = False,
     ) -> DeviceRecord:
         """注册或重连物理设备，并将状态机与节点激活路由游标初始化上线。"""
         loop = asyncio.get_running_loop()
@@ -1432,14 +2606,23 @@ class HubCore:
                 active_bot: str | None = authoritative_bot
             else:
                 active_bot = record.active_bot_id
-                if active_bot and active_bot in self.router.loaded_plugins:
+                if (
+                    active_bot
+                    and active_bot in self.router.loaded_plugins
+                    and self.router.is_bot_allowed_for_node(record.node_id, active_bot)
+                ):
                     self.router.bind_node_initial_bot(record.node_id, active_bot)
                 else:
                     active_bot = self.router.get_active_bot(record.node_id)
                     if (
                         active_bot
                         and record.active_bot_id
-                        and record.active_bot_id not in self.router.loaded_plugins
+                        and (
+                            record.active_bot_id not in self.router.loaded_plugins
+                            or not self.router.is_bot_allowed_for_node(
+                                record.node_id, record.active_bot_id
+                            )
+                        )
                     ):
                         try:
                             record = self.registry.set_active_bot(record.node_id, active_bot)
@@ -1463,12 +2646,57 @@ class HubCore:
                     payload={"state": TerminalState.IDLE.value, "detail": "device_registered"},
                 )
             )
+            # 接线第三/四阶段上线闭环：先与终端核对断线未知记录（绝不盲重放）；
+            # 若调用方需先建立下行订阅通道（如 BBP-Lite 首次握手），
+            # 则延后至 on_device_channel_ready 触发防止首包漏发
+            if getattr(self, "jobs", None) is not None:
+                raw_final_records = (
+                    (record.extra_metadata or {}).get("final_command_records")
+                    or (record.capabilities.extra or {}).get("final_command_records")
+                    or []
+                )
+                if isinstance(raw_final_records, (list, dict)):
+                    with contextlib.suppress(Exception):
+                        self.jobs.reconcile_on_reconnect(record.node_id, raw_final_records)
+            if not defer_online_hooks:
+                await self.on_device_channel_ready(record.node_id)
             return record
         finally:
             with self._lock:
                 self._inflight_registrations.discard(reg_done)
             if not reg_done.done():
                 reg_done.set_result(None)
+
+    async def on_device_channel_ready(self, node_id: str) -> None:
+        """设备下行事件通道订阅就绪后，安全冲刷待发出箱命令并触发 device_online 规则。"""
+        clean_node = str(node_id or "").strip()
+        if not clean_node:
+            return
+        record = self.registry.get_device(clean_node)
+        if getattr(self, "jobs", None) is not None:
+            with contextlib.suppress(Exception):
+                await self.flush_pending_job_outbox(node_id=clean_node)
+        if getattr(self, "rules", None) is not None:
+            with contextlib.suppress(Exception):
+                last_seen = getattr(record, "last_seen_ms", None) if record is not None else None
+                display_name = (
+                    getattr(record, "display_name", clean_node)
+                    if record is not None
+                    else clean_node
+                )
+                online_matches = self.rules.evaluate_event(
+                    "device_online",
+                    f"online:{clean_node}:{last_seen or _now_ms()}",
+                    {
+                        "device_id": clean_node,
+                        "device_name": display_name,
+                        "status": "online",
+                    },
+                )
+                if online_matches:
+                    await self.execute_rule_matches(
+                        online_matches, fallback_node_id=clean_node
+                    )
 
     async def mark_device_offline(
         self,
@@ -1495,6 +2723,9 @@ class HubCore:
         self._notify_offline_closed_approvals(node_id, offline_pending)
         self._cancel_node_pending_invokes_in_loop(node_id, reason=reason)
         await self._interrupt_node_tts_streams(node_id)
+        if getattr(self, "jobs", None) is not None:
+            with contextlib.suppress(Exception):
+                self.jobs.mark_node_disconnected(node_id, reason=reason)
 
     def _mark_turn_cancelled_locked(self, node_id: str, turn_id: str) -> None:
         """在锁内登记尚未完成派发的已取消回合（有限容量 LRU 淘汰）。"""
@@ -1507,22 +2738,184 @@ class HubCore:
             self._cancelled_turns[key] = time.monotonic()
 
     def _is_turn_cancelled_any(self, node_id: str, bot_id: str, turn_id: str) -> bool:
+        cancelled_map = getattr(self, "_cancelled_turns", None)
         with self._lock:
-            in_cancelled = (node_id, turn_id) in self._cancelled_turns
+            in_cancelled = (
+                (node_id, turn_id) in cancelled_map
+                if isinstance(cancelled_map, Mapping)
+                else False
+            )
         return in_cancelled or self.state_machine.is_turn_cancelled(node_id, bot_id, turn_id)
+
+    def _clear_stale_listening_state(
+        self,
+        node_id: str,
+        bot_id: str,
+        turn_id: str,
+        *,
+        reason: str = "voice_alias_rerouted",
+    ) -> None:
+        """清理原默认 Bot 残留的 LISTENING 态，防止语音切流后旧上下文永驻监听态。"""
+        with contextlib.suppress(CoreError):
+            if self.state_machine.get_state(node_id, bot_id) == TerminalState.LISTENING:
+                self.state_machine.transition(
+                    node_id,
+                    bot_id,
+                    TerminalState.IDLE,
+                    reason=reason,
+                    turn_id=turn_id,
+                    allow_same=True,
+                )
+
+    def _list_active_dispatched_turns(
+        self,
+        node_id: str,
+        *,
+        exclude_turn_id: str,
+    ) -> list[tuple[str, str]]:
+        """返回指定节点除当前回合外，仍处于执行或待审批态的 (bot_id, turn_id) 列表。"""
+        active_states = {
+            TerminalState.THINKING,
+            TerminalState.RESPONDING,
+            TerminalState.WAITING_APPROVAL,
+        }
+        results: list[tuple[str, str]] = []
+        for bot_id in list(self.router.loaded_plugins.keys()):
+            ctx = self.state_machine.get_context(node_id, bot_id)
+            if (
+                ctx.active_turn_id
+                and ctx.active_turn_id != exclude_turn_id
+                and ctx.state in active_states
+            ):
+                results.append((bot_id, ctx.active_turn_id))
+        return results
+
+    async def _finish_local_turn_reply(
+        self,
+        *,
+        request: TurnRequest,
+        bot_id: str,
+        session_id: str,
+        task_prefix: str,
+        reason: str,
+        reply_text: str,
+        transcript_text: str | None,
+        extra_payload: Mapping[str, Any] | None = None,
+    ) -> TurnAck:
+        """在不派发远端适配器的前提下完成本地语音控制回复并复位终端状态机。"""
+        local_task_id = f"{task_prefix}-{uuid.uuid4().hex[:10]}"
+        await self.memory.aappend_message(
+            node_id=request.node_id,
+            bot_id=bot_id,
+            session_id=session_id,
+            turn_id=request.turn_id,
+            role="assistant",
+            content=reply_text,
+            modality="text",
+        )
+        with contextlib.suppress(CoreError):
+            if self.state_machine.get_state(request.node_id, bot_id) == TerminalState.LISTENING:
+                self.state_machine.mark_turn_dispatched(
+                    request.node_id,
+                    bot_id,
+                    request.turn_id,
+                    local_task_id,
+                )
+            self.state_machine.transition(
+                request.node_id,
+                bot_id,
+                TerminalState.RESPONDING,
+                reason=f"{reason}_reply",
+                turn_id=request.turn_id,
+                task_id=local_task_id,
+                allow_same=True,
+            )
+        await self.event_bus.apublish(
+            HubEvent(
+                event_type="text_delta",
+                node_id=request.node_id,
+                bot_id=bot_id,
+                session_id=session_id,
+                turn_id=request.turn_id,
+                task_id=local_task_id,
+                payload={"text": reply_text, "final": True},
+            )
+        )
+        if self.media.config.auto_tts_on_bot_reply and reply_text and self._has_real_tts_engine():
+            with contextlib.suppress(Exception):
+                await self._synthesize_and_publish_auto_tts(
+                    text=reply_text,
+                    node_id=request.node_id,
+                    bot_id=bot_id,
+                    session_id=session_id,
+                    turn_id=request.turn_id,
+                    task_id=local_task_id,
+                    final=True,
+                    source=reason,
+                )
+        with contextlib.suppress(CoreError):
+            self.state_machine.transition(
+                request.node_id,
+                bot_id,
+                TerminalState.IDLE,
+                reason=f"{reason}_done",
+                turn_id=request.turn_id,
+                task_id=local_task_id,
+                allow_same=True,
+            )
+        done_payload: dict[str, Any] = {"ok": True, "summary_text": reply_text}
+        if extra_payload:
+            done_payload.update(extra_payload)
+        await self.event_bus.apublish(
+            HubEvent(
+                event_type="task_done",
+                node_id=request.node_id,
+                bot_id=bot_id,
+                session_id=session_id,
+                turn_id=request.turn_id,
+                task_id=local_task_id,
+                payload=done_payload,
+            )
+        )
+        return TurnAck(
+            turn_id=request.turn_id,
+            node_id=request.node_id,
+            bot_id=bot_id,
+            session_id=session_id,
+            accepted=True,
+            task_id=local_task_id,
+            state=TerminalState.IDLE,
+            queue_status=None,
+            transcript_text=transcript_text,
+        )
 
     async def submit_turn(self, request: TurnRequest) -> TurnAck:
         """受理南向入站对话轮次（含上行 STT 转写、记忆保存、取消拦截与适配器派发）。"""
         self._require_online_device(request.node_id)
         explicit_or_alias_bot = request.bot_id
+        pre_rerouted_prev_bot: str | None = None
+        voice_route: VoiceRouteMatch | None = None
         if explicit_or_alias_bot is None and request.text:
-            matched_alias = self.router.match_voice_alias(request.text)
-            if matched_alias is not None:
-                explicit_or_alias_bot = matched_alias
+            voice_route = self.router.parse_voice_routing(request.text)
+            if voice_route is not None and voice_route.bot_id is not None:
+                default_bot_before = self.router.resolve_bot_for_turn(
+                    request.node_id,
+                    explicit_bot_id=None,
+                )
+                if voice_route.bot_id != default_bot_before:
+                    pre_rerouted_prev_bot = default_bot_before
+                explicit_or_alias_bot = voice_route.bot_id
         target_bot_id = self.router.resolve_bot_for_turn(
             request.node_id,
             explicit_bot_id=explicit_or_alias_bot,
         )
+        if pre_rerouted_prev_bot is not None and pre_rerouted_prev_bot != target_bot_id:
+            self._clear_stale_listening_state(
+                request.node_id,
+                pre_rerouted_prev_bot,
+                request.turn_id,
+                reason="voice_alias_rerouted",
+            )
         session_id = request.session_id or f"sess-{request.node_id}-{target_bot_id}"
 
         # 若该 turn_id 已被前置显式取消，直接拦截（不启动 listening、不跑 STT、不写记忆）
@@ -1575,6 +2968,20 @@ class HubCore:
             self._inflight_turn_bots[turn_key] = (target_bot_id, session_id)
 
         try:
+            tracer_st = getattr(self, "voice_tracer", None)
+            if tracer_st is not None:
+                tracer_st.start_trace(
+                    node_id=request.node_id,
+                    bot_id=target_bot_id,
+                    turn_id=request.turn_id,
+                    lang=self.get_node_lang(request.node_id, default=""),
+                )
+                tracer_st.mark_stage(
+                    request.turn_id,
+                    "capture_end",
+                    node_id=request.node_id,
+                    bot_id=target_bot_id,
+                )
             await self.event_bus.apublish(
                 HubEvent(
                     event_type="agent_status",
@@ -1599,10 +3006,12 @@ class HubCore:
             transcript_text: str | None = None
             if request.audio_bytes:
                 try:
+                    device_lang = self.get_node_lang(request.node_id, default=None)
                     stt_res = await self.media.transcribe(
                         request.audio_bytes,
                         mime_type=request.audio_mime_type,
                         codec_hint=request.audio_codec,
+                        language=device_lang,
                     )
                     transcript_text = sanitize_core_text(stt_res.text)
                     if transcript_text:
@@ -1624,14 +3033,33 @@ class HubCore:
                             queue_status=None,
                             transcript_text=transcript_text,
                         )
-                    # 若未显式指定 bot_id，在音频转写完成后按语音口语点名别名动态切流
+                    # 未显式指定 bot_id 时，转写完成后按结构化口语路由切流并核验设备授权
                     if request.bot_id is None and merged_text:
-                        alias_target = self.router.match_voice_alias(merged_text)
+                        voice_route = self.router.parse_voice_routing(merged_text)
+                        alias_target = voice_route.bot_id if voice_route is not None else None
                         if alias_target is not None and alias_target != target_bot_id:
+                            try:
+                                self.router.assert_bot_allowed_for_node(
+                                    request.node_id, alias_target
+                                )
+                            except CoreError as auth_exc:
+                                self.state_machine.fail_and_recover(
+                                    request.node_id,
+                                    target_bot_id,
+                                    error_message=auth_exc.message,
+                                    turn_id=request.turn_id,
+                                )
+                                raise
                             prev_bot_id = target_bot_id
                             target_bot_id = alias_target
                             session_id = (
                                 request.session_id or f"sess-{request.node_id}-{target_bot_id}"
+                            )
+                            self._clear_stale_listening_state(
+                                request.node_id,
+                                prev_bot_id,
+                                request.turn_id,
+                                reason="voice_alias_rerouted",
                             )
                             self.state_machine.begin_turn(
                                 request.node_id,
@@ -1641,21 +3069,22 @@ class HubCore:
                             )
                             with self._lock:
                                 self._inflight_turn_bots[turn_key] = (target_bot_id, session_id)
-                            await self.event_bus.apublish(
-                                HubEvent(
-                                    event_type="bot_switched",
-                                    node_id=request.node_id,
-                                    bot_id=target_bot_id,
-                                    session_id=session_id,
-                                    turn_id=request.turn_id,
-                                    payload={
-                                        "ok": True,
-                                        "active_bot_id": target_bot_id,
-                                        "previous_bot_id": prev_bot_id,
-                                        "reason": "voice_alias",
-                                    },
+                            if voice_route is not None and voice_route.mode == "single_turn":
+                                await self.event_bus.apublish(
+                                    HubEvent(
+                                        event_type="bot_switched",
+                                        node_id=request.node_id,
+                                        bot_id=target_bot_id,
+                                        session_id=session_id,
+                                        turn_id=request.turn_id,
+                                        payload={
+                                            "ok": True,
+                                            "active_bot_id": target_bot_id,
+                                            "previous_bot_id": prev_bot_id,
+                                            "reason": "voice_alias",
+                                        },
+                                    )
                                 )
-                            )
                     await self.event_bus.apublish(
                         HubEvent(
                             event_type="stt_result",
@@ -1671,6 +3100,14 @@ class HubCore:
                             },
                         )
                     )
+                    if tracer_st is not None:
+                        tracer_st.mark_stage(
+                            request.turn_id,
+                            "stt_done",
+                            node_id=request.node_id,
+                            bot_id=target_bot_id,
+                            engine_id=stt_res.engine_id,
+                        )
                 except MediaPipelineError as exc:
                     self.state_machine.fail_and_recover(
                         request.node_id,
@@ -1687,6 +3124,14 @@ class HubCore:
                         retryable=exc.retryable,
                         cause=exc,
                     ) from exc
+
+            if tracer_st is not None and not request.audio_bytes:
+                tracer_st.mark_stage(
+                    request.turn_id,
+                    "stt_done",
+                    node_id=request.node_id,
+                    bot_id=target_bot_id,
+                )
 
             # 若在 listening 期间已被短按取消，绝不写入会话记忆且严禁派发到适配器
             if self._is_turn_cancelled_any(request.node_id, target_bot_id, request.turn_id):
@@ -1714,13 +3159,368 @@ class HubCore:
                     modality=str(request.modality),
                 )
 
+            # 品牌中立语音持久切换、退回默认与 session_wake 空载唤醒处理（ADR-0007）
+            is_session_wake = False
+            if voice_route is not None and voice_route.mode == "switch_default":
+                default_bot = self.router.default_bot_id
+                if not default_bot or default_bot not in self.router.loaded_plugins:
+                    return await self._finish_local_turn_reply(
+                        request=request,
+                        bot_id=target_bot_id,
+                        session_id=session_id,
+                        task_prefix="vsw",
+                        reason="voice_switch_default",
+                        reply_text="当前尚未设置可用的默认智能体。",
+                        transcript_text=transcript_text,
+                    )
+                try:
+                    self.router.assert_bot_allowed_for_node(request.node_id, default_bot)
+                except CoreError as auth_exc:
+                    self.state_machine.fail_and_recover(
+                        request.node_id,
+                        target_bot_id,
+                        error_message=auth_exc.message,
+                        turn_id=request.turn_id,
+                    )
+                    raise
+                prev_active = self.router.get_active_bot(request.node_id)
+                if prev_active and prev_active != default_bot:
+                    self._clear_stale_listening_state(
+                        request.node_id,
+                        prev_active,
+                        request.turn_id,
+                        reason="voice_switch_default",
+                    )
+                    self.router.switch_bot(
+                        request.node_id,
+                        default_bot,
+                        reason="voice_switch_default",
+                    )
+                disp = self.router.get_bot_display_name(default_bot)
+                return await self._finish_local_turn_reply(
+                    request=request,
+                    bot_id=default_bot,
+                    session_id=request.session_id or f"sess-{request.node_id}-{default_bot}",
+                    task_prefix="vsw",
+                    reason="voice_switch_default",
+                    reply_text=f"已切回默认智能体{disp}。",
+                    transcript_text=transcript_text,
+                    extra_payload={
+                        "voice_switch": {
+                            "active_bot_id": default_bot,
+                            "previous_bot_id": prev_active,
+                            "reason": "voice_switch_default",
+                        }
+                    },
+                )
+
+            if voice_route is not None and voice_route.mode == "switch_active":
+                prev_active = self.router.get_active_bot(request.node_id)
+                if prev_active != target_bot_id:
+                    if prev_active:
+                        self._clear_stale_listening_state(
+                            request.node_id,
+                            prev_active,
+                            request.turn_id,
+                            reason="voice_switch",
+                        )
+                    self.router.switch_bot(
+                        request.node_id,
+                        target_bot_id,
+                        reason="voice_switch",
+                    )
+                if not voice_route.stripped_text:
+                    if voice_route.wake_requested and self.router.has_bot_capability(
+                        target_bot_id, "session_wake"
+                    ):
+                        is_session_wake = True
+                    else:
+                        disp = self.router.get_bot_display_name(target_bot_id)
+                        return await self._finish_local_turn_reply(
+                            request=request,
+                            bot_id=target_bot_id,
+                            session_id=session_id,
+                            task_prefix="vsw",
+                            reason="voice_switch",
+                            reply_text=f"已切换到{disp}。",
+                            transcript_text=transcript_text,
+                            extra_payload={
+                                "voice_switch": {
+                                    "active_bot_id": target_bot_id,
+                                    "previous_bot_id": prev_active,
+                                    "reason": "voice_switch",
+                                }
+                            },
+                        )
+
+            skip_generic_control = bool(
+                is_session_wake or (voice_route is not None and voice_route.mode == "stop_target")
+            )
+
+            # 第四阶段四句控制指令语音主路径精准拦截与执行（严守停声/撤单/停规则/删记忆四边界）
+            if (
+                merged_text
+                and not skip_generic_control
+                and getattr(self, "rules", None) is not None
+            ):
+                mems_for_intent = (
+                    [
+                        m.to_dict()
+                        for m in self.long_memory.list_memories(
+                            confirmed_only=False, include_expired=False
+                        )
+                    ]
+                    if getattr(self, "long_memory", None) is not None
+                    else []
+                )
+                ctrl_res = self.rules.classify_user_control_intent(
+                    merged_text,
+                    memories=mems_for_intent,
+                )
+                if ctrl_res.intent != ControlIntentKind.UNKNOWN and ctrl_res.confidence >= 0.9:
+                    ctrl_task_id = f"ctrl-{uuid.uuid4().hex[:10]}"
+                    ctrl_reply = ""
+                    ctrl_action_data: dict[str, Any] = {
+                        "intent": str(ctrl_res.intent),
+                        "requires_disambiguation": ctrl_res.requires_disambiguation,
+                    }
+                    if ctrl_res.intent == ControlIntentKind.STOP_PLAYOUT:
+                        new_gen = self.playout_clock.invalidate_node(
+                            request.node_id, stopped_by_user=True
+                        )
+                        interrupted_cnt = await self._interrupt_node_tts_streams(request.node_id)
+                        tier = self.buffer_advisor.get_tier(request.node_id)
+                        await self.push_audio_buffer_config(
+                            request.node_id,
+                            prebuf_ms=tier.prebuf_ms,
+                            rebuf_ms=tier.rebuf_ms,
+                            short_eos_immediate=tier.short_eos_immediate,
+                            reason="voice_stop_playout",
+                            generation=new_gen,
+                        )
+                        ctrl_action_data.update(
+                            {"generation": new_gen, "interrupted_streams": interrupted_cnt}
+                        )
+                        ctrl_reply = "已立即停止当前播报，原任务与长期规则均保留不变。"
+                    elif ctrl_res.intent == ControlIntentKind.CANCEL_JOB:
+                        active_jobs = [
+                            j
+                            for j in self.jobs.list_jobs(node_id=request.node_id, limit=10)
+                            if j.status
+                            not in {
+                                JobStatus.COMPLETED,
+                                JobStatus.FAILED,
+                                JobStatus.CANCELLED,
+                                JobStatus.EXPIRED,
+                            }
+                        ]
+                        if active_jobs:
+                            target_job = active_jobs[0]
+                            cancelled_ok = False
+                            if target_job.kind == "focus_timer":
+                                matched_focus = next(
+                                    (
+                                        fs
+                                        for fs in self.jobs.list_focus_sessions(
+                                            node_id=request.node_id, status="active"
+                                        )
+                                        if fs.job_id == target_job.job_id
+                                    ),
+                                    None,
+                                )
+                                if matched_focus is not None:
+                                    f_res, _, _ = await self.complete_focus_session(
+                                        matched_focus.session_id, cancelled=True
+                                    )
+                                    cancelled_ok = not f_res.already_finished
+                                else:
+                                    c_res = self.jobs.cancel_job(
+                                        target_job.job_id,
+                                        node_id=request.node_id,
+                                        reason="voice_cancel_job",
+                                    )
+                                    cancelled_ok = c_res.accepted
+                            else:
+                                c_res = self.jobs.cancel_job(
+                                    target_job.job_id,
+                                    node_id=request.node_id,
+                                    reason="voice_cancel_job",
+                                )
+                                cancelled_ok = c_res.accepted
+                            ctrl_action_data["cancelled_job_id"] = target_job.job_id
+                            ctrl_action_data["cancelled"] = cancelled_ok
+                            ctrl_reply = (
+                                f"已取消本次任务跟进（{target_job.purpose or target_job.job_id}），"
+                                "长期规则与长期偏好不受影响。"
+                            )
+                        else:
+                            ctrl_action_data["cancelled"] = False
+                            ctrl_reply = "当前没有正在跟进的单次任务需要取消。"
+                    elif ctrl_res.intent == ControlIntentKind.PAUSE_RULE:
+                        if (
+                            not ctrl_res.requires_disambiguation
+                            and len(ctrl_res.candidate_rule_ids) == 1
+                        ):
+                            paused_rule = self.rules.pause_rule(ctrl_res.candidate_rule_ids[0])
+                            ctrl_action_data["paused_rule_id"] = paused_rule.rule_id
+                            ctrl_reply = (
+                                f"已暂停长期规则「{paused_rule.name}」，"
+                                "已记录的任务事实与长期偏好均保留。"
+                            )
+                        elif len(ctrl_res.candidate_rule_ids) > 1:
+                            names = "、".join(
+                                str(item.get("name") or item.get("rule_id"))
+                                for item in ctrl_res.candidate_rules[:5]
+                            )
+                            ctrl_action_data["candidate_rule_ids"] = list(
+                                ctrl_res.candidate_rule_ids
+                            )
+                            ctrl_reply = f"匹配到多条生效规则（{names}），请指明要暂停哪一条。"
+                        else:
+                            ctrl_reply = "当前没有正在生效的自动化规则需要暂停。"
+                    elif ctrl_res.intent == ControlIntentKind.FORGET_MEMORY:
+                        if (
+                            not ctrl_res.requires_disambiguation
+                            and len(ctrl_res.candidate_memory_ids) == 1
+                        ):
+                            del_receipt = self.long_memory.delete_memory(
+                                ctrl_res.candidate_memory_ids[0]
+                            )
+                            ctrl_action_data["deleted_memory_id"] = del_receipt.memory_id
+                            ctrl_action_data["paused_rule_ids"] = list(
+                                del_receipt.paused_rule_ids
+                            )
+                            paused_note = (
+                                f"，并自动暂停了 {len(del_receipt.paused_rule_ids)} 条依赖规则"
+                                if del_receipt.paused_rule_ids
+                                else ""
+                            )
+                            ctrl_reply = f"已彻底清除对应长期偏好{paused_note}。"
+                        elif len(ctrl_res.candidate_memory_ids) > 1:
+                            ctrl_action_data["candidate_memory_ids"] = list(
+                                ctrl_res.candidate_memory_ids
+                            )
+                            ctrl_reply = "匹配到多条长期偏好，请指明要删除哪一条偏好。"
+                        else:
+                            ctrl_reply = "当前没有匹配的长期偏好记录需要删除。"
+
+                    await self.memory.aappend_message(
+                        node_id=request.node_id,
+                        bot_id=target_bot_id,
+                        session_id=session_id,
+                        turn_id=request.turn_id,
+                        role="assistant",
+                        content=ctrl_reply,
+                        modality="text",
+                    )
+                    self.state_machine.mark_turn_dispatched(
+                        request.node_id,
+                        target_bot_id,
+                        request.turn_id,
+                        f"control:{ctrl_task_id}",
+                    )
+                    await self.event_bus.apublish(
+                        HubEvent(
+                            event_type="text_delta",
+                            node_id=request.node_id,
+                            bot_id=target_bot_id,
+                            session_id=session_id,
+                            turn_id=request.turn_id,
+                            task_id=ctrl_task_id,
+                            payload={
+                                "text": ctrl_reply,
+                                "final": True,
+                                "suppress_auto_tts": ctrl_res.intent
+                                == ControlIntentKind.STOP_PLAYOUT,
+                            },
+                        )
+                    )
+                    with contextlib.suppress(CoreError):
+                        self.state_machine.transition(
+                            request.node_id,
+                            target_bot_id,
+                            TerminalState.IDLE,
+                            reason=f"control_intent:{ctrl_res.intent}",
+                            turn_id=request.turn_id,
+                            task_id=ctrl_task_id,
+                            allow_same=True,
+                        )
+                    await self.event_bus.apublish(
+                        HubEvent(
+                            event_type="task_done",
+                            node_id=request.node_id,
+                            bot_id=target_bot_id,
+                            session_id=session_id,
+                            turn_id=request.turn_id,
+                            task_id=ctrl_task_id,
+                            payload={
+                                "ok": True,
+                                "control_intent": ctrl_action_data,
+                                "summary_text": ctrl_reply,
+                            },
+                        )
+                    )
+                    return TurnAck(
+                        turn_id=request.turn_id,
+                        node_id=request.node_id,
+                        bot_id=target_bot_id,
+                        session_id=session_id,
+                        accepted=True,
+                        task_id=ctrl_task_id,
+                        state=TerminalState.IDLE,
+                        queue_status=None,
+                        transcript_text=transcript_text,
+                    )
+
+            # 显式在途回合取消（不改变第四阶段四句控制指令边界，仅取消明确指代的活跃适配器操作）
+            if (
+                merged_text
+                and not skip_generic_control
+                and voice_route is None
+                and _EXPLICIT_CANCEL_ACTIVE_TURN_RE.match(merged_text.strip())
+            ):
+                active_turns = self._list_active_dispatched_turns(
+                    request.node_id,
+                    exclude_turn_id=request.turn_id,
+                )
+                if active_turns:
+                    cancelled_ids: list[str] = []
+                    for prev_bid, prev_tid in active_turns:
+                        await self.cancel_turn(
+                            request.node_id,
+                            prev_tid,
+                            bot_id=prev_bid,
+                            reason="voice_cancel_turn",
+                        )
+                        cancelled_ids.append(prev_tid)
+                    return await self._finish_local_turn_reply(
+                        request=request,
+                        bot_id=target_bot_id,
+                        session_id=session_id,
+                        task_prefix="vcan",
+                        reason="voice_cancel_turn",
+                        reply_text="已请求停止当前执行。",
+                        transcript_text=transcript_text,
+                        extra_payload={"cancelled_turns": cancelled_ids},
+                    )
+                return await self._finish_local_turn_reply(
+                    request=request,
+                    bot_id=target_bot_id,
+                    session_id=session_id,
+                    task_prefix="vcan",
+                    reason="voice_cancel_turn",
+                    reply_text="当前没有正在执行的操作。",
+                    transcript_text=transcript_text,
+                    extra_payload={"cancelled_turns": []},
+                )
+
             # 本地秒级语音/文本全身衣橱变装闭环（已有套装立即无线变身，未知新造型后台 AI 现做）
             wd_intent = (
                 parse_wardrobe_voice_intent(
                     merged_text,
                     known_outfits=self.wardrobe_store.list_outfits(),
                 )
-                if merged_text
+                if merged_text and not skip_generic_control
                 else None
             )
             if wd_intent is not None:
@@ -1875,9 +3675,33 @@ class HubCore:
 
             audio_ref = request.audio_ref
             media_items: list[MediaItem] | None = list(request.items) if request.items else None
-            effective_text = merged_text if merged_text else None
+            if is_session_wake:
+                effective_text: str | None = None
+            elif voice_route is not None and voice_route.mode == "stop_target":
+                effective_text = (
+                    voice_route.stripped_text or voice_route.matched_prefix or "停止"
+                )
+            elif (
+                voice_route is not None
+                and voice_route.mode == "switch_active"
+                and voice_route.stripped_text
+            ):
+                effective_text = voice_route.stripped_text
+            elif (
+                voice_route is not None
+                and voice_route.mode == "single_turn"
+                and voice_route.stripped_text
+                and (
+                    self.router.has_bot_capability(target_bot_id, "strip_voice_prefix")
+                    or self.router.has_bot_capability(target_bot_id, "session_wake")
+                )
+            ):
+                effective_text = voice_route.stripped_text
+            else:
+                effective_text = merged_text if merged_text else None
             if (
                 request.modality == TurnModality.VOICE
+                and not is_session_wake
                 and effective_text is None
                 and audio_ref is None
             ):
@@ -1886,6 +3710,32 @@ class HubCore:
                         (m for m in media_items if m.kind == MediaKind.AUDIO),
                         None,
                     )
+
+            # 第四阶段跨智能体最小授权长期记忆摘要注入（严禁附带历史原始对话）
+            resolved_intent_summary = request.user_intent_summary
+            if is_session_wake:
+                resolved_intent_summary = (
+                    f"session_wake\n{resolved_intent_summary}"
+                    if resolved_intent_summary
+                    else "session_wake"
+                )
+            if getattr(self, "long_memory", None) is not None:
+                with contextlib.suppress(Exception):
+                    handoff_summary = self.long_memory.build_authorized_handoff_summary(
+                        bot_id=target_bot_id,
+                        node_id=request.node_id,
+                    )
+                    if (
+                        handoff_summary.items
+                        and handoff_summary.summary_text
+                        and not handoff_summary.blocked_by_device_grant
+                    ):
+                        mem_prefix = f"[已授权长期偏好摘要] {handoff_summary.summary_text}"
+                        resolved_intent_summary = (
+                            f"{resolved_intent_summary}\n{mem_prefix}"
+                            if resolved_intent_summary
+                            else mem_prefix
+                        )
 
             turn_ctx = TurnContext(
                 turn_id=request.turn_id,
@@ -1897,7 +3747,7 @@ class HubCore:
                 audio_ref=audio_ref,
                 media_items=media_items,
                 origin_widget=request.origin_widget,
-                user_intent_summary=request.user_intent_summary,
+                user_intent_summary=resolved_intent_summary,
             )
 
             # 在即将派发适配器前推进状态机为 thinking 并推进 OFFLINE_QUEUED -> DISPATCHED
@@ -2081,8 +3931,8 @@ class HubCore:
         with self._lock:
             task_tuple = self._turn_to_task.get((node_id, turn_id))
             inflight_tuple = self._inflight_turn_bots.get((node_id, turn_id))
-            if task_tuple is None:
-                self._mark_turn_cancelled_locked(node_id, turn_id)
+            # 无论是否已派发，均登记取消标记，确保后续合成返回与迟到完成事件统一拦截
+            self._mark_turn_cancelled_locked(node_id, turn_id)
 
         target_bot_id = (
             bot_id
@@ -2091,6 +3941,28 @@ class HubCore:
             or self.router.get_active_bot(node_id)
         )
         if not target_bot_id:
+            # 用户按停无回合流（如系统提醒或 mcp_speak）时，若节点尚无激活 Bot 则安全停流不弹误报错
+            has_playout = (
+                getattr(self, "playout_clock", None) is not None
+                and (
+                    self.playout_clock.get_message_snapshot(turn_id) is not None
+                    or self.playout_clock.get_node_snapshot(node_id) is not None
+                )
+            )
+            if reason in {"user_interrupt", "user_stopped_playout"} and has_playout:
+                self.playout_clock.invalidate_node(node_id, stopped_by_user=True)
+                interrupted = await self._interrupt_node_tts_streams(node_id)
+                return TurnCancelResult(
+                    turn_id=turn_id,
+                    node_id=node_id,
+                    bot_id="system",
+                    cancelled=True,
+                    dispatched=False,
+                    final_state=TerminalState.IDLE,
+                    task_id=None,
+                    interrupted_streams=interrupted,
+                    reason=reason,
+                )
             raise CoreError(
                 CoreErrorCode.BOT_NOT_FOUND,
                 f"节点 {node_id} 无匹配激活 Bot",
@@ -2110,6 +3982,20 @@ class HubCore:
             turn_id,
             reason=reason,
         )
+        tracer_cancel = getattr(self, "voice_tracer", None)
+        if tracer_cancel is not None:
+            tracer_cancel.mark_stage(
+                turn_id,
+                "interrupt_requested",
+                node_id=node_id,
+                bot_id=target_bot_id,
+                reason=reason,
+            )
+        if getattr(self, "playout_clock", None) is not None:
+            self.playout_clock.invalidate_node(
+                node_id,
+                stopped_by_user=(reason in {"user_interrupt", "user_stopped_playout"}),
+            )
         interrupted = await self._interrupt_turn_tts_streams(
             node_id,
             effective_session,
@@ -2570,6 +4456,7 @@ class HubCore:
             session_id=session_id,
             bot_id=bot_id,
             event_types=event_types,
+            is_device_channel=bool(node_id),
         )
 
     async def submit_device_result(
@@ -2763,12 +4650,17 @@ class HubCore:
         clean = (text or "").strip()
         if not clean:
             return
+        if turn_id and self._is_turn_cancelled_any(node_id, bot_id, turn_id):
+            return
         try:
             synthesized = await self.media.synthesize(
                 clean,
                 output_format="wav",
                 sample_rate_hz=16000,
             )
+            # 合成耗时返回后再次复查取消状态，严禁旧回合音频复播
+            if turn_id and self._is_turn_cancelled_any(node_id, bot_id, turn_id):
+                return
             msg_id = f"tts-{uuid.uuid4().hex[:12]}"
             await self.media.tts_store.put_bytes(
                 msg_id,
@@ -2781,6 +4673,15 @@ class HubCore:
                 node_id=node_id,
             )
             self._track_tts_stream(node_id, msg_id, session_id, turn_id)
+            tracer_auto = getattr(self, "voice_tracer", None)
+            if tracer_auto is not None and turn_id:
+                tracer_auto.mark_stage(
+                    turn_id,
+                    "tts_ready",
+                    node_id=node_id,
+                    bot_id=bot_id,
+                    message_id=msg_id,
+                )
             cue = resolve_speech_cue(clean)
             await self.event_bus.apublish(
                 HubEvent(
@@ -2847,10 +4748,37 @@ class HubCore:
             )
         )
         assert target_node is not None
+        if getattr(self, "identity", None) is not None:
+            dev_grant = self.identity.get_device_grant(target_node)
+            if dev_grant is not None and not dev_grant.can_speak:
+                raise CoreError(
+                    CoreErrorCode.POLICY_DENIED,
+                    f"设备 {target_node} 已被伙伴设备授权禁止语音播报",
+                    node_id=target_node,
+                    bot_id=bot_id,
+                )
         applied_vol = int(decision.applied_params.get("applied_volume_pct", volume_pct))
         effective_bot = bot_id or self.router.get_active_bot(target_node) or "system"
         message_id = f"tts-{uuid.uuid4().hex[:12]}"
         speak_session_id = f"mcp-speak-{target_node}"
+
+        tracer_spk = getattr(self, "voice_tracer", None)
+        if tracer_spk is not None:
+            tracer_spk.start_trace(
+                node_id=target_node,
+                bot_id=effective_bot,
+                turn_id=message_id,
+                lang=self.get_node_lang(target_node, default=""),
+            )
+            tracer_spk.mark_stage(
+                message_id, "capture_end", node_id=target_node, bot_id=effective_bot
+            )
+            tracer_spk.mark_stage(
+                message_id, "stt_done", node_id=target_node, bot_id=effective_bot
+            )
+            tracer_spk.mark_stage(
+                message_id, "first_token", node_id=target_node, bot_id=effective_bot
+            )
 
         # 真实 TTS 引擎直出 16kHz 单声道 WAV 供硬件无损直放；离线桩维持 MP3 兼容旧测试契约
         use_real_tts = self._has_real_tts_engine()
@@ -2862,6 +4790,14 @@ class HubCore:
             output_format=target_fmt,
             sample_rate_hz=target_sr,
         )
+        if tracer_spk is not None:
+            tracer_spk.mark_stage(
+                message_id,
+                "tts_ready",
+                node_id=target_node,
+                bot_id=effective_bot,
+                engine_id=synthesized.engine_id,
+            )
         self._track_tts_stream(target_node, message_id, speak_session_id, None)
         await self.media.tts_store.put_bytes(
             message_id,
@@ -2885,26 +4821,117 @@ class HubCore:
             except CoreError:
                 pass
 
-        await self.event_bus.apublish(
-            HubEvent(
-                event_type="tts_audio",
-                node_id=target_node,
-                bot_id=effective_bot,
-                payload={
-                    "mime_type": synthesized.mime_type,
-                    "chunk_b64": base64.b64encode(synthesized.audio_bytes).decode("ascii"),
-                    "final": True,
-                    "message_id": message_id,
-                    "text": text,
-                    "applied_volume_pct": applied_vol,
-                    "urgency": urgency,
-                    "source": "mcp_speak",
-                    "engine_id": synthesized.engine_id,
-                    "avatar_cue": cue,
-                },
+        tts_event = HubEvent(
+            event_type="tts_audio",
+            node_id=target_node,
+            bot_id=effective_bot,
+            payload={
+                "mime_type": synthesized.mime_type,
+                "chunk_b64": base64.b64encode(synthesized.audio_bytes).decode("ascii"),
+                "final": True,
+                "message_id": message_id,
+                "text": text,
+                "applied_volume_pct": applied_vol,
+                "urgency": urgency,
+                "source": "mcp_speak",
+                "engine_id": synthesized.engine_id,
+                "avatar_cue": cue,
+            },
+        )
+        if callable(getattr(self.event_bus, "apublish_with_report", None)):
+            pub_report = await self.event_bus.apublish_with_report(tts_event)
+            for evicted_ev in pub_report.evicted_events:
+                evicted_mid = str((evicted_ev.payload or {}).get("message_id") or "").strip()
+                if evicted_mid and getattr(self, "delivery_tracker", None) is not None:
+                    self.delivery_tracker.mark_evicted(
+                        evicted_mid,
+                        reason="tts_queue_overflow_evicted",
+                    )
+            has_receiver = pub_report.matched_node_subscribers > 0
+            node_dropped_new = getattr(
+                pub_report, "dropped_node_new_count", pub_report.dropped_new_count
+            )
+            had_overflow = pub_report.overflow_node_deliveries > 0 or node_dropped_new > 0
+            delivered_ok = (
+                has_receiver and pub_report.clean_node_deliveries > 0 and not had_overflow
+            )
+            active_consumer_present = pub_report.active_node_consumers > 0
+            if not has_receiver:
+                delivery_stage = DeliveryStage.NO_RECEIVER
+                detail_msg = "no_active_node_subscriber"
+            elif node_dropped_new > 0:
+                delivery_stage = DeliveryStage.DROPPED
+                detail_msg = "subscriber_queue_dropped_newest"
+            elif pub_report.overflow_node_deliveries > 0:
+                delivery_stage = DeliveryStage.OVERFLOWED
+                detail_msg = "subscriber_queue_overflow_evicted_oldest"
+            else:
+                delivery_stage = DeliveryStage.QUEUED
+                detail_msg = "queued_for_device_gateway"
+            if getattr(self, "delivery_tracker", None) is not None:
+                self.delivery_tracker.record(
+                    message_id=message_id,
+                    node_id=target_node,
+                    bot_id=effective_bot,
+                    kind="speak",
+                    stage=delivery_stage,
+                    matched_subscribers=pub_report.matched_node_subscribers,
+                    overflow_count=pub_report.overflow_node_deliveries + node_dropped_new,
+                    detail=detail_msg,
+                )
+        else:
+            await self.event_bus.apublish(tts_event)
+            delivered_ok = True
+            active_consumer_present = True
+            delivery_stage = DeliveryStage.QUEUED
+
+        # 修复状态机双重矛盾：
+        # 1. 无接收端或队列溢出丢弃（not delivered_ok）：立即从 SPEAKING 回滚至 IDLE，严禁永久卡死；
+        # 2. 有接收端干净入队且终端声明支持真实硬件播放完成回执（audio_played_ack=true）：
+        #    保持 SPEAKING 状态，等待硬件上报 audio.played 或停声后，
+        #    再由 confirm_delivery_receipt 推回 IDLE；
+        # 3. 仅对不具备播放完成回执能力的旧式无回执终端在入队后兼容回落 IDLE。
+        target_dev = self.registry.get_device(target_node)
+        dev_caps_extra = (
+            getattr(getattr(target_dev, "capabilities", None), "extra", None)
+            if target_dev is not None
+            else None
+        )
+        expects_hw_played_ack = bool(
+            isinstance(dev_caps_extra, Mapping)
+            and (
+                dev_caps_extra.get("audio_played_ack") is True
+                or dev_caps_extra.get("playout_receipt") is True
             )
         )
-        if self.state_machine.get_state(target_node, effective_bot) == TerminalState.SPEAKING:
+        cur_sm_state = self.state_machine.get_state(target_node, effective_bot)
+        if not delivered_ok:
+            if cur_sm_state == TerminalState.SPEAKING:
+                with contextlib.suppress(CoreError):
+                    self.state_machine.transition(
+                        target_node,
+                        effective_bot,
+                        TerminalState.IDLE,
+                        reason="mcp_speak_not_delivered",
+                        allow_same=True,
+                    )
+                await self.event_bus.apublish(
+                    HubEvent(
+                        event_type="agent_status",
+                        node_id=target_node,
+                        bot_id=effective_bot,
+                        payload={
+                            "state": TerminalState.IDLE.value,
+                            "detail": "mcp_speak_not_delivered",
+                            "message_id": message_id,
+                        },
+                    )
+                )
+        elif (
+            active_consumer_present
+            and not expects_hw_played_ack
+            and cur_sm_state == TerminalState.SPEAKING
+        ):
             try:
                 self.state_machine.transition(
                     target_node,
@@ -2927,7 +4954,8 @@ class HubCore:
                 )
             )
         return {
-            "delivered": True,
+            "delivered": delivered_ok,
+            "delivery_status": str(delivery_stage),
             "node_id": target_node,
             "message_id": message_id,
             "applied_volume_pct": applied_vol,
@@ -2991,11 +5019,98 @@ class HubCore:
                 self._interactive_cards.popitem(last=False)
 
     async def _on_internal_ui_state_event(self, event: HubEvent) -> None:
-        """消费南向网关回投的 ui_state 内部事件，将按钮交互转为带 origin_widget 的回合。"""
+        """消费南向网关回投的 ui_state 内部事件：处理主动通知回执/圆屏已阅确认及按钮卡片交互。"""
         payload = event.payload or {}
+        widget_id = str(payload.get("widget_id") or "").strip()
         card_id = str(payload.get("card_id") or "").strip()
         ui_state = str(payload.get("state") or "").strip().lower()
         node_id = str(event.node_id or payload.get("node_id") or "").strip()
+
+        # P1-3：处理固件上报的 proactive.notice 到达、静默展示与用户已阅确认回执，
+        # 闭环回写 jobs.notify_fact 与 user_ack
+        if widget_id == "proactive.notice" and node_id and getattr(self, "jobs", None) is not None:
+            job_id = str(payload.get("job_id") or "").strip()
+            cmd_id = str(payload.get("command_id") or "").strip()
+            raw_gen = payload.get("generation")
+            gen_val = (
+                int(raw_gen)
+                if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) and raw_gen >= 0
+                else None
+            )
+            selected_action_id = str(payload.get("selected_action_id") or "").strip().lower()
+            is_user_ack = (
+                ui_state == "acknowledged"
+                or ui_state == "dismissed"
+                or (
+                    ui_state == "interacted"
+                    and selected_action_id in {"proactive_ack", "ack", "mark_read", "acknowledged"}
+                )
+            )
+            if is_user_ack:
+                if job_id:
+                    ack_text = str(payload.get("ack_text") or "圆屏已阅")[:128]
+                    with contextlib.suppress(Exception):
+                        self.jobs.record_user_ack(
+                            job_id,
+                            ack_text=ack_text,
+                            ack_node_id=node_id,
+                        )
+                return
+            if job_id and cmd_id:
+                with contextlib.suppress(Exception):
+                    job = self.jobs.get_job(job_id)
+                    cmd = self.jobs.get_command(cmd_id)
+                    if job is not None and cmd is not None:
+                        eff_gen = (
+                            gen_val
+                            if (gen_val is not None and gen_val > 0)
+                            else cmd.generation
+                        )
+                        seq = cmd.last_receipt_seq + 1
+                        if job.status == JobStatus.ACCEPTED and cmd.status == OutboxStatus.PENDING:
+                            self.jobs.mark_command_dispatched(cmd_id)
+                            job = self.jobs.get_job(job_id) or job
+                        if job.status == JobStatus.DISPATCHED:
+                            self.jobs.apply_receipt(
+                                job_id=job_id,
+                                command_id=cmd_id,
+                                node_id=node_id,
+                                generation=eff_gen,
+                                receipt_seq=seq,
+                                kind=ReceiptKind.RECEIVED,
+                                detail=f"proactive_ui_{ui_state or 'received'}",
+                            )
+                            seq += 1
+                            job = self.jobs.get_job(job_id) or job
+                        if job.status == JobStatus.DEVICE_RECEIVED:
+                            self.jobs.apply_receipt(
+                                job_id=job_id,
+                                command_id=cmd_id,
+                                node_id=node_id,
+                                generation=eff_gen,
+                                receipt_seq=seq,
+                                kind=ReceiptKind.STARTED,
+                                detail=f"proactive_ui_{ui_state or 'shown'}",
+                            )
+                            seq += 1
+                            job = self.jobs.get_job(job_id) or job
+                        is_silent_only = bool(
+                            payload.get("silent_only", False)
+                            or job.notify_fact.silent_only
+                            or ui_state == "silent_badge"
+                        )
+                        if job.status == JobStatus.RUNNING and is_silent_only:
+                            self.jobs.apply_receipt(
+                                job_id=job_id,
+                                command_id=cmd_id,
+                                node_id=node_id,
+                                generation=eff_gen,
+                                receipt_seq=seq,
+                                kind=ReceiptKind.COMPLETED,
+                                detail=f"proactive_ui_{ui_state or 'shown'}",
+                            )
+            return
+
         if not card_id or not node_id:
             return
         if ui_state in {"dismissed", "expired"}:
@@ -3138,6 +5253,15 @@ class HubCore:
             )
         )
         assert target_node is not None
+        if getattr(self, "identity", None) is not None:
+            dev_grant = self.identity.get_device_grant(target_node)
+            if dev_grant is not None and not dev_grant.can_display:
+                raise CoreError(
+                    CoreErrorCode.POLICY_DENIED,
+                    f"设备 {target_node} 已被伙伴设备授权禁止屏幕展示卡片",
+                    node_id=target_node,
+                    bot_id=bot_id,
+                )
         card_id = f"card-{uuid.uuid4().hex[:12]}"
         effective_bot = bot_id or self.router.get_active_bot(target_node) or "system"
         bounded_ttl = (
@@ -3284,6 +5408,15 @@ class HubCore:
             )
         )
         assert target_node is not None
+        if getattr(self, "identity", None) is not None:
+            dev_grant = self.identity.get_device_grant(target_node)
+            if dev_grant is not None and not dev_grant.can_approve:
+                raise CoreError(
+                    CoreErrorCode.POLICY_DENIED,
+                    f"设备 {target_node} 已被伙伴设备授权禁止物理审批确认",
+                    node_id=target_node,
+                    bot_id=bot_id,
+                )
         effective_bot = bot_id or self.router.get_active_bot(target_node) or "system"
         rec = self.registry.get_device(target_node)
         if rec is None or not rec.online or rec.unregistered:
@@ -3418,6 +5551,15 @@ class HubCore:
             )
         )
         assert target_node is not None
+        if getattr(self, "identity", None) is not None:
+            dev_grant = self.identity.get_device_grant(target_node)
+            if dev_grant is not None and not dev_grant.can_approve:
+                raise CoreError(
+                    CoreErrorCode.POLICY_DENIED,
+                    f"设备 {target_node} 已被伙伴设备授权禁止物理审批确认",
+                    node_id=target_node,
+                    bot_id=bot_id,
+                )
         effective_bot = bot_id or self.router.get_active_bot(target_node) or "system"
         rec = self.registry.get_device(target_node)
         supported = rec.supported_commands if rec is not None else frozenset()
@@ -3552,6 +5694,22 @@ class HubCore:
                     urgency="critical",
                     user_request=t("device.clock.hosted_reason", lang=dev_lang),
                 )
+        if getattr(self, "rules", None) is not None:
+            with contextlib.suppress(Exception):
+                timer_matches = self.rules.evaluate_event(
+                    "timer_finished",
+                    f"clock:{alarm_id}",
+                    {
+                        "timer_id": alarm_id,
+                        "label": label or title,
+                        "timer_name": label or title,
+                        "alarm_id": alarm_id,
+                        "kind": kind,
+                        "status": "finished",
+                    },
+                )
+                if timer_matches:
+                    await self.execute_rule_matches(timer_matches, fallback_node_id=node_id)
 
     async def mcp_clock_control(
         self,
@@ -3625,6 +5783,15 @@ class HubCore:
             )
         )
         assert target_node is not None
+        if getattr(self, "identity", None) is not None:
+            dev_grant = self.identity.get_device_grant(target_node)
+            if dev_grant is not None and not dev_grant.can_approve:
+                raise CoreError(
+                    CoreErrorCode.POLICY_DENIED,
+                    f"设备 {target_node} 已被伙伴设备授权禁止物理审批确认",
+                    node_id=target_node,
+                    bot_id=bot_id,
+                )
         effective_bot = bot_id or self.router.get_active_bot(target_node) or "system"
         rec = self.registry.get_device(target_node)
         supported = rec.supported_commands if rec is not None else frozenset()
@@ -3785,6 +5952,15 @@ class HubCore:
             )
         )
         assert target_node is not None
+        if getattr(self, "identity", None) is not None:
+            dev_grant = self.identity.get_device_grant(target_node)
+            if dev_grant is not None and not dev_grant.can_approve:
+                raise CoreError(
+                    CoreErrorCode.POLICY_DENIED,
+                    f"设备 {target_node} 已被伙伴设备授权禁止物理审批确认",
+                    node_id=target_node,
+                    bot_id=bot_id,
+                )
         effective_bot = bot_id or self.router.get_active_bot(target_node) or "system"
         assert self.approval_gate is not None
 
@@ -3942,6 +6118,15 @@ class HubCore:
             )
         )
         assert target_node is not None
+        if getattr(self, "identity", None) is not None:
+            dev_grant = self.identity.get_device_grant(target_node)
+            if dev_grant is not None and not dev_grant.can_approve:
+                raise CoreError(
+                    CoreErrorCode.POLICY_DENIED,
+                    f"设备 {target_node} 已被伙伴设备授权禁止物理审批确认",
+                    node_id=target_node,
+                    bot_id=bot_id,
+                )
         effective_bot = bot_id or self.router.get_active_bot(target_node) or "system"
         if getattr(self.config, "require_approval_for_camera", False):
             approval_res = await self.mcp_ask_approval(
@@ -4769,6 +6954,15 @@ class HubCore:
             )
         )
         assert target_node is not None
+        if getattr(self, "identity", None) is not None:
+            dev_grant = self.identity.get_device_grant(target_node)
+            if dev_grant is not None and not dev_grant.can_approve:
+                raise CoreError(
+                    CoreErrorCode.POLICY_DENIED,
+                    f"设备 {target_node} 已被伙伴设备授权禁止物理审批确认",
+                    node_id=target_node,
+                    bot_id=bot_id,
+                )
         effective_bot = bot_id or self.router.get_active_bot(target_node) or "system"
         audit_hash = decision.audit_entry_hash or ("0" * 64)
 

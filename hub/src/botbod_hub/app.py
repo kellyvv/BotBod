@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Query, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -528,6 +528,7 @@ def preload_extra_plugin_dirs(
             hub_version=__version__,
             fallback_adapters_dir=extra_dir,
             media_resolver=getattr(core.router, "media_resolver", None),
+            edge_bridge=getattr(core, "edge_bridge", None),
         )
         res = sub_loader.discover_and_load(enabled_bots=explicit_enabled)
         for bot_id, rec in res.loaded.items():
@@ -972,6 +973,131 @@ def create_app(
     @fastapi_app.post("/adapters/{bot_id}/events")
     async def post_adapter_events(bot_id: str, request: Request) -> JSONResponse:
         return await _handle_adapter_callback(bot_id, request)
+
+    @fastapi_app.websocket("/ws/edge/v1/{bot_id}")
+    async def ws_edge_bridge(bot_id: str, websocket: WebSocket) -> None:
+        """品牌中立通用北向边缘反向加密长连入口（Authorization: Bearer 高熵令牌鉴权）。"""
+        await resolved_core.edge_bridge.handle_websocket(bot_id, websocket)
+
+    @fastapi_app.post("/webhooks/build-events")
+    async def post_build_events_webhook(request: Request) -> JSONResponse:
+        """独立验签的外部构建系统 Webhook 接收端（免控制台 Cookie，强制 HMAC-SHA256 验签）。"""
+        from botbod_hub.core.jobs import verify_webhook_signature
+
+        raw_body = await request.body()
+        sig = (
+            request.headers.get("X-BotBod-Signature")
+            or request.headers.get("X-Hub-Signature-256")
+            or ""
+        ).strip()
+        extra_sec = (
+            resolved_cfg.extra_sections
+            if isinstance(resolved_cfg.extra_sections, Mapping)
+            else {}
+        )
+        webhook_secret = (
+            os.environ.get("BOTBOD_BUILD_WEBHOOK_SECRET", "").strip()
+            or str(extra_sec.get("build_webhook_secret") or "").strip()
+            or str(resolved_cfg.provisioning_hmac_secret or "").strip()
+        )
+        if (
+            not webhook_secret
+            or not sig
+            or not verify_webhook_signature(raw_body, sig, webhook_secret)
+        ):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "ok": False,
+                    "code": "WEBHOOK_SIGNATURE_INVALID",
+                    "detail": "外部构建回调签名缺失或校验失败，拒绝接收",
+                },
+            )
+        try:
+            data = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "code": "INVALID_PAYLOAD",
+                    "detail": "外部构建回调正文必须为合法 UTF-8 JSON 对象",
+                },
+            )
+        if not isinstance(data, Mapping):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "code": "INVALID_PAYLOAD",
+                    "detail": "外部构建回调正文必须为 JSON 对象",
+                },
+            )
+        source_event_id = str(
+            data.get("source_event_id") or request.headers.get("X-GitHub-Delivery") or ""
+        ).strip()
+        project = str(data.get("project") or "").strip()
+        build_number = str(data.get("build_number") or "").strip()
+        outcome = str(data.get("outcome") or "").strip().lower()
+        if not source_event_id or not project or not build_number or not outcome:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "code": "INVALID_PAYLOAD",
+                    "detail": "缺少必填字段：source_event_id / project / build_number / outcome",
+                },
+            )
+        if outcome not in {"passed", "succeeded", "success", "failed", "error", "cancelled"}:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "code": "INVALID_PAYLOAD",
+                    "detail": f"不支持的构建结果状态: {outcome}",
+                },
+            )
+        raw_hour = data.get("local_hour")
+        local_hour = (
+            int(raw_hour)
+            if isinstance(raw_hour, int) and not isinstance(raw_hour, bool) and 0 <= raw_hour <= 23
+            else None
+        )
+        try:
+            result = await resolved_core.ingest_build_event_and_notify(
+                source=str(data.get("source") or "external_webhook")[:64],
+                source_event_id=source_event_id[:128],
+                project=project[:128],
+                build_number=build_number[:64],
+                outcome=outcome,
+                error_reason=(
+                    str(data.get("error_reason"))[:512] if data.get("error_reason") else None
+                ),
+                raw_ref=str(data.get("raw_ref") or "")[:256],
+                target_node_id=(
+                    str(data.get("target_node_id"))[:128] if data.get("target_node_id") else None
+                ),
+                watch_job_id=(
+                    str(data.get("watch_job_id"))[:128] if data.get("watch_job_id") else None
+                ),
+                local_hour=local_hour,
+                device_dnd=bool(data.get("device_dnd", False)),
+                raw_body=raw_body,
+                signature=sig,
+                webhook_secret=webhook_secret,
+            )
+        except CoreError as exc:
+            return JSONResponse(
+                status_code=exc.http_status,
+                content=redact_value(
+                    {
+                        "ok": False,
+                        "code": str(exc.code),
+                        "detail": exc.message,
+                    }
+                ),
+            )
+        return JSONResponse(status_code=200, content=redact_value({"ok": True, **result}))
 
     @fastapi_app.get("/healthz")
     async def get_healthz() -> JSONResponse:

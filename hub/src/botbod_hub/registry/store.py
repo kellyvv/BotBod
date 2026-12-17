@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS devices (
     unregistered INTEGER NOT NULL DEFAULT 0,
     active_bot_id TEXT,
     allowed_bots_json TEXT NOT NULL DEFAULT '[]',
+    allowed_bots_restricted INTEGER NOT NULL DEFAULT 0,
     dnd_active INTEGER NOT NULL DEFAULT 0,
     screen_locked INTEGER NOT NULL DEFAULT 0,
     has_camera INTEGER NOT NULL DEFAULT 0,
@@ -194,6 +195,7 @@ class DeviceRegistry:
                     ("charging", "INTEGER"),
                     ("usb_present", "INTEGER"),
                     ("battery_present", "INTEGER"),
+                    ("allowed_bots_restricted", "INTEGER NOT NULL DEFAULT 0"),
                 ):
                     if col_name not in existing_cols:
                         conn.execute(f"ALTER TABLE devices ADD COLUMN {col_name} {col_ddl}")
@@ -242,6 +244,9 @@ class DeviceRegistry:
         raw_charging = row["charging"] if "charging" in row_keys else None
         raw_usb_present = row["usb_present"] if "usb_present" in row_keys else None
         raw_battery_present = row["battery_present"] if "battery_present" in row_keys else None
+        raw_allowed_restricted = (
+            row["allowed_bots_restricted"] if "allowed_bots_restricted" in row_keys else 0
+        )
 
         return DeviceRecord(
             node_id=str(row["node_id"]),
@@ -257,6 +262,7 @@ class DeviceRegistry:
             unregistered=bool(row["unregistered"]),
             active_bot_id=str(row["active_bot_id"]) if row["active_bot_id"] is not None else None,
             allowed_bots=tuple(str(b) for b in allowed_bots_list),
+            allowed_bots_restricted=bool(raw_allowed_restricted),
             dnd_active=bool(row["dnd_active"]),
             screen_locked=bool(raw_screen_locked),
             has_camera=bool(row["has_camera"]),
@@ -383,6 +389,7 @@ class DeviceRegistry:
                         node_id, protocol, display_name, platform, firmware_version,
                         device_family, model_id, model_name, is_wakeup_supported,
                         online, unregistered, active_bot_id, allowed_bots_json,
+                        allowed_bots_restricted,
                         dnd_active, has_camera, camera_authorized, battery_pct,
                         screen_json, audio_json, sensors_json, capabilities_json,
                         commands_v2_json, guide_markdown, metadata_json,
@@ -394,6 +401,7 @@ class DeviceRegistry:
                         ?, ?, ?, ?, ?,
                         ?, ?, ?, ?,
                         1, 0, ?, ?,
+                        ?,
                         0, ?, 0, ?,
                         ?, ?, ?, ?,
                         ?, ?, ?,
@@ -417,6 +425,10 @@ class DeviceRegistry:
                         allowed_bots_json = CASE
                             WHEN ? THEN excluded.allowed_bots_json
                             ELSE devices.allowed_bots_json
+                        END,
+                        allowed_bots_restricted = CASE
+                            WHEN ? THEN excluded.allowed_bots_restricted
+                            ELSE devices.allowed_bots_restricted
                         END,
                         has_camera = excluded.has_camera,
                         battery_pct = COALESCE(excluded.battery_pct, devices.battery_pct),
@@ -449,6 +461,7 @@ class DeviceRegistry:
                         1 if reg.is_wakeup_supported else 0,
                         reg.active_bot_id,
                         allowed_bots_json,
+                        1 if (reg.allowed_bots_restricted or bool(reg.allowed_bots)) else 0,
                         1 if reg.has_camera else 0,
                         reg.battery_pct,
                         screen_json,
@@ -468,9 +481,21 @@ class DeviceRegistry:
                         now,
                         now,
                         1 if reg.allowed_bots_explicit else 0,
+                        1 if reg.allowed_bots_explicit else 0,
                     ),
                 )
                 record = self._fetch_device_in_conn(conn, reg.node_id)
+                if (
+                    record is not None
+                    and (record.allowed_bots or record.allowed_bots_restricted)
+                    and record.active_bot_id not in record.allowed_bots
+                ):
+                    safe_active = record.allowed_bots[0] if record.allowed_bots else None
+                    conn.execute(
+                        "UPDATE devices SET active_bot_id = ?, updated_at_ms = ? WHERE node_id = ?",
+                        (safe_active, now, reg.node_id),
+                    )
+                    record = self._fetch_device_in_conn(conn, reg.node_id)
                 conn.execute("COMMIT;")
             except RegistryError:
                 try:
@@ -782,7 +807,11 @@ class DeviceRegistry:
 
         summaries: list[DevicePublicSummary] = []
         for rec in records:
-            if bot_id is not None and rec.allowed_bots and bot_id not in rec.allowed_bots:
+            if (
+                bot_id is not None
+                and (rec.allowed_bots or rec.allowed_bots_restricted)
+                and bot_id not in rec.allowed_bots
+            ):
                 continue
             summaries.append(
                 rec.to_public_summary(
@@ -967,7 +996,10 @@ class DeviceRegistry:
                         f"设备 {clean_node} 不存在",
                         node_id=clean_node,
                     )
-                if existing.allowed_bots and clean_bot not in existing.allowed_bots:
+                if (
+                    (existing.allowed_bots or existing.allowed_bots_restricted)
+                    and clean_bot not in existing.allowed_bots
+                ):
                     raise RegistryError(
                         RegistryErrorCode.POLICY_DENIED,
                         f"Bot {clean_bot} 不在设备 {clean_node} 的 allowed_bots 白名单内",
@@ -1007,6 +1039,131 @@ class DeviceRegistry:
             reason=f"设备 {clean_node} 激活 Bot 切换为 {clean_bot}",
         )
         return updated
+
+    def set_allowed_bots(
+        self,
+        node_id: str,
+        allowed_bots: Sequence[str] | None,
+        *,
+        restricted: bool | None = None,
+    ) -> DeviceRecord:
+        """更新设备获准连接的云端 Bot 白名单；支持显式撤权清空（禁止自动退化为全开放）。"""
+        clean_node = validate_node_id(node_id)
+        normalized: list[str] = []
+        if allowed_bots is not None:
+            if isinstance(allowed_bots, (str, bytes)):
+                raise RegistryValidationError(
+                    RegistryErrorCode.INVALID_BOT_ID,
+                    "allowed_bots 必须为字符串列表",
+                    field="allowed_bots",
+                    node_id=clean_node,
+                )
+            seen: set[str] = set()
+            for raw_bot in allowed_bots:
+                bid = validate_bot_id(raw_bot, required=True)
+                if bid and bid not in seen:
+                    seen.add(bid)
+                    normalized.append(bid)
+        if restricted is None:
+            # 传 None 表示取消白名单限制；传列表（含空列表 []）表示严格启用白名单限制
+            effective_restricted = allowed_bots is not None
+        else:
+            effective_restricted = bool(restricted) or bool(normalized)
+        now = _now_ms()
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                existing = self._fetch_device_in_conn(conn, clean_node)
+                if existing is None:
+                    raise RegistryError(
+                        RegistryErrorCode.DEVICE_NOT_FOUND,
+                        f"设备 {clean_node} 不存在",
+                        node_id=clean_node,
+                    )
+                next_active = existing.active_bot_id
+                if effective_restricted:
+                    if next_active not in normalized:
+                        next_active = normalized[0] if normalized else None
+                conn.execute(
+                    """
+                    UPDATE devices
+                    SET allowed_bots_json = ?,
+                        allowed_bots_restricted = ?,
+                        active_bot_id = ?,
+                        updated_at_ms = ?
+                    WHERE node_id = ?
+                    """,
+                    (
+                        _json_dumps(normalized),
+                        1 if effective_restricted else 0,
+                        next_active,
+                        now,
+                        clean_node,
+                    ),
+                )
+                updated = self._fetch_device_in_conn(conn, clean_node)
+                conn.execute("COMMIT;")
+            except RegistryError:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+            except sqlite3.Error as exc:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise RegistryError(
+                    RegistryErrorCode.REGISTRY_STORAGE_ERROR,
+                    f"更新设备 allowed_bots 授权矩阵失败: {exc}",
+                    node_id=clean_node,
+                ) from exc
+            finally:
+                conn.close()
+
+        assert updated is not None
+        self._record_audit_safe(
+            command="registry.set_allowed_bots",
+            params={
+                "node_id": clean_node,
+                "allowed_bots": normalized,
+                "restricted": effective_restricted,
+                "active_bot_id": updated.active_bot_id,
+            },
+            final="allow",
+            reason=(
+                f"设备 {clean_node} 授权 Bot 列表更新为 {normalized} "
+                f"(restricted={effective_restricted})"
+            ),
+        )
+        return updated
+
+    def revoke_bot_access(
+        self,
+        node_id: str,
+        bot_id: str,
+        *,
+        known_bots: Sequence[str] | None = None,
+    ) -> DeviceRecord:
+        """撤销指定设备对某一 Bot 的访问授权，并阻止退化为全开放状态。"""
+        clean_node = validate_node_id(node_id)
+        clean_bot = validate_bot_id(bot_id, required=True)
+        assert clean_bot is not None
+        existing = self.get_device(clean_node)
+        if existing is None:
+            raise RegistryError(
+                RegistryErrorCode.DEVICE_NOT_FOUND,
+                f"设备 {clean_node} 不存在",
+                node_id=clean_node,
+            )
+        if existing.allowed_bots or existing.allowed_bots_restricted:
+            remaining = [b for b in existing.allowed_bots if b != clean_bot]
+        else:
+            remaining = [b for b in (known_bots or ()) if b and b != clean_bot]
+        return self.set_allowed_bots(clean_node, remaining, restricted=True)
 
     def _mark_disconnected(
         self,

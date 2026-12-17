@@ -362,7 +362,6 @@ async def test_bidirectional_mcp_channel_endpoint_preserves_6_tools_and_unlocks_
             assert reply_sc["node_id"] == "esp32-bidir-01"
             tts_ev = sub_tts.get_nowait()
             assert "闹钟已经帮你定好了" in tts_ev.payload["text"]
-            sub_tts.close()
 
             # 5. 验证 Claude Code Channels 轻量桥接器（McpChannelBridge）JSON-RPC 与工具转发
             pushed_frames: list[dict[str, Any]] = []
@@ -389,7 +388,7 @@ async def test_bidirectional_mcp_channel_endpoint_preserves_6_tools_and_unlocks_
             assert notif["params"]["content"] == "帮我定明天早上八点的闹钟"
             assert notif["params"]["meta"]["node_id"] == "esp32-bidir-01"
 
-            # 通过桥接器工具调用 /api/mcp-channel/reply 真实验证推送硬件发声
+            # 通过桥接器工具调用 /api/mcp-channel/reply 真实验证推送硬件发声（保持设备端订阅在线）
             call_r = await bridge.handle_jsonrpc_message(
                 {
                     "jsonrpc": "2.0",
@@ -409,6 +408,9 @@ async def test_bidirectional_mcp_channel_endpoint_preserves_6_tools_and_unlocks_
             parsed_reply = json.loads(call_r["result"]["content"][0]["text"])
             assert parsed_reply["ok"] is True
             assert parsed_reply["delivered"] is True
+            bridge_tts_ev = sub_tts.get_nowait()
+            assert "来自 Claude Code 反向信道的问候" in bridge_tts_ev.payload["text"]
+            sub_tts.close()
             await bridge.close()
 
 

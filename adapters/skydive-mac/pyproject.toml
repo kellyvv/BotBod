@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "botbod-adapter-skydive-mac"
+version = "0.1.0"
+description = "BotBod 面向 Skydive for Mac 的纯自主本地原生桥接适配器插件"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "botbod-adapter-sdk>=0.1.0",
+    "pydantic>=2.10.0",
+]
+
+[project.optional-dependencies]
+relay = ["websockets>=14.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["botbod_adapter_skydive_mac*"]

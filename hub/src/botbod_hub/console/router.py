@@ -23,6 +23,7 @@ from botbod_hub.console.auth import (
     verify_admin_password,
 )
 from botbod_hub.console.bootstrap import ConsoleStateStore
+from botbod_hub.console.evolution_routes import build_evolution_router
 from botbod_hub.console.hot_reload import ConsoleOrchestrator
 from botbod_hub.console.stream import ConsoleEventStream
 from botbod_hub.console.tunnel_manager import PublicTunnelManager
@@ -31,6 +32,7 @@ from botbod_hub.core.wardrobe import describe_wardrobe, validate_outfit_id
 from botbod_hub.i18n import resolve_request_lang, t
 from botbod_hub.network.mdns import MdnsBroadcaster
 from botbod_hub.security.errors import SecurityPolicyError
+from botbod_hub.security.net_guard import NetGuardError
 from botbod_hub.security.redaction import mask_secrets, redact_value
 
 _ALLOWED_STATIC_EXTENSIONS = frozenset(
@@ -157,6 +159,14 @@ class BotSniffRequest(BaseModel):
     api_key: str = Field(default="", max_length=512)
 
 
+class BotRemoteAssistantsRequest(BaseModel):
+    recipe_id: str = Field(default="", max_length=64)
+    bot_id: str | None = Field(default=None, max_length=64)
+    base_url: str = Field(default="", max_length=512)
+    api_key: str = Field(default="", max_length=512)
+    workspace_id: str = Field(default="", max_length=128)
+
+
 class BotGreetRequest(BaseModel):
     prompt: str | None = Field(
         default=None,
@@ -193,6 +203,8 @@ class DeviceProvisionRequest(BaseModel):
 
 class DeviceUpdateRequest(BaseModel):
     active_bot_id: str | None = Field(default=None, max_length=64)
+    allowed_bots: list[str] | None = None
+    allowed_bots_restricted: bool | None = None
     dnd_enabled: bool | None = None
     camera_authorized: bool | None = None
 
@@ -852,6 +864,37 @@ def mount_console_to_fastapi(
             ) from exc
         return JSONResponse(status_code=200, content=redact_value(res))
 
+    @router.post("/northbridge/remote-assistants")
+    async def post_northbridge_remote_assistants(
+        request: Request,
+        body: BotRemoteAssistantsRequest,
+    ) -> JSONResponse:
+        lang = resolve_request_lang(request)
+        auth.require_authenticated(
+            request,
+            remote_console_enabled=_remote_enabled(),
+            require_csrf=True,
+            lang=lang,
+        )
+        try:
+            res = await orchestrator.list_remote_assistants(
+                recipe_id=body.recipe_id,
+                bot_id=body.bot_id,
+                base_url=body.base_url,
+                api_key=body.api_key,
+                workspace_id=body.workspace_id,
+                lang=lang,
+            )
+        except NetGuardError as exc:
+            raise ConsoleAuthError(
+                mask_secrets(exc.message), status_code=400, code=exc.code
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise ConsoleAuthError(
+                mask_secrets(str(exc)), status_code=400, code="REMOTE_ASSISTANTS_FAILED"
+            ) from exc
+        return JSONResponse(status_code=200, content=redact_value(res))
+
     @router.get("/bots")
     async def get_bots(request: Request) -> JSONResponse:
         lang = resolve_request_lang(request)
@@ -1162,6 +1205,20 @@ def mount_console_to_fastapi(
                 status_code=404,
                 code="DEVICE_NOT_FOUND",
             )
+        if body.allowed_bots is not None or body.allowed_bots_restricted is not None:
+            try:
+                updated_auth_dev = runtime.core.router.set_node_allowed_bots(
+                    node_id,
+                    body.allowed_bots,
+                    restricted=body.allowed_bots_restricted,
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise ConsoleAuthError(
+                    str(exc),
+                    status_code=400,
+                    code="DEVICE_AUTH_UPDATE_FAILED",
+                ) from exc
+            store.set_node_default_bot(node_id, updated_auth_dev.active_bot_id)
         if body.active_bot_id is not None:
             switch_res = runtime.core.router.switch_bot(
                 node_id, body.active_bot_id, reason="console"
@@ -1642,6 +1699,13 @@ def mount_console_to_fastapi(
             await stream.unregister_client(websocket)
 
     app.include_router(router)
+    app.include_router(
+        build_evolution_router(
+            core=runtime.core,
+            auth=auth,
+            remote_enabled=_remote_enabled,
+        )
+    )
 
     # 挂载受控静态前端（优先渲染现代控制台 console-dist/index.html，
     # 缺失时回退至 web/console.html；/flasher 保留刷机台）

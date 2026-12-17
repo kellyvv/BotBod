@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import platform
+import re
 import shutil
 import tempfile
 import threading
@@ -772,7 +773,26 @@ class SystemLocalTtsEngine:
         voice_id: str | None,
     ) -> tuple[bytes, str]:
         eff_voice = (voice_id or "").strip() or self._default_voice
-        if eff_voice.lower() in {"alloy", "default", "auto"}:
+        eff_lower = eff_voice.lower()
+        # 过滤云端/OpenAI/Edge 音色名（如 zh-CN-XiaoxiaoNeural），避免误落系统默认声
+        if (
+            eff_lower
+            in {
+                "alloy",
+                "echo",
+                "fable",
+                "onyx",
+                "nova",
+                "shimmer",
+                "ash",
+                "coral",
+                "sage",
+                "default",
+                "auto",
+            }
+            or "neural" in eff_lower
+            or bool(re.match(r"^[a-z]{2,3}[-_][a-z]{2}[-_]", eff_lower))
+        ):
             eff_voice = ""
 
         # 1. 优先支持跨平台开源神经网络离线引擎 Piper（若配置了模型路径且宿主机已安装 piper）
@@ -795,14 +815,13 @@ class SystemLocalTtsEngine:
         # 2. macOS 原生离线人声（say + 原生 afconvert/ffmpeg，零三方依赖）
         say_bin = shutil.which("say")
         if platform.system() == "Darwin" and say_bin:
-            if eff_voice:
-                chosen_voice = eff_voice
-            elif _has_japanese_kana(text):
-                chosen_voice = "Kyoko"
+            if _has_japanese_kana(text):
+                lang_voice = "Kyoko"
             elif _has_han_char(text):
-                chosen_voice = "Tingting"
+                lang_voice = "Tingting"
             else:
-                chosen_voice = "Samantha"
+                lang_voice = "Samantha"
+            chosen_voice = eff_voice or lang_voice
             with tempfile.TemporaryDirectory(prefix="botbod-say-") as td:
                 aiff_path = Path(td) / "out.aiff"
                 wav_path = Path(td) / "out.wav"
@@ -810,9 +829,19 @@ class SystemLocalTtsEngine:
                 try:
                     await self._run_cmd(cmd)
                 except MediaPipelineError:
-                    # 若指定音色在当前 macOS 不存在，自动回退系统默认音色
-                    chosen_voice = "system-default"
-                    await self._run_cmd([say_bin, "-o", str(aiff_path), text])
+                    # 优先回退对应语种标准普通话/日/英本地音色，仍失败才兜底系统默认音色
+                    if chosen_voice != lang_voice:
+                        try:
+                            chosen_voice = lang_voice
+                            await self._run_cmd(
+                                [say_bin, "-v", chosen_voice, "-o", str(aiff_path), text]
+                            )
+                        except MediaPipelineError:
+                            chosen_voice = "system-default"
+                            await self._run_cmd([say_bin, "-o", str(aiff_path), text])
+                    else:
+                        chosen_voice = "system-default"
+                        await self._run_cmd([say_bin, "-o", str(aiff_path), text])
 
                 afconvert_bin = shutil.which("afconvert")
                 if afconvert_bin:

@@ -844,9 +844,94 @@ int main(int argc, char **argv) {
     assert(botbod_ui_enqueue_approval(&ap_multi));
     botbod_ui_get_snapshot(&bsnap);
     assert(bsnap.current.has_remote_options == true);
-    assert(botbod_ui_decide_current(1, &decided));
+        assert(botbod_ui_decide_current(1, &decided));
     assert(decided.has_remote_options == true);
     assert(strcmp(decided.options[1], "稍后提醒") == 0);
+
+    /* 5b. 审批卡片编号/版本/有效期绑定、防旧卡误选新卡、同批双键默认拒绝、提交中防双击、远端撤回与关麦串口 */
+    {
+        botbod_ui_core_reset();
+        botbod_ui_approval_item_t ap_a = {0};
+        botbod_ui_approval_item_t ap_b = {0};
+        botbod_ui_approval_item_t exp_buf = {0};
+        botbod_ui_approval_item_t dec_buf = {0};
+        botbod_ui_snapshot_t snap_a = {0};
+        strcpy(ap_a.approval_id, "aaaaaaaa-1111-4111-8111-111111111111");
+        ap_a.deadline_ms = 100ULL;
+        strcpy(ap_b.approval_id, "bbbbbbbb-2222-4222-8222-222222222222");
+        ap_b.deadline_ms = 500ULL;
+        assert(botbod_ui_enqueue_approval(&ap_a));
+        assert(botbod_ui_enqueue_approval(&ap_b));
+        botbod_ui_get_snapshot(&snap_a);
+        assert(strcmp(snap_a.current.approval_id, ap_a.approval_id) == 0);
+        assert(snap_a.current.card_version > 0u);
+
+        /* A 过期后队首切换为 B：旧卡片快照与旧版本提交均必须被严格拒绝，绝不误选 B */
+        assert(botbod_ui_expire_timeouts(101ULL, &exp_buf, 1u) == 1u);
+        assert(!botbod_ui_decide_current(0, &dec_buf));
+        assert(!botbod_ui_decide_bound(snap_a.current.approval_id, snap_a.current.card_version,
+                                       0, 102ULL, &dec_buf));
+
+        /* 刷新视图看到 B 后，验证同批双键（AUX+TALK 同时按下）默认拒绝而非优先允许 */
+        botbod_ui_snapshot_t snap_b = {0};
+        botbod_ui_get_snapshot(&snap_b);
+        assert(strcmp(snap_b.current.approval_id, ap_b.approval_id) == 0);
+        int dual_opt = -1;
+        uint32_t dual_filt = botbod_ui_filter_buttons_at(
+            BOTBOD_BTN_AUX_PRESS | BOTBOD_BTN_TALK_PRESS, 150ULL, true, &dual_opt, &dec_buf);
+        assert(dual_filt == 0u);
+        assert(dual_opt == 1); /* 故障闭锁：双键冲突默认拒绝 */
+        assert(strcmp(dec_buf.approval_id, ap_b.approval_id) == 0);
+        assert(dec_buf.submitting == true);
+        /* 提交中期间重复点击必须被拦截，直到收到远端回执或撤回才移除卡片 */
+        assert(!botbod_ui_begin_submit_bound(snap_b.current.approval_id, snap_b.current.card_version,
+                                             0, 160ULL, &dec_buf));
+        assert(botbod_ui_has_approval());
+        assert(botbod_ui_revoke_approval_by_id(ap_b.approval_id));
+        assert(!botbod_ui_has_approval());
+        /* 归还双键释放边沿 */
+        assert(botbod_ui_filter_buttons_at(BOTBOD_BTN_AUX_RELEASE | BOTBOD_BTN_TALK_RELEASE,
+                                           170ULL, true, &dual_opt, &dec_buf) == 0u);
+
+        /* 临界超时：now_ms >= deadline_ms 时同一锁内直接拒绝 */
+        botbod_ui_approval_item_t ap_c = {0};
+        strcpy(ap_c.approval_id, "cccccccc-3333-4333-8333-333333333333");
+        ap_c.deadline_ms = 300ULL;
+        assert(botbod_ui_enqueue_approval(&ap_c));
+        botbod_ui_snapshot_t snap_c = {0};
+        botbod_ui_get_snapshot(&snap_c);
+        assert(!botbod_ui_decide_bound(snap_c.current.approval_id, snap_c.current.card_version,
+                                       0, 300ULL, &dec_buf));
+        assert(!botbod_ui_has_approval());
+
+        /* 独立关麦串口指令与 @status 回读 */
+        char mute_reply[BOTBOD_SERIAL_REPLY_MAX];
+        assert(botbod_serial_handle_line(">mic_mute=1", mute_reply, sizeof(mute_reply)));
+        assert(strcmp(mute_reply, "cmd mic_mute=1 -> ok") == 0);
+        assert(botbod_serial_handle_line(">status", mute_reply, sizeof(mute_reply)));
+        assert(strstr(mute_reply, "\"mic_muted\":true") != NULL);
+        assert(botbod_serial_handle_line(">mic_mute=0", mute_reply, sizeof(mute_reply)));
+        assert(strcmp(mute_reply, "cmd mic_mute=0 -> ok") == 0);
+
+        /* 启动本地自检门控：配置迁移失败或输入任务创建失败均拒绝确认 OTA */
+        botbod_boot_health_t bh = {
+            .nvs_ok = true,
+            .config_migrated_cleanly = true,
+            .board_ok = true,
+            .first_frame_ok = true,
+            .ui_menu_ok = true,
+            .input_task_ok = true,
+        };
+        assert(botbod_boot_self_check_ready(&bh));
+        bh.config_migrated_cleanly = false;
+        assert(!botbod_boot_self_check_ready(&bh));
+        bh.config_migrated_cleanly = true;
+        bh.input_task_ok = false;
+        assert(!botbod_boot_self_check_ready(&bh));
+        bh.input_task_ok = true;
+        bh.first_frame_ok = false;
+        assert(!botbod_boot_self_check_ready(&bh));
+    }
 
     /* 6. 多线程并发压测（验证静态互斥锁在 ASan/UBSan 下无数据竞争与崩溃） */
     pthread_t ths[4];
@@ -1269,6 +1354,42 @@ int main(int argc, char **argv) {
                 }
             }
         }
+    }
+
+    /* 额外验证：审批提交中解卡不污染下张卡片视角 + 提交中宽限期绝不误发二次超时拒绝 */
+    {
+        botbod_ui_core_reset();
+        botbod_ui_approval_item_t a1, a2, dec, exp_buf[4];
+        memset(&a1, 0, sizeof(a1));
+        memset(&a2, 0, sizeof(a2));
+        strcpy(a1.approval_id, "apr-sub-1");
+        a1.deadline_ms = 1000ULL;
+        strcpy(a2.approval_id, "apr-sub-2");
+        a2.deadline_ms = 9000ULL;
+        assert(botbod_ui_enqueue_approval(&a1));
+        assert(botbod_ui_enqueue_approval(&a2));
+        /* 未提交前 revoke_submitting 必须返回 false */
+        assert(!botbod_ui_revoke_submitting_approval());
+
+        botbod_ui_snapshot_t s1;
+        botbod_ui_get_snapshot(&s1);
+        assert(s1.has_approval && strcmp(s1.current.approval_id, "apr-sub-1") == 0);
+        assert(botbod_ui_begin_submit_bound(s1.current.approval_id, s1.current.card_version,
+                                            0, 500ULL, &dec));
+        /* 超过原 deadline 但在 5 秒宽限期内：不能移出，也不能放进 out_expired 补发拒绝 */
+        assert(botbod_ui_expire_timeouts(1001ULL, exp_buf, 4) == 0u);
+        assert(botbod_ui_has_approval());
+        /* 收到错误帧或断线调用 revoke_submitting：安全移除队首，且不提前暴露 a2 */
+        assert(botbod_ui_revoke_submitting_approval());
+        assert(botbod_ui_has_approval());
+        /* 再次测试宽限期满后静默本地解卡（out_expired=0） */
+        botbod_ui_snapshot_t s2;
+        botbod_ui_get_snapshot(&s2);
+        assert(strcmp(s2.current.approval_id, "apr-sub-2") == 0);
+        assert(botbod_ui_begin_submit_bound(s2.current.approval_id, s2.current.card_version,
+                                            0, 8000ULL, &dec));
+        assert(botbod_ui_expire_timeouts(14000ULL, exp_buf, 4) == 0u);
+        assert(!botbod_ui_has_approval());
     }
 
     printf("PASS: botbod-esp32 host C99 harness (all checks + concurrency)\n");

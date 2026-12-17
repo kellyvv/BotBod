@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import re
 import shutil
 from collections.abc import Callable, Mapping, Sequence
@@ -10,12 +11,58 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpcore
 import httpx
 
 from botbod_hub.i18n import t
 from botbod_hub.northbridge.drivers.a2a import fetch_agent_card
 from botbod_hub.northbridge.drivers.base import is_loopback_url, validate_http_url
 from botbod_hub.northbridge.recipes import DRIVER_METADATA
+from botbod_hub.security.net_guard import (
+    DnsResolverFn,
+    NetGuardError,
+    default_dns_resolver,
+    is_public_routable_ip,
+    summarize_url_for_audit,
+)
+from botbod_hub.security.redaction import mask_secrets
+
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_IPV4_BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_CLOUD_STRICT_SSRF_RECIPES = frozenset({"coze-api", "coze", "gemini-direct"})
+_LAN_CAPABLE_CATALOG_RECIPES = frozenset(
+    {"openclaw", "openai-compatible", "open-webui", "fastgpt", "ollama"}
+)
+_UNSUPPORTED_CATALOG_RECIPES = frozenset(
+    {
+        "dify",
+        "n8n",
+        "a2a-agent",
+        "satori",
+        "telegram",
+        "slack",
+        "discord",
+        "feishu",
+        "dingtalk",
+        "claude-code",
+        "codex-cli",
+        "gemini-cli",
+        "openclaw-acp",
+        "claude-channel",
+        "grok-mcp",
+        "chatgpt-mcp",
+        "openai-dots-mcp",
+        "local-companion",
+        "skydive-mac",
+        "generic-webhook",
+        "im-socket",
+        "grok-bot",
+        "muse-gadget",
+        "openai-dots",
+        "bytedance-xiaodou",
+    }
+)
 
 
 def _driver_short_label(driver_id: str, lang: str | None) -> str:
@@ -747,8 +794,957 @@ async def sniff_bot_url(
             await client.aclose()
 
 
+def _is_unconditionally_blocked_ip(ip_text: str) -> bool:
+    """判定 IP（含 IPv6 映射/隧道解包）是否命中元数据、链路本地、保留或 CGNAT 禁区。"""
+    try:
+        addr = ipaddress.ip_address(ip_text.strip())
+    except ValueError:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return _is_unconditionally_blocked_ip(str(addr.ipv4_mapped))
+        if addr.sixtofour is not None and _is_unconditionally_blocked_ip(str(addr.sixtofour)):
+            return True
+        if addr.teredo is not None:
+            srv, cli = addr.teredo
+            if _is_unconditionally_blocked_ip(str(srv)) or _is_unconditionally_blocked_ip(
+                str(cli)
+            ):
+                return True
+    if isinstance(addr, ipaddress.IPv4Address):
+        if addr in _CGNAT_NET or addr in _IPV4_BENCHMARK_NET:
+            return True
+    return bool(
+        addr.is_link_local or addr.is_unspecified or addr.is_multicast or addr.is_reserved
+    )
+
+
+def _join_catalog_url(base_url: str, path: str) -> str:
+    clean_base = base_url.rstrip("/")
+    clean_path = "/" + path.lstrip("/")
+    if clean_base.lower().endswith("/v1") and clean_path.lower().startswith("/v1/"):
+        return clean_base + clean_path[3:]
+    return clean_base + clean_path
+
+
+async def validate_remote_catalog_url(
+    raw_url: str,
+    *,
+    allow_private_lan: bool,
+    dns_resolver: DnsResolverFn | None = None,
+    skip_live_dns_for_mock: bool = False,
+) -> tuple[str, list[str]]:
+    """对北桥远端助手/模型拉取地址执行防 SSRF 安全校验并返回归一化地址与解析 IP 列表。"""
+    cleaned = (raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        raise NetGuardError("SSRF_INVALID_URL", "URL 必须为非空字符串")
+    if len(cleaned) > 2048:
+        raise NetGuardError("SSRF_INVALID_URL", "URL 长度超出 2048 字符上限")
+    if "\\" in cleaned or any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in cleaned):
+        raise NetGuardError(
+            "SSRF_INVALID_URL",
+            "URL 包含非法空白、反斜杠或控制字符",
+            safe_url_summary=summarize_url_for_audit(cleaned),
+        )
+
+    parsed = urlsplit(cleaned)
+    summary = summarize_url_for_audit(cleaned)
+    scheme = parsed.scheme.lower()
+    allowed_schemes = {"http", "https"} if allow_private_lan else {"https"}
+    if scheme not in allowed_schemes:
+        allowed_desc = "/".join(sorted(allowed_schemes))
+        raise NetGuardError(
+            "SSRF_SCHEME_BLOCKED",
+            f"当前服务仅允许 {allowed_desc} 协议，已拒绝: {scheme or '<empty>'}",
+            safe_url_summary=summary,
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise NetGuardError(
+            "SSRF_CREDENTIALS_BLOCKED",
+            "URL 禁止内嵌用户名或密码凭据",
+            safe_url_summary=summary,
+        )
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError as exc:
+        raise NetGuardError(
+            "SSRF_PORT_BLOCKED",
+            "URL 端口格式非法",
+            safe_url_summary=summary,
+        ) from exc
+    if not allow_private_lan and port != 443:
+        raise NetGuardError(
+            "SSRF_PORT_BLOCKED",
+            f"云端接口仅允许默认 443 端口，已拒绝端口: {port}",
+            safe_url_summary=summary,
+        )
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or len(host) > 253:
+        raise NetGuardError(
+            "SSRF_INVALID_HOST",
+            "URL 主机名缺失或过长",
+            safe_url_summary=summary,
+        )
+
+    if not allow_private_lan and (
+        host in {"localhost", "localhost.localdomain"}
+        or host.endswith((".local", ".localhost", ".lan", ".internal"))
+    ):
+        raise NetGuardError(
+            "SSRF_PRIVATE_IP_BLOCKED",
+            f"云端接口禁止访问本机或内网主机名: {host}",
+            safe_url_summary=summary,
+        )
+
+    # 1. 若 host 为 IP 字面量，直接执行地址段裁决
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        is_ip_literal = False
+    else:
+        is_ip_literal = True
+
+    if is_ip_literal:
+        if _is_unconditionally_blocked_ip(host):
+            raise NetGuardError(
+                "SSRF_PRIVATE_IP_BLOCKED",
+                f"禁止访问云元数据、链路本地或保留地址: {host}",
+                safe_url_summary=summary,
+            )
+        if not allow_private_lan and not is_public_routable_ip(host):
+            raise NetGuardError(
+                "SSRF_PRIVATE_IP_BLOCKED",
+                f"云端接口禁止访问非公网 IP 地址: {host}",
+                safe_url_summary=summary,
+            )
+        return cleaned, [host]
+
+    # 2. 域名全量 DNS 解析与 IP 白名单核验（测试注入 MockTransport 且未提供解析器时跳过外网查询）
+    if dns_resolver is None and skip_live_dns_for_mock:
+        if not allow_private_lan and "." not in host:
+            raise NetGuardError(
+                "SSRF_PRIVATE_IP_BLOCKED",
+                f"云端接口禁止访问内网短主机名: {host}",
+                safe_url_summary=summary,
+            )
+        return cleaned, []
+
+    resolve_fn = dns_resolver or default_dns_resolver
+    try:
+        ips = await resolve_fn(host, port)
+    except OSError as exc:
+        raise NetGuardError(
+            "SSRF_DNS_FAILED",
+            f"域名解析失败: {host}",
+            safe_url_summary=summary,
+        ) from exc
+
+    if not ips:
+        raise NetGuardError(
+            "SSRF_DNS_EMPTY",
+            f"域名解析结果为空: {host}",
+            safe_url_summary=summary,
+        )
+
+    for ip_str in ips:
+        if _is_unconditionally_blocked_ip(ip_str):
+            raise NetGuardError(
+                "SSRF_PRIVATE_IP_BLOCKED",
+                f"域名 {host} 解析到受限元数据/链路本地地址，已拦截",
+                safe_url_summary=summary,
+            )
+        if not allow_private_lan and not is_public_routable_ip(ip_str):
+            raise NetGuardError(
+                "SSRF_PRIVATE_IP_BLOCKED",
+                f"域名 {host} 解析到非公网地址，已按防 SSRF 策略拦截",
+                safe_url_summary=summary,
+            )
+    return cleaned, ips
+
+
+def _sanitize_remote_error(text: str, secrets: Sequence[str]) -> str:
+    safe = mask_secrets(str(text or ""))
+    for sec in secrets:
+        if sec and len(sec) >= 4 and sec in safe:
+            safe = safe.replace(sec, "***")
+    return safe[:240]
+
+
+class _PinnedIpAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
+    """防 DNS 重绑定网络后端：仅允许向已核验通过的固定 IP 列表建立 TCP 连接。"""
+
+    def __init__(
+        self,
+        *,
+        allowed_host: str,
+        allowed_port: int,
+        pinned_ips: Sequence[str],
+        delegate: httpcore.AsyncNetworkBackend | None = None,
+    ) -> None:
+        self._allowed_host = allowed_host.strip().lower().rstrip(".")
+        self._allowed_port = int(allowed_port)
+        self._pinned_ips = tuple(ip.strip() for ip in pinned_ips if ip and ip.strip())
+        self._delegate = delegate or httpcore._backends.auto.AutoBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        clean_host = (host or "").strip().lower().rstrip(".")
+        if clean_host.startswith("[") and clean_host.endswith("]"):
+            clean_host = clean_host[1:-1]
+        if int(port) != self._allowed_port or (
+            clean_host != self._allowed_host and clean_host not in self._pinned_ips
+        ):
+            raise NetGuardError(
+                "SSRF_UNVERIFIED_HOST",
+                f"拒绝连接到未经防 SSRF 校验的目标地址: {clean_host}:{port}",
+            )
+        if not self._pinned_ips:
+            raise NetGuardError(
+                "SSRF_DNS_EMPTY",
+                f"缺少已核验的可连 IP 地址: {self._allowed_host}",
+            )
+
+        last_exc: Exception | None = None
+        for ip_addr in self._pinned_ips:
+            try:
+                return await self._delegate.connect_tcp(
+                    host=ip_addr,
+                    port=port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise NetGuardError("SSRF_SCHEME_BLOCKED", "防 SSRF 远端拉取禁止使用 Unix 域套接字")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._delegate.sleep(seconds)
+
+
+def _build_pinned_transport(
+    *,
+    validated_base: str,
+    pinned_ips: Sequence[str],
+    network_backend: httpcore.AsyncNetworkBackend | None = None,
+) -> httpx.AsyncHTTPTransport:
+    """构造将 TCP 建连锁定至已核验 IP 列表的 httpx 传输层（保留原域名 SNI 与 Host 头）。"""
+    parsed = urlsplit(validated_base)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    transport = httpx.AsyncHTTPTransport()
+    transport._pool._network_backend = _PinnedIpAsyncNetworkBackend(
+        allowed_host=host,
+        allowed_port=port,
+        pinned_ips=pinned_ips,
+        delegate=network_backend,
+    )
+    return transport
+
+
+def _parse_json_response(resp: httpx.Response) -> Any:
+    """安全解析远端响应 JSON；空响应返回空字典，非法 JSON 抛出 ValueError。"""
+    if not resp.content:
+        return {}
+    return resp.json()
+
+
+def _check_coze_business_error(
+    payload: Any,
+    *,
+    recipe_id: str,
+    workspaces: list[dict[str, str]],
+    secrets_to_mask: Sequence[str],
+    lang: str | None,
+) -> dict[str, Any] | None:
+    """检测 Coze HTTP 200 响应体内的非零业务码，避免把鉴权或权限失败误报为空列表。"""
+    if not isinstance(payload, Mapping):
+        return None
+    raw_code = payload.get("code")
+    if isinstance(raw_code, bool) or not isinstance(raw_code, int) or raw_code == 0:
+        return None
+    raw_msg = str(payload.get("msg") or payload.get("message") or "").strip()
+    safe_msg = _sanitize_remote_error(raw_msg or f"code={raw_code}", secrets_to_mask)
+    low = raw_msg.lower()
+    is_auth_err = raw_code in {401, 403, 4100, 4101, 700012006} or any(
+        kw in low
+        for kw in (
+            "token",
+            "unauthorized",
+            "auth",
+            "permission",
+            "forbidden",
+            "invalid bearer",
+            "access denied",
+        )
+    )
+    if is_auth_err:
+        return {
+            "ok": False,
+            "supported": True,
+            "code": "AUTH_FAILED",
+            "recipe_id": recipe_id,
+            "target_field": "coze_bot_id",
+            "count": 0,
+            "items": [],
+            "workspaces": workspaces,
+            "detail": t(
+                "northbridge.remote_list.auth_failed",
+                lang=lang,
+                status=raw_code,
+            ),
+        }
+    return {
+        "ok": False,
+        "supported": True,
+        "code": "UPSTREAM_API_ERROR",
+        "recipe_id": recipe_id,
+        "target_field": "coze_bot_id",
+        "count": 0,
+        "items": [],
+        "workspaces": workspaces,
+        "detail": t(
+            "northbridge.remote_list.api_error",
+            lang=lang,
+            code=raw_code,
+            error=safe_msg,
+        ),
+    }
+
+
+async def list_remote_assistants(
+    *,
+    recipe_id: str = "",
+    base_url: str = "",
+    api_key: str = "",
+    workspace_id: str = "",
+    http_client: httpx.AsyncClient | None = None,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+    dns_resolver: DnsResolverFn | None = None,
+    network_backend: httpcore.AsyncNetworkBackend | None = None,
+    timeout_s: float = 8.0,
+    lang: str | None = None,
+) -> dict[str, Any]:
+    """根据当前凭据受控拉取账号下已有助手或模型列表（内置防 SSRF 与防重定向绕过）。"""
+    clean_recipe = (recipe_id or "").strip().lower()
+    clean_key = (api_key or "").strip()
+    clean_ws = (workspace_id or "").strip()
+    clean_base = (base_url or "").strip().rstrip("/")
+    parsed_host = (urlsplit(clean_base).hostname or "").strip().lower() if clean_base else ""
+
+    # 自动归类模式：coze / gemini / ollama / openai-models / unsupported
+    if clean_recipe in {"coze-api", "coze"} or (
+        not clean_recipe and (parsed_host.endswith("coze.cn") or parsed_host.endswith("coze.com"))
+    ):
+        mode = "coze"
+        if not clean_base:
+            clean_base = "https://api.coze.cn"
+        allow_private_lan = False
+    elif clean_recipe == "gemini-direct" or (
+        not clean_recipe and parsed_host == "generativelanguage.googleapis.com"
+    ):
+        mode = "gemini"
+        if not clean_base:
+            clean_base = "https://generativelanguage.googleapis.com/v1beta"
+        allow_private_lan = False
+    elif clean_recipe == "ollama":
+        mode = "ollama"
+        if not clean_base:
+            clean_base = "http://127.0.0.1:11434"
+        allow_private_lan = True
+    elif clean_recipe in _LAN_CAPABLE_CATALOG_RECIPES or (
+        clean_recipe not in _UNSUPPORTED_CATALOG_RECIPES and bool(clean_base)
+    ):
+        mode = "openai_models"
+        if not clean_base and clean_recipe == "openclaw":
+            clean_base = "http://127.0.0.1:18789"
+        allow_private_lan = True
+    else:
+        return {
+            "ok": True,
+            "supported": False,
+            "recipe_id": clean_recipe or None,
+            "target_field": None,
+            "count": 0,
+            "items": [],
+            "workspaces": [],
+            "detail": t("northbridge.remote_list.unsupported", lang=lang),
+        }
+
+    if not clean_base:
+        return {
+            "ok": False,
+            "supported": True,
+            "code": "MISSING_URL",
+            "recipe_id": clean_recipe or mode,
+            "target_field": "coze_bot_id" if mode == "coze" else "model",
+            "count": 0,
+            "items": [],
+            "workspaces": [],
+            "detail": t("northbridge.remote_list.missing_url", lang=lang),
+        }
+
+    if mode in {"coze", "gemini"} and not clean_key:
+        return {
+            "ok": False,
+            "supported": True,
+            "code": "MISSING_CREDENTIALS",
+            "recipe_id": clean_recipe or mode,
+            "target_field": "coze_bot_id" if mode == "coze" else "model",
+            "count": 0,
+            "items": [],
+            "workspaces": [],
+            "detail": t("northbridge.remote_list.missing_key", lang=lang),
+        }
+
+    # 先执行严格防 SSRF URL 与 DNS 校验（注入 network_backend 时同样须走 DNS 解析锁定 IP）
+    skip_live_dns = (
+        (http_client is not None or http_transport is not None) and network_backend is None
+    )
+    try:
+        validated_base, resolved_ips = await validate_remote_catalog_url(
+            clean_base,
+            allow_private_lan=allow_private_lan,
+            dns_resolver=dns_resolver,
+            skip_live_dns_for_mock=skip_live_dns,
+        )
+    except NetGuardError as exc:
+        raise NetGuardError(
+            exc.code,
+            t("northbridge.remote_list.ssrf_blocked", lang=lang, reason=exc.message),
+            safe_url_summary=exc.safe_url_summary,
+        ) from exc
+
+    owns_client = http_client is None
+    effective_transport = http_transport
+    if owns_client and effective_transport is None:
+        effective_transport = _build_pinned_transport(
+            validated_base=validated_base,
+            pinned_ips=resolved_ips,
+            network_backend=network_backend,
+        )
+    client = http_client or httpx.AsyncClient(
+        transport=effective_transport,
+        timeout=httpx.Timeout(timeout_s, connect=min(5.0, timeout_s)),
+        trust_env=False,
+        follow_redirects=False,
+    )
+    secrets_to_mask = [clean_key] if clean_key else []
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if clean_key and mode != "gemini":
+        headers["Authorization"] = (
+            clean_key if clean_key.lower().startswith("bearer ") else f"Bearer {clean_key}"
+        )
+    elif clean_key and mode == "gemini":
+        headers["x-goog-api-key"] = clean_key
+
+    async def _safe_get(
+        url: str, *, params: Mapping[str, Any] | None = None
+    ) -> httpx.Response:
+        resp = await client.get(
+            url,
+            params=params,
+            headers=headers,
+            timeout=timeout_s,
+            follow_redirects=False,
+        )
+        if resp.status_code in _REDIRECT_STATUSES:
+            raise NetGuardError(
+                "SSRF_REDIRECT_BLOCKED",
+                t(
+                    "northbridge.remote_list.redirect_blocked",
+                    lang=lang,
+                    status=resp.status_code,
+                ),
+                safe_url_summary=summarize_url_for_audit(url),
+            )
+        return resp
+
+    try:
+        if mode == "coze":
+            workspaces: list[dict[str, str]] = []
+            if clean_ws:
+                workspaces.append({"id": clean_ws, "name": clean_ws})
+            else:
+                ws_url = _join_catalog_url(validated_base, "/v1/workspaces")
+                r_ws = await _safe_get(ws_url, params={"page_num": 1, "page_size": 20})
+                if r_ws.status_code in {401, 403}:
+                    return {
+                        "ok": False,
+                        "supported": True,
+                        "code": "AUTH_FAILED",
+                        "recipe_id": clean_recipe or "coze-api",
+                        "target_field": "coze_bot_id",
+                        "count": 0,
+                        "items": [],
+                        "workspaces": [],
+                        "detail": t(
+                            "northbridge.remote_list.auth_failed",
+                            lang=lang,
+                            status=r_ws.status_code,
+                        ),
+                    }
+                if r_ws.status_code >= 400:
+                    return {
+                        "ok": False,
+                        "supported": True,
+                        "code": "UPSTREAM_HTTP_ERROR",
+                        "recipe_id": clean_recipe or "coze-api",
+                        "target_field": "coze_bot_id",
+                        "count": 0,
+                        "items": [],
+                        "workspaces": [],
+                        "detail": t(
+                            "northbridge.remote_list.http_error",
+                            lang=lang,
+                            status=r_ws.status_code,
+                        ),
+                    }
+                ws_payload = _parse_json_response(r_ws)
+                if not isinstance(ws_payload, Mapping):
+                    return {
+                        "ok": False,
+                        "supported": True,
+                        "code": "UPSTREAM_INVALID_RESPONSE",
+                        "recipe_id": clean_recipe or "coze-api",
+                        "target_field": "coze_bot_id",
+                        "count": 0,
+                        "items": [],
+                        "workspaces": [],
+                        "detail": t("northbridge.remote_list.invalid_response", lang=lang),
+                    }
+                coze_ws_err = _check_coze_business_error(
+                    ws_payload,
+                    recipe_id=clean_recipe or "coze-api",
+                    workspaces=[],
+                    secrets_to_mask=secrets_to_mask,
+                    lang=lang,
+                )
+                if coze_ws_err is not None:
+                    return coze_ws_err
+                raw_ws_data = ws_payload.get("data")
+                ws_data = raw_ws_data if isinstance(raw_ws_data, Mapping) else {}
+                raw_ws_list = (
+                    ws_data.get("workspaces")
+                    or ws_data.get("items")
+                    or ws_payload.get("workspaces")
+                    or []
+                )
+                if isinstance(raw_ws_list, Sequence) and not isinstance(raw_ws_list, (str, bytes)):
+                    for item in raw_ws_list[:10]:
+                        if not isinstance(item, Mapping):
+                            continue
+                        wid = str(item.get("id") or item.get("space_id") or "").strip()
+                        if not wid:
+                            continue
+                        wname = str(item.get("name") or item.get("space_name") or wid).strip()
+                        workspaces.append({"id": wid, "name": wname})
+
+            items: list[dict[str, Any]] = []
+            seen_bot_ids: set[str] = set()
+            first_ws_error: dict[str, Any] | None = None
+            any_ws_succeeded = False
+            for ws in workspaces[:5]:
+                wid = ws["id"]
+                wname = ws["name"]
+                bots_url = _join_catalog_url(validated_base, "/v1/space/published_bots_list")
+                r_bots = await _safe_get(
+                    bots_url,
+                    params={"space_id": wid, "page_index": 1, "page_size": 50},
+                )
+                if r_bots.status_code in {401, 403}:
+                    return {
+                        "ok": False,
+                        "supported": True,
+                        "code": "AUTH_FAILED",
+                        "recipe_id": clean_recipe or "coze-api",
+                        "target_field": "coze_bot_id",
+                        "count": 0,
+                        "items": [],
+                        "workspaces": workspaces,
+                        "detail": t(
+                            "northbridge.remote_list.auth_failed",
+                            lang=lang,
+                            status=r_bots.status_code,
+                        ),
+                    }
+                # 若旧路径 404，兼容探测 Coze 新版 /v1/bots?workspace_id=...
+                if r_bots.status_code == 404:
+                    alt_url = _join_catalog_url(validated_base, "/v1/bots")
+                    r_bots = await _safe_get(
+                        alt_url,
+                        params={"workspace_id": wid, "page_num": 1, "page_size": 50},
+                    )
+                    if r_bots.status_code in {401, 403}:
+                        return {
+                            "ok": False,
+                            "supported": True,
+                            "code": "AUTH_FAILED",
+                            "recipe_id": clean_recipe or "coze-api",
+                            "target_field": "coze_bot_id",
+                            "count": 0,
+                            "items": [],
+                            "workspaces": workspaces,
+                            "detail": t(
+                                "northbridge.remote_list.auth_failed",
+                                lang=lang,
+                                status=r_bots.status_code,
+                            ),
+                        }
+                if r_bots.status_code >= 400:
+                    if first_ws_error is None:
+                        first_ws_error = {
+                            "ok": False,
+                            "supported": True,
+                            "code": "UPSTREAM_HTTP_ERROR",
+                            "recipe_id": clean_recipe or "coze-api",
+                            "target_field": "coze_bot_id",
+                            "count": 0,
+                            "items": [],
+                            "workspaces": workspaces,
+                            "detail": t(
+                                "northbridge.remote_list.http_error",
+                                lang=lang,
+                                status=r_bots.status_code,
+                            ),
+                        }
+                    continue
+                b_payload = _parse_json_response(r_bots)
+                coze_bot_err = _check_coze_business_error(
+                    b_payload,
+                    recipe_id=clean_recipe or "coze-api",
+                    workspaces=workspaces,
+                    secrets_to_mask=secrets_to_mask,
+                    lang=lang,
+                )
+                if coze_bot_err is not None:
+                    if coze_bot_err["code"] == "AUTH_FAILED":
+                        return coze_bot_err
+                    if first_ws_error is None:
+                        first_ws_error = coze_bot_err
+                    continue
+                any_ws_succeeded = True
+                raw_b_data = b_payload.get("data") if isinstance(b_payload, Mapping) else None
+                b_data = raw_b_data if isinstance(raw_b_data, Mapping) else {}
+                raw_bots = (
+                    b_data.get("space_bots")
+                    or b_data.get("items")
+                    or b_data.get("bots")
+                    or []
+                )
+                if isinstance(raw_bots, Sequence) and not isinstance(raw_bots, (str, bytes)):
+                    for b in raw_bots[:50]:
+                        if not isinstance(b, Mapping):
+                            continue
+                        bid = str(b.get("bot_id") or b.get("id") or "").strip()
+                        if not bid or bid in seen_bot_ids:
+                            continue
+                        seen_bot_ids.add(bid)
+                        bname = str(b.get("bot_name") or b.get("name") or bid).strip()
+                        bdesc = str(b.get("description") or "").strip()[:160]
+                        items.append(
+                            {
+                                "id": bid,
+                                "name": bname,
+                                "description": bdesc,
+                                "kind": "assistant",
+                                "target_field": "coze_bot_id",
+                                "workspace_id": wid,
+                                "workspace_name": wname,
+                                "suggested_bot_id": _slugify_bot_id(bname or bid, "coze-bot"),
+                            }
+                        )
+            if not items and not any_ws_succeeded and first_ws_error is not None:
+                return first_ws_error
+            detail_msg = (
+                t("northbridge.remote_list.found_assistants", lang=lang, count=len(items))
+                if items
+                else t("northbridge.remote_list.empty", lang=lang)
+            )
+            return {
+                "ok": True,
+                "supported": True,
+                "recipe_id": clean_recipe or "coze-api",
+                "target_field": "coze_bot_id",
+                "count": len(items),
+                "items": items,
+                "workspaces": workspaces,
+                "detail": detail_msg,
+            }
+
+        if mode == "gemini":
+            models_url = _join_catalog_url(validated_base, "/models")
+            r_gem = await _safe_get(models_url)
+            if r_gem.status_code in {401, 403}:
+                return {
+                    "ok": False,
+                    "supported": True,
+                    "code": "AUTH_FAILED",
+                    "recipe_id": clean_recipe or "gemini-direct",
+                    "target_field": "model",
+                    "count": 0,
+                    "items": [],
+                    "workspaces": [],
+                    "detail": t(
+                        "northbridge.remote_list.auth_failed",
+                        lang=lang,
+                        status=r_gem.status_code,
+                    ),
+                }
+            if r_gem.status_code >= 400:
+                return {
+                    "ok": False,
+                    "supported": True,
+                    "code": "UPSTREAM_HTTP_ERROR",
+                    "recipe_id": clean_recipe or "gemini-direct",
+                    "target_field": "model",
+                    "count": 0,
+                    "items": [],
+                    "workspaces": [],
+                    "detail": t(
+                        "northbridge.remote_list.http_error",
+                        lang=lang,
+                        status=r_gem.status_code,
+                    ),
+                }
+            g_payload = r_gem.json() if r_gem.content else {}
+            raw_models = g_payload.get("models") if isinstance(g_payload, Mapping) else []
+            items = []
+            seen_ids: set[str] = set()
+            if isinstance(raw_models, Sequence) and not isinstance(raw_models, (str, bytes)):
+                for item in raw_models[:50]:
+                    if not isinstance(item, Mapping):
+                        continue
+                    methods = item.get("supportedGenerationMethods") or []
+                    if (
+                        isinstance(methods, Sequence)
+                        and methods
+                        and "generateContent" not in methods
+                    ):
+                        continue
+                    raw_name = str(item.get("name") or "").strip()
+                    mid = raw_name[7:] if raw_name.startswith("models/") else raw_name
+                    if not mid or mid in seen_ids:
+                        continue
+                    seen_ids.add(mid)
+                    items.append(
+                        {
+                            "id": mid,
+                            "name": str(item.get("displayName") or mid).strip(),
+                            "description": str(item.get("description") or "").strip()[:160],
+                            "kind": "model",
+                            "target_field": "model",
+                            "suggested_bot_id": _slugify_bot_id(mid, "gemini-bot"),
+                        }
+                    )
+            return {
+                "ok": True,
+                "supported": True,
+                "recipe_id": clean_recipe or "gemini-direct",
+                "target_field": "model",
+                "count": len(items),
+                "items": items,
+                "workspaces": [],
+                "detail": (
+                    t("northbridge.remote_list.found_models", lang=lang, count=len(items))
+                    if items
+                    else t("northbridge.remote_list.empty", lang=lang)
+                ),
+            }
+
+        if mode == "ollama":
+            tags_url = _join_catalog_url(validated_base, "/api/tags")
+            r_ol = await _safe_get(tags_url)
+            if r_ol.status_code == 404:
+                r_ol = await _safe_get(_join_catalog_url(validated_base, "/v1/models"))
+            if r_ol.status_code >= 400:
+                return {
+                    "ok": False,
+                    "supported": True,
+                    "code": "UPSTREAM_HTTP_ERROR",
+                    "recipe_id": "ollama",
+                    "target_field": "model",
+                    "count": 0,
+                    "items": [],
+                    "workspaces": [],
+                    "detail": t(
+                        "northbridge.remote_list.http_error",
+                        lang=lang,
+                        status=r_ol.status_code,
+                    ),
+                }
+            parsed_ol = r_ol.json() if r_ol.content else {}
+            model_names = _extract_models_from_payload(parsed_ol)
+            items = [
+                {
+                    "id": m,
+                    "name": m,
+                    "description": "",
+                    "kind": "model",
+                    "target_field": "model",
+                    "suggested_bot_id": _slugify_bot_id(m, "ollama-bot"),
+                }
+                for m in model_names[:50]
+            ]
+            return {
+                "ok": True,
+                "supported": True,
+                "recipe_id": "ollama",
+                "target_field": "model",
+                "count": len(items),
+                "items": items,
+                "workspaces": [],
+                "detail": (
+                    t("northbridge.remote_list.found_models", lang=lang, count=len(items))
+                    if items
+                    else t("northbridge.remote_list.empty", lang=lang)
+                ),
+            }
+
+        # 默认：OpenClaw / OpenAI 兼容服务（/v1/models）
+        models_url = _join_catalog_url(validated_base, "/v1/models")
+        r_m = await _safe_get(models_url)
+        if r_m.status_code in {401, 403}:
+            return {
+                "ok": False,
+                "supported": True,
+                "code": "AUTH_FAILED",
+                "recipe_id": clean_recipe or "openai-compatible",
+                "target_field": "model",
+                "count": 0,
+                "items": [],
+                "workspaces": [],
+                "detail": t(
+                    "northbridge.remote_list.auth_failed",
+                    lang=lang,
+                    status=r_m.status_code,
+                ),
+            }
+        if r_m.status_code >= 400:
+            return {
+                "ok": False,
+                "supported": True,
+                "code": "UPSTREAM_HTTP_ERROR",
+                "recipe_id": clean_recipe or "openai-compatible",
+                "target_field": "model",
+                "count": 0,
+                "items": [],
+                "workspaces": [],
+                "detail": t(
+                    "northbridge.remote_list.http_error",
+                    lang=lang,
+                    status=r_m.status_code,
+                ),
+            }
+        m_payload = r_m.json() if r_m.content else {}
+        raw_data = m_payload.get("data") if isinstance(m_payload, Mapping) else None
+        items = []
+        seen_ids = set()
+        if isinstance(raw_data, Sequence) and not isinstance(raw_data, (str, bytes)):
+            for entry in raw_data[:50]:
+                if not isinstance(entry, Mapping):
+                    continue
+                mid = str(entry.get("id") or "").strip()
+                if not mid or mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                mname = str(entry.get("name") or entry.get("display_name") or mid).strip()
+                owned = str(entry.get("owned_by") or "").strip()
+                desc = str(entry.get("description") or owned).strip()[:160]
+                is_assistant = clean_recipe == "openclaw" or "openclaw" in mid.lower()
+                items.append(
+                    {
+                        "id": mid,
+                        "name": mname,
+                        "description": desc,
+                        "kind": "assistant" if is_assistant else "model",
+                        "target_field": "model",
+                        "suggested_bot_id": _slugify_bot_id(
+                            mname or mid, clean_recipe or "openai-bot"
+                        ),
+                    }
+                )
+        if not items:
+            for mid in _extract_models_from_payload(m_payload):
+                if mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                items.append(
+                    {
+                        "id": mid,
+                        "name": mid,
+                        "description": "",
+                        "kind": "assistant" if clean_recipe == "openclaw" else "model",
+                        "target_field": "model",
+                        "suggested_bot_id": _slugify_bot_id(mid, clean_recipe or "openai-bot"),
+                    }
+                )
+        return {
+            "ok": True,
+            "supported": True,
+            "recipe_id": clean_recipe or "openai-compatible",
+            "target_field": "model",
+            "count": len(items),
+            "items": items,
+            "workspaces": [],
+            "detail": (
+                t("northbridge.remote_list.found_models", lang=lang, count=len(items))
+                if items
+                else t("northbridge.remote_list.empty", lang=lang)
+            ),
+        }
+    except NetGuardError:
+        raise
+    except ValueError:
+        return {
+            "ok": False,
+            "supported": True,
+            "code": "UPSTREAM_INVALID_RESPONSE",
+            "recipe_id": clean_recipe or mode,
+            "target_field": "coze_bot_id" if mode == "coze" else "model",
+            "count": 0,
+            "items": [],
+            "workspaces": [],
+            "detail": t("northbridge.remote_list.invalid_response", lang=lang),
+        }
+    except httpx.HTTPError as exc:
+        safe_err = _sanitize_remote_error(str(exc), secrets_to_mask)
+        return {
+            "ok": False,
+            "supported": True,
+            "code": "NETWORK_ERROR",
+            "recipe_id": clean_recipe or mode,
+            "target_field": "coze_bot_id" if mode == "coze" else "model",
+            "count": 0,
+            "items": [],
+            "workspaces": [],
+            "detail": t("northbridge.remote_list.network_error", lang=lang, error=safe_err),
+        }
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
 __all__ = [
     "DiscoveredBotCandidate",
     "discover_local_bots",
+    "list_remote_assistants",
     "sniff_bot_url",
+    "validate_remote_catalog_url",
 ]

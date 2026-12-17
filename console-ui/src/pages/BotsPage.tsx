@@ -36,7 +36,12 @@ import {
 } from "@/components/PanelPrimitives";
 import { NorthbridgeAddBotDialog } from "@/components/NorthbridgeAddBotDialog";
 import { useConsoleStore } from "@/lib/useConsoleStore";
-import { playAudioBase64, type BotCardItem, type SchemaProperty } from "@/lib/consoleBridge";
+import {
+  playAudioBase64,
+  type BotCardItem,
+  type RemoteAssistantItem,
+  type SchemaProperty,
+} from "@/lib/consoleBridge";
 import { cn } from "@/lib/utils";
 
 interface AliasRow {
@@ -245,6 +250,11 @@ export function BotsPage() {
   const [editValues, setEditValues] = useState<Record<string, unknown>>({});
   const [clearSecrets, setClearSecrets] = useState<Set<string>>(new Set());
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [editRemoteFetching, setEditRemoteFetching] = useState(false);
+  const [editRemoteItems, setEditRemoteItems] = useState<RemoteAssistantItem[]>([]);
+  const [editRemoteHint, setEditRemoteHint] = useState<string | null>(null);
+  const [editRemoteOk, setEditRemoteOk] = useState(true);
+  const [editRemoteWorkspace, setEditRemoteWorkspace] = useState("");
   const [testingBotId, setTestingBotId] = useState<string | null>(null);
   const [greetingBotId, setGreetingBotId] = useState<string | null>(null);
   const [testFeedback, setTestFeedback] = useState<Record<string, { ok: boolean; text: string }>>(
@@ -299,6 +309,52 @@ export function BotsPage() {
     setEditValues(merged);
     setClearSecrets(new Set());
     setShowAdvanced(false);
+    setEditRemoteItems([]);
+    setEditRemoteHint(null);
+    setEditRemoteOk(true);
+    setEditRemoteWorkspace("");
+  };
+
+  const handleFetchEditRemoteAssistants = async () => {
+    if (!editingBot) return;
+    setEditRemoteFetching(true);
+    setEditRemoteHint(null);
+    try {
+      const baseUrl = String(
+        editValues.base_url || editValues.api_base || editValues.api_base_url || "",
+      ).trim();
+      const apiKey = String(
+        editValues.api_key ||
+          editValues.token ||
+          editValues.access_token ||
+          editValues.auth_token ||
+          "",
+      ).trim();
+      const res = await api.listRemoteAssistants({
+        recipe_id: editingBot.recipe_id || editingBot.template_id || editingBot.bot_id,
+        bot_id: editingBot.bot_id,
+        base_url: baseUrl || undefined,
+        api_key: apiKey || undefined,
+        workspace_id: editRemoteWorkspace.trim() || undefined,
+      });
+      setEditRemoteItems(res.items || []);
+      setEditRemoteHint(res.detail || null);
+      setEditRemoteOk(Boolean(res.ok));
+      if (res.ok && res.supported && (res.items || []).length > 0) {
+        toast.success(res.detail);
+      } else if (!res.ok) {
+        toast.error(res.detail || t("nb.remoteFetchFailed"));
+      } else {
+        toast.info(res.detail || t("nb.remoteManualFallback"));
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t("nb.remoteFetchFailed");
+      setEditRemoteOk(false);
+      setEditRemoteHint(msg);
+      toast.error(msg);
+    } finally {
+      setEditRemoteFetching(false);
+    }
   };
 
   const handleSaveBot = async () => {
@@ -451,6 +507,27 @@ export function BotsPage() {
 
   const editingProps = editingBot?.config_schema?.properties || {};
   const editingRequired = editingBot?.config_schema?.required || [];
+  const canFetchEditRemote = Boolean(
+    editingBot &&
+      (editingBot.recipe_id === "coze-api" ||
+        editingBot.recipe_id === "openclaw" ||
+        editingBot.recipe_id === "openai-compatible" ||
+        editingBot.recipe_id === "ollama" ||
+        editingBot.recipe_id === "open-webui" ||
+        editingBot.recipe_id === "fastgpt" ||
+        editingBot.recipe_id === "gemini-direct" ||
+        editingBot.bot_id === "coze" ||
+        editingBot.template_id === "coze" ||
+        "coze_bot_id" in editingProps ||
+        "model" in editingProps),
+  );
+  const isEditCoze = Boolean(
+    editingBot &&
+      (editingBot.recipe_id === "coze-api" ||
+        editingBot.bot_id === "coze" ||
+        editingBot.template_id === "coze" ||
+        "coze_bot_id" in editingProps),
+  );
   const essentialProps: Record<string, SchemaProperty> = {};
   const advancedProps: Record<string, SchemaProperty> = {};
   for (const [k, prop] of Object.entries(editingProps)) {
@@ -495,11 +572,46 @@ export function BotsPage() {
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {bots.map((bot) => {
             const fb = testFeedback[bot.bot_id];
-            const healthTone = !bot.enabled
-              ? "neutral"
-              : bot.health?.ok
-                ? "ok"
-                : "warn";
+            const availStatus = !bot.enabled
+              ? "disabled"
+              : bot.health?.availability_status || (bot.loaded ? "loaded" : "unconfigured");
+            const isLocalOnlyOffline =
+              bot.deployment_scope === "local_only" &&
+              (!bot.health?.ok ||
+                availStatus === "disabled" ||
+                availStatus === "error" ||
+                availStatus === "unconfigured" ||
+                availStatus === "degraded");
+            const healthTone: "ok" | "warn" | "error" | "neutral" = isLocalOnlyOffline
+              ? availStatus === "error"
+                ? "error"
+                : "warn"
+              : availStatus === "disabled" || availStatus === "loaded"
+                ? "neutral"
+                : availStatus === "verified" || availStatus === "reachable"
+                  ? "ok"
+                  : availStatus === "error"
+                    ? "error"
+                    : "warn";
+            const statusLabel = isLocalOnlyOffline
+              ? t("bots.localOfflineStatus")
+              : availStatus === "disabled"
+                ? t("common.disabled")
+                : availStatus === "verified"
+                  ? t("bots.avail.verified")
+                  : availStatus === "reachable"
+                    ? t("bots.avail.reachable")
+                    : availStatus === "loaded"
+                      ? t("bots.avail.loaded")
+                      : availStatus === "stale"
+                        ? t("bots.avail.stale")
+                        : availStatus === "unconfigured"
+                          ? t("bots.avail.unconfigured")
+                          : availStatus === "degraded"
+                            ? t("bots.avail.degraded")
+                            : availStatus === "error"
+                              ? bot.health?.detail || t("bots.avail.error")
+                              : bot.health?.detail || t("bots.pendingConfig");
             return (
               <article
                 key={bot.bot_id}
@@ -533,6 +645,32 @@ export function BotsPage() {
                             {t("bots.customBadge")}
                           </span>
                         ) : null}
+                        {bot.deployment_scope ? (
+                          <span
+                            title={
+                              bot.deployment_scope_hint ||
+                              (bot.deployment_scope === "local_only"
+                                ? t("bots.scope.localOnlyHint")
+                                : bot.deployment_scope === "lan"
+                                  ? t("bots.scope.lanHint")
+                                  : t("bots.scope.cloudHint"))
+                            }
+                            className={cn(
+                              "rounded-full px-2 py-0.5 font-sans text-[11px] font-medium",
+                              bot.deployment_scope === "cloud"
+                                ? "bg-emerald-500/14 text-emerald-700 dark:bg-emerald-400/20 dark:text-emerald-300"
+                                : bot.deployment_scope === "lan"
+                                  ? "bg-sky-500/14 text-sky-700 dark:bg-sky-400/20 dark:text-sky-300"
+                                  : "bg-amber-500/16 text-amber-800 dark:bg-amber-400/20 dark:text-amber-200",
+                            )}
+                          >
+                            {bot.deployment_scope === "cloud"
+                              ? t("bots.scope.cloud")
+                              : bot.deployment_scope === "lan"
+                                ? t("bots.scope.lan")
+                                : t("bots.scope.local_only")}
+                          </span>
+                        ) : null}
                       </div>
                     </div>
 
@@ -549,17 +687,16 @@ export function BotsPage() {
                     {bot.description || t("bots.defaultDesc")}
                   </p>
 
+                  {bot.deployment_scope === "local_only" ? (
+                    <div className="rounded-xl border border-amber-500/25 bg-amber-500/[0.08] px-3 py-1.5 text-[11.5px] leading-snug text-amber-800 dark:text-amber-200">
+                      {isLocalOnlyOffline || availStatus === "loaded"
+                        ? t("bots.localOfflineWarn")
+                        : t("bots.scope.localOnlyHint")}
+                    </div>
+                  ) : null}
+
                   <div className="flex items-center justify-between gap-2 pt-0.5">
-                    <StatusDotLabel
-                      tone={healthTone}
-                      label={
-                        !bot.enabled
-                          ? t("common.disabled")
-                          : bot.health?.ok
-                            ? t("bots.testOkSimple")
-                            : bot.health?.detail || t("bots.pendingConfig")
-                      }
-                    />
+                    <StatusDotLabel tone={healthTone} label={statusLabel} />
                   </div>
 
                   {fb ? (
@@ -813,6 +950,93 @@ export function BotsPage() {
               </div>
 
               {/* 核心字段 */}
+              {canFetchEditRemote ? (
+                <div className="space-y-2.5 rounded-2xl border border-sky-500/20 bg-sky-500/[0.05] p-3.5 dark:border-sky-400/20 dark:bg-sky-400/[0.06]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[12.5px] font-semibold text-slate-900 dark:text-white">
+                        {t("nb.remoteFetchTitle")}
+                      </div>
+                      <p className="text-[11.5px] text-slate-600 dark:text-slate-400">
+                        {t("nb.remoteFetchDesc")}
+                      </p>
+                    </div>
+                    <GlassButton
+                      size="sm"
+                      material="tinted"
+                      className="shrink-0 bg-slate-900 text-white dark:bg-sky-500 dark:text-white"
+                      disabled={editRemoteFetching}
+                      onClick={() => void handleFetchEditRemoteAssistants()}
+                    >
+                      {editRemoteFetching ? t("nb.remoteFetching") : t("nb.remoteFetchBtn")}
+                    </GlassButton>
+                  </div>
+                  {isEditCoze ? (
+                    <GlassInput
+                      size="sm"
+                      material="clear"
+                      className="w-full"
+                      value={editRemoteWorkspace}
+                      onValueChange={setEditRemoteWorkspace}
+                      placeholder={t("nb.remoteWorkspacePlaceholder")}
+                      clearLabel={t("common.clear")}
+                    />
+                  ) : null}
+                  {editRemoteHint ? (
+                    <p
+                      className={cn(
+                        "rounded-xl px-2.5 py-1.5 text-xs",
+                        editRemoteOk
+                          ? "text-slate-700 dark:text-slate-300"
+                          : "border border-rose-500/25 bg-rose-500/[0.08] text-rose-700 dark:text-rose-200",
+                      )}
+                    >
+                      {editRemoteHint}
+                    </p>
+                  ) : null}
+                  {editRemoteItems.length > 0 ? (
+                    <div className="grid max-h-44 grid-cols-1 gap-1.5 overflow-y-auto sm:grid-cols-2">
+                      {editRemoteItems.map((item) => {
+                        const rawTarget = item.target_field || "";
+                        const targetField =
+                          rawTarget && rawTarget in editingProps
+                            ? rawTarget
+                            : "coze_bot_id" in editingProps
+                              ? "coze_bot_id"
+                              : "bot_id" in editingProps
+                                ? "bot_id"
+                                : "model";
+                        const active = String(editValues[targetField] || "") === item.id;
+                        return (
+                          <button
+                            key={`${item.workspace_id || ""}:${item.id}`}
+                            type="button"
+                            onClick={() => {
+                              setEditValues((prev) => ({ ...prev, [targetField]: item.id }));
+                              toast.success(t("nb.remotePickedToast", { name: item.name || item.id }));
+                            }}
+                            className={cn(
+                              "cursor-pointer rounded-xl border px-3 py-2 text-left transition-colors",
+                              active
+                                ? "border-sky-500 bg-sky-500/15 text-sky-900 dark:text-sky-100"
+                                : "border-slate-900/[0.08] bg-white/80 hover:border-sky-500/40 dark:border-white/[0.1] dark:bg-white/[0.05]",
+                            )}
+                          >
+                            <div className="truncate text-xs font-semibold text-slate-900 dark:text-white">
+                              {item.name || item.id}
+                            </div>
+                            <div className="truncate font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                              {item.id}
+                              {item.workspace_name ? ` · ${item.workspace_name}` : ""}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
               {Object.keys(essentialProps).length > 0 ? (
                 <div className="space-y-4">
                   <div className="text-[13px] font-semibold text-slate-800 dark:text-slate-200">

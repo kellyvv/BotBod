@@ -7,7 +7,14 @@ import * as rawDevSettings from "../../../web/device-settings.js";
 import * as rawPacedSerial from "../../../web/paced-serial.js";
 
 export type ConsoleLang = "zh-CN" | "en" | "ja";
-export type ConsolePage = "wizard" | "bots" | "devices" | "voice" | "security" | "stream";
+export type ConsolePage =
+  | "wizard"
+  | "bots"
+  | "devices"
+  | "companion"
+  | "voice"
+  | "security"
+  | "stream";
 
 export interface ConsoleApiClient {
   getCsrfToken: () => string;
@@ -55,6 +62,13 @@ export interface ConsoleApiClient {
   getNorthbridgeRecipes: () => Promise<NorthbridgeCatalogData>;
   discoverLocalBots: () => Promise<LocalDiscoveryResponse>;
   sniffBotUrl: (payload: { url: string; api_key?: string }) => Promise<SniffUrlResponse>;
+  listRemoteAssistants: (payload: {
+    recipe_id?: string;
+    bot_id?: string;
+    base_url?: string;
+    api_key?: string;
+    workspace_id?: string;
+  }) => Promise<RemoteAssistantsResponse>;
   getBots: () => Promise<BotsResponse>;
   createBot: (payload: {
     bot_id: string;
@@ -109,6 +123,8 @@ export interface ConsoleApiClient {
     nodeId: string,
     payload: {
       active_bot_id?: string;
+      allowed_bots?: string[] | null;
+      allowed_bots_restricted?: boolean;
       dnd_enabled?: boolean;
       camera_authorized?: boolean;
     },
@@ -167,6 +183,155 @@ export interface ConsoleApiClient {
   verifySecurityAudit: () => Promise<AuditVerifyResponse>;
   getStreamHistory: (params?: { limit?: number }) => Promise<{ events?: StreamEventItem[] }>;
   runDiagnostics: () => Promise<DiagnosticsResponse>;
+  getEvolutionOverview: () => Promise<EvolutionOverviewData>;
+  getDeviceGrants: () => Promise<{ ok: boolean; device_grants: DeviceGrantItem[] }>;
+  updateDeviceGrant: (
+    nodeId: string,
+    payload: {
+      can_speak?: boolean;
+      can_display?: boolean;
+      can_approve?: boolean;
+      can_handoff?: boolean;
+    },
+  ) => Promise<{ ok: boolean; grant: DeviceGrantItem }>;
+  updateCompanionProfile: (payload: {
+    display_name?: string;
+    persona_style?: string;
+    voice_pref?: string;
+    active_avatar_pack?: string;
+    proactive_enabled?: boolean;
+    quiet_start_hour?: number | null;
+    quiet_end_hour?: number | null;
+    clear_quiet_hours?: boolean;
+  }) => Promise<{ ok: boolean; profile: CompanionProfileData }>;
+  setPlayoutBuffer: (payload: {
+    node_id: string;
+    prebuf_ms: number;
+    rebuf_ms?: number | null;
+    short_eos_immediate?: boolean;
+    reason?: string;
+  }) => Promise<{ ok: boolean; config: Record<string, unknown> }>;
+  sendProactiveNotice: (payload: {
+    node_id: string;
+    title: string;
+    summary: string;
+    category?: "reply" | "proactive" | "approval" | "focus" | "build";
+    urgency?: "low" | "normal" | "high" | "critical";
+    hour_24?: number | null;
+    silent_only?: boolean | null;
+    wake_screen?: boolean | null;
+    speak_when_allowed?: boolean;
+  }) => Promise<{ ok: boolean; notice: ProactiveNoticeResult; delivered?: boolean }>;
+  getEvolutionJobs: (params?: {
+    node_id?: string;
+    status?: string;
+    limit?: number;
+  }) => Promise<{ ok: boolean; jobs: EvolutionJobItem[]; focus_sessions: FocusSessionItem[] }>;
+  startFocusSession: (payload: {
+    node_id: string;
+    duration_sec: number;
+    purpose: string;
+  }) => Promise<{ ok: boolean; focus_session: FocusSessionItem; job: EvolutionJobItem }>;
+  completeFocusSession: (
+    sessionId: string,
+    opts?: { cancelled?: boolean },
+  ) => Promise<{ ok: boolean; result: FocusCompletionResultData }>;
+  createBuildWatch: (payload: {
+    project: string;
+    build_number: string;
+    target_node_id: string;
+    source?: string;
+    bot_id?: string;
+    require_confirm?: boolean;
+    allowed_followup_bots?: string[];
+  }) => Promise<{ ok: boolean; result: { job?: EvolutionJobItem } }>;
+  ingestBuildEvent: (payload: {
+    source?: string;
+    source_event_id: string;
+    project: string;
+    build_number: string;
+    outcome: string;
+    error_reason?: string;
+    target_node_id: string;
+    watch_job_id?: string | null;
+    local_hour?: number | null;
+    device_dnd?: boolean;
+  }) => Promise<{
+    ok: boolean;
+    ingest: { job: EvolutionJobItem; silent_only: boolean; wake_screen: boolean };
+    rule_matches: Array<Record<string, unknown>>;
+  }>;
+  ackJob: (
+    jobId: string,
+    payload?: { ack_text?: string; ack_node_id?: string },
+  ) => Promise<{ ok: boolean; result: Record<string, unknown> }>;
+  cancelJob: (jobId: string) => Promise<{ ok: boolean; result: Record<string, unknown> }>;
+  handoffJob: (
+    jobId: string,
+    payload: { new_node_id: string },
+  ) => Promise<{ ok: boolean; result: Record<string, unknown> }>;
+  queryJobFollowup: (params: {
+    query: string;
+    bot_id?: string;
+    node_id?: string;
+    cross_device_grant?: boolean;
+  }) => Promise<{ ok: boolean; followup: FollowupReportData }>;
+  getEvolutionRules: () => Promise<{ ok: boolean; rules: AutomationRuleItem[] }>;
+  compileRule: (payload: {
+    natural_text: string;
+    trigger_type?: string | null;
+    name?: string | null;
+  }) => Promise<{ ok: boolean; draft: Record<string, unknown>; preview: RulePreviewData }>;
+  saveRule: (payload: {
+    natural_text: string;
+    trigger_type?: string | null;
+    name?: string | null;
+    dependent_memory_ids?: string[];
+    activate?: boolean;
+    allow_promote_one_shot?: boolean;
+  }) => Promise<{ ok: boolean; rule: AutomationRuleItem }>;
+  toggleRule: (
+    ruleId: string,
+    action: "pause" | "resume",
+  ) => Promise<{ ok: boolean; rule: AutomationRuleItem }>;
+  deleteRule: (ruleId: string) => Promise<{ ok: boolean; deleted: boolean }>;
+  classifyControlIntent: (payload: {
+    utterance: string;
+  }) => Promise<{ ok: boolean; intent: ControlIntentResultData }>;
+  getLongMemories: (params?: {
+    category?: string;
+    confirmed_only?: boolean;
+  }) => Promise<{ ok: boolean; memories: LongMemoryItem[] }>;
+  proposeLongMemory: (payload: {
+    category: string;
+    content: string;
+    key_name?: string;
+    confirm_immediately?: boolean;
+  }) => Promise<{ ok: boolean; memory: LongMemoryItem }>;
+  confirmLongMemory: (memoryId: string) => Promise<{ ok: boolean; memory: LongMemoryItem }>;
+  correctLongMemory: (
+    memoryId: string,
+    payload: { content?: string; key_name?: string },
+  ) => Promise<{ ok: boolean; memory: LongMemoryItem }>;
+  deleteLongMemory: (
+    memoryId: string,
+  ) => Promise<{ ok: boolean; receipt: { deleted: boolean; paused_rule_ids: string[] } }>;
+  exportLongMemories: () => Promise<{ ok: boolean; export: Record<string, unknown> }>;
+  getCollaborations: () => Promise<{ ok: boolean; collaborations: CollaborationSessionItem[] }>;
+  proposeCollaboration: (payload: {
+    goal: string;
+    shared_summary: string;
+    roles: Array<{ bot_id: string; role: string; instruction: string }>;
+    node_id?: string;
+  }) => Promise<{ ok: boolean; session: CollaborationSessionItem }>;
+  approveCollaboration: (
+    collabId: string,
+    payload: { approval_id?: string; approved: boolean; timeout_s?: number },
+  ) => Promise<{ ok: boolean; session: CollaborationSessionItem }>;
+  followupCollaboration: (
+    collabId: string,
+    payload: { target_bot_id: string; question: string; timeout_s?: number },
+  ) => Promise<{ ok: boolean; followup: Record<string, unknown> }>;
 }
 
 export interface BootstrapStatus {
@@ -386,6 +551,29 @@ export interface SniffUrlResponse {
   };
 }
 
+export interface RemoteAssistantItem {
+  id: string;
+  name: string;
+  description?: string;
+  kind?: "assistant" | "model";
+  target_field?: string;
+  workspace_id?: string;
+  workspace_name?: string;
+  suggested_bot_id?: string;
+}
+
+export interface RemoteAssistantsResponse {
+  ok: boolean;
+  supported: boolean;
+  code?: string;
+  recipe_id?: string | null;
+  target_field?: string | null;
+  count: number;
+  items: RemoteAssistantItem[];
+  workspaces?: Array<{ id: string; name: string }>;
+  detail: string;
+}
+
 export interface GreetBotResponse {
   ok: boolean;
   bot_id: string;
@@ -406,6 +594,10 @@ export interface BotCardItem {
   recipe_id?: string | null;
   driver?: string | null;
   driver_label?: string;
+  deployment_scope?: "cloud" | "lan" | "local_only";
+  works_without_pc?: boolean;
+  deployment_scope_label?: string;
+  deployment_scope_hint?: string;
   enabled: boolean;
   loaded: boolean;
   is_default: boolean;
@@ -426,6 +618,9 @@ export interface BotCardItem {
   health: {
     ok: boolean;
     detail: string;
+    availability_status?: string;
+    last_probe_at_ms?: number | null;
+    last_success_at_ms?: number | null;
   };
 }
 
@@ -454,6 +649,8 @@ export interface DeviceItem {
   online: boolean;
   pending_activation: boolean;
   active_bot_id: string | null;
+  allowed_bots?: string[];
+  allowed_bots_restricted?: boolean;
   firmware_version: string;
   dnd_enabled: boolean;
   camera_authorized: boolean;
@@ -715,6 +912,219 @@ export interface DiagnosticsResponse {
   checks: DiagnosticCheckItem[];
 }
 
+export interface CompanionProfileData {
+  companion_id: string;
+  display_name: string;
+  persona_style: string;
+  voice_pref: string;
+  active_avatar_pack: string;
+  proactive_enabled: boolean;
+  quiet_start_hour: number | null;
+  quiet_end_hour: number | null;
+  updated_at_ms?: number;
+}
+
+export interface PlayoutNodeItem {
+  node_id: string;
+  display_name: string;
+  online: boolean;
+  prebuf_ms: number;
+  rebuf_ms: number;
+  playout: {
+    generation?: number;
+    played_samples?: number;
+    played_ms?: number;
+    total_sent_samples?: number;
+    total_sent_ms?: number;
+    buffer_ms?: number;
+    underruns?: number;
+    active?: boolean;
+    stopped_by_user?: boolean;
+    completed?: boolean;
+    message_id?: string;
+    turn_id?: string;
+    subtitle_chars_total?: number;
+    subtitle_cursor_chars?: number;
+  } | null;
+}
+
+export interface ProactiveNoticeResult {
+  notice_id: string;
+  title: string;
+  summary: string;
+  silent_only: boolean;
+  wake_screen: boolean;
+  category?: "reply" | "proactive" | "approval" | "focus" | "build";
+  urgency?: "low" | "normal" | "high" | "critical";
+}
+
+export interface EvolutionJobItem {
+  job_id: string;
+  kind: string;
+  purpose: string;
+  status: string;
+  version: number;
+  target_node_id: string;
+  task_fact: {
+    status: string;
+    summary: string;
+    error_reason?: string;
+    project?: string;
+    build_number?: string;
+  };
+  notify_fact: {
+    delivery_state: string;
+    summary: string;
+    node_id?: string;
+    silent_only?: boolean;
+    wake_screen?: boolean;
+  };
+  user_ack: {
+    acknowledged: boolean;
+    ack_text?: string;
+    ack_node_id?: string;
+  };
+  updated_at_ms?: number;
+}
+
+export interface FocusSessionItem {
+  session_id: string;
+  job_id: string;
+  node_id: string;
+  purpose: string;
+  duration_sec: number;
+  status: string;
+  buffered_count?: number;
+}
+
+export interface FocusCompletionResultData {
+  session: FocusSessionItem;
+  summary_text: string;
+  summary_items?: Array<Record<string, unknown>>;
+}
+
+export interface FollowupReportData {
+  allowed: boolean;
+  reason: string;
+  job_id: string;
+  kind?: string;
+  summary?: string;
+  task_fact?: Record<string, unknown>;
+  notify_fact?: Record<string, unknown>;
+  user_ack?: Record<string, unknown>;
+}
+
+export interface RulePreviewBranch {
+  branch: string;
+  sample_event: Record<string, unknown>;
+  target_nodes: string[];
+  display_text: string;
+  speak_text: string;
+  will_speak: boolean;
+  will_display: boolean;
+  wake_screen: boolean;
+  badge_only: boolean;
+  data_accessed: string[];
+  explanation: string;
+}
+
+export interface RulePreviewData {
+  rule_name: string;
+  trigger_type: string;
+  is_one_shot: boolean;
+  expires_at_ms: number | null;
+  branches: Record<string, RulePreviewBranch>;
+  warnings: string[];
+}
+
+export interface AutomationRuleItem {
+  rule_id: string;
+  name: string;
+  natural_text: string;
+  trigger_type: string;
+  status: string;
+  version: number;
+  dependent_memory_ids?: string[];
+  updated_at_ms?: number;
+}
+
+export interface ControlIntentResultData {
+  intent: string;
+  utterance: string;
+  scope_effects: string[];
+  preserved_items: string[];
+  requires_disambiguation: boolean;
+  candidate_rule_ids: string[];
+  candidate_rules: Array<Record<string, unknown>>;
+  candidate_memory_ids: string[];
+  confidence: number;
+}
+
+export interface LongMemoryItem {
+  memory_id: string;
+  category: string;
+  key_name: string;
+  content: string;
+  confirmed_by_user: boolean;
+  source?: string;
+  updated_at_ms?: number;
+}
+
+export interface CollaborationDivergenceItem {
+  type?: string;
+  topic?: string;
+  reported_by?: string;
+  role?: string;
+  statement?: string;
+  positions?: Array<{ bot_id?: string; role?: string; statement?: string }>;
+}
+
+export interface CollaborationMissingRoleItem {
+  bot_id?: string;
+  role?: string;
+  status?: string;
+  reason?: string;
+}
+
+export interface CollaborationSessionItem {
+  collab_id: string;
+  goal: string;
+  shared_summary: string;
+  status: string;
+  approval_id?: string;
+  roles: Array<{ bot_id: string; role: string; instruction: string }>;
+  synthesis?: {
+    consensus?: string[];
+    divergences?: CollaborationDivergenceItem[];
+    missing_roles?: CollaborationMissingRoleItem[];
+    summary_text?: string;
+  } | null;
+  updated_at_ms?: number;
+}
+
+export interface DeviceGrantItem {
+  node_id: string;
+  companion_id: string;
+  can_speak: boolean;
+  can_display: boolean;
+  can_approve: boolean;
+  can_handoff: boolean;
+  updated_at_ms?: number;
+}
+
+export interface EvolutionOverviewData {
+  ok: boolean;
+  profile: CompanionProfileData;
+  device_grants?: DeviceGrantItem[];
+  playout_nodes: PlayoutNodeItem[];
+  voice_traces: Array<Record<string, unknown>>;
+  jobs: EvolutionJobItem[];
+  focus_sessions: FocusSessionItem[];
+  rules: AutomationRuleItem[];
+  memories: LongMemoryItem[];
+  collaborations: CollaborationSessionItem[];
+}
+
 export function createConsoleApi(opts: {
   baseUrl?: string;
   onUnauthorized?: (err: unknown) => void;
@@ -782,7 +1192,11 @@ export const serialProv = {
     port: unknown,
     payload: Record<string, unknown>,
     opts?: Record<string, unknown>,
-  ) => Promise<unknown>,
+  ) => Promise<{
+    confirmed?: boolean;
+    unconfirmedSteps?: string[];
+    steps?: Record<string, string>;
+  } | void>,
   DeviceSettingsSession: rawDevSettings.DeviceSettingsSession as unknown as new (
     port: unknown,
     opts?: Record<string, unknown>,

@@ -5,6 +5,7 @@ import {
   ArrowUpRight01Icon,
   BotIcon,
   Cancel01Icon,
+  Clock01Icon,
   CpuIcon,
   FlashIcon,
   Logout01Icon,
@@ -47,6 +48,7 @@ const NAV_ITEMS: NavItemDef[] = [
   { id: "wizard", labelKey: "nav.wizard", icon: SparklesIcon },
   { id: "bots", labelKey: "nav.bots", icon: BotIcon },
   { id: "devices", labelKey: "nav.devices", icon: CpuIcon },
+  { id: "companion", labelKey: "nav.companion", icon: Clock01Icon },
   { id: "voice", labelKey: "nav.voice", icon: VoiceIcon },
   { id: "security", labelKey: "nav.security", icon: Shield01Icon },
   { id: "stream", labelKey: "nav.stream", icon: Activity01Icon },
@@ -73,14 +75,24 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [dndBusy, setDndBusy] = useState(false);
 
   const hubName = overview?.hub_name || bootstrap?.hub_name || "BotBod Hub";
-  const health = overview?.health || "ok";
-  const healthTone = health === "ok" ? "ok" : health === "warn" ? "warn" : "error";
+  // 概览接口缺失或失败时必须如实显示未知态，禁止默认伪造健康 ok
+  const health = overview?.health || "unknown";
+  const healthTone =
+    health === "ok"
+      ? "ok"
+      : health === "warn"
+        ? "warn"
+        : health === "error"
+          ? "error"
+          : "neutral";
   const healthLabel =
     health === "ok"
       ? t("top.health.ok")
       : health === "warn"
         ? t("top.health.warn")
-        : t("top.health.error");
+        : health === "error"
+          ? t("top.health.error")
+          : t("top.health.unknown");
   const dndEnabled = Boolean(security?.dnd_enabled ?? overview?.dnd_enabled);
   const pendingCount = overview?.counts?.pending_approvals ?? security?.pending_approvals?.length ?? 0;
 

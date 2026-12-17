@@ -256,7 +256,8 @@ static void record_present_ts(int64_t present_us) {
             return;
         }
         int64_t dt = present_us - s_perf.last_present_us;
-        if (dt > 0 && dt < 2000000LL) {
+        /* 放宽至 30 秒，避免 >=2 秒的真实冻结尖峰被静默吞掉；休眠唤醒会主动调用 botbod_perf_reset() */
+        if (dt > 0 && dt < 30000000LL) {
             uint32_t dt_u32 = (uint32_t)dt;
             if (s_present_samples) {
                 s_present_samples[s_perf.present_head] = dt_u32;
@@ -289,7 +290,8 @@ void botbod_perf_record_frame(uint32_t render_us, uint32_t swap_us,
     } else if (s_perf.last_frame_us > 0) {
         if (now_us > s_perf.last_frame_us) {
             int64_t dt = now_us - s_perf.last_frame_us;
-            if (dt < 2000000LL) {
+            /* 放宽至 30 秒，避免 >=2 秒的真实冻结尖峰被静默吞掉；休眠唤醒会主动调用 botbod_perf_reset() */
+            if (dt < 30000000LL) {
                 uint32_t dt_u32 = (uint32_t)dt;
                 if (s_perf_samples) {
                     s_perf_samples[s_perf.sample_head] = dt_u32;

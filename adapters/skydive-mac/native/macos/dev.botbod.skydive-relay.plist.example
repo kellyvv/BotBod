@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  SPDX-License-Identifier: Apache-2.0
+  BotBod Skydive for Mac 反向加密出站代理 macOS launchd 图形登录态模板。
+
+  使用步骤：
+  1. 复制到 ~/Library/LaunchAgents/dev.botbod.skydive-relay.plist
+  2. 将全部 /PATH/TO/... 与 hub.example.com 替换为实际绝对路径与云端中枢域名
+  3. 确保令牌文件仅包含单行高熵令牌且权限为 chmod 600（严禁在此 plist 中写入明文令牌）
+  4. 如为无麦克风的云端 Mac，可在下方 ProgramArguments 中追加 disable-voice 开关
+  5. 执行 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.botbod.skydive-relay.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.botbod.skydive-relay</string>
+
+  <!-- 必须在图形登录态 Aqua 会话中运行，否则无法访问辅助功能与桌面窗口 -->
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/PATH/TO/BotBuddy/.venv/bin/python</string>
+    <string>-m</string>
+    <string>botbod_adapter_skydive_mac.relay</string>
+    <string>--hub-url</string>
+    <string>wss://hub.example.com/ws/edge/v1/skydive-mac</string>
+    <string>--token-file</string>
+    <string>/PATH/TO/Library/Application Support/BotBod/skydive-edge.token</string>
+    <string>--mode</string>
+    <string>stdio</string>
+    <string>--host-binary</string>
+    <string>/PATH/TO/BotBuddy/adapters/skydive-mac/native/macos/build/botbod-skydive-host</string>
+    <string>--edge-id</string>
+    <string>mac-primary</string>
+    <string>--heartbeat-s</string>
+    <string>20</string>
+    <!-- 无麦克风云端 Mac 可追加双短横线参数 disable-voice -->
+    <!-- 仅允许语音联动可追加双短横线参数 disable-tasks -->
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/PATH/TO/BotBuddy</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>PATH</key>
+    <string>/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin</string>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>/PATH/TO/Library/Logs/botbod-skydive-relay.out.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/PATH/TO/Library/Logs/botbod-skydive-relay.err.log</string>
+</dict>
+</plist>

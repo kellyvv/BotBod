@@ -177,21 +177,55 @@ class HardwareVoiceInbox:
         message_id: str | None = None,
         bot_id: str | None = None,
         node_id: str | None = None,
+        prefer_single_acked: bool = False,
     ) -> VoiceInboxMessage | None:
-        """只读定位即将被回复的语音信箱消息，便于提前完成权限核验与防重播标记。"""
+        """只读定位即将被回复的语音信箱消息：存在多条未回复消息且未指定编号时拒绝盲选；
+        当开启 prefer_single_acked 且仅有一条已领取未回复消息时精准命中该消息。"""
         clean_bot = bot_id.strip() if isinstance(bot_id, str) and bot_id.strip() else None
         clean_node = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
         with self._lock:
             if message_id and message_id.strip():
-                return self._messages.get(message_id.strip())
-            for msg in reversed(self._messages.values()):
+                msg = self._messages.get(message_id.strip())
+                if msg is None:
+                    return None
+                if clean_bot and msg.bot_id != clean_bot:
+                    return None
+                if clean_node and msg.node_id != clean_node:
+                    return None
+                return msg
+            candidates: list[VoiceInboxMessage] = []
+            for msg in self._messages.values():
                 if clean_bot and msg.bot_id != clean_bot:
                     continue
                 if clean_node and msg.node_id != clean_node:
                     continue
                 if not msg.replied:
-                    return msg
-        return None
+                    candidates.append(msg)
+            if len(candidates) == 1:
+                return candidates[0]
+            if prefer_single_acked and len(candidates) > 1:
+                acked_candidates = [m for m in candidates if m.acked]
+                if len(acked_candidates) == 1:
+                    return acked_candidates[0]
+            return None
+
+    def count_pending_reply_targets(
+        self,
+        *,
+        bot_id: str | None = None,
+        node_id: str | None = None,
+    ) -> int:
+        """统计符合过滤条件且尚未回复的语音消息数量，便于调用方识别歧义。"""
+        clean_bot = bot_id.strip() if isinstance(bot_id, str) and bot_id.strip() else None
+        clean_node = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
+        with self._lock:
+            return sum(
+                1
+                for msg in self._messages.values()
+                if (not clean_bot or msg.bot_id == clean_bot)
+                and (not clean_node or msg.node_id == clean_node)
+                and not msg.replied
+            )
 
     def list_messages(
         self,
@@ -301,19 +335,27 @@ class HardwareVoiceInbox:
         """标记目标语音消息已完成回复，并触发对应双向 MCP 驱动收尾任务。"""
         target: VoiceInboxMessage | None = None
         cb: ReplyCallback | None = None
+        clean_bot = bot_id.strip() if isinstance(bot_id, str) and bot_id.strip() else None
+        clean_node = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
         with self._lock:
             if message_id and message_id.strip():
-                target = self._messages.get(message_id.strip())
-            if target is None:
-                # 若未指定 message_id，自动匹配该 bot / node 最新一条未回复语音
-                for msg in reversed(self._messages.values()):
-                    if bot_id and msg.bot_id != bot_id:
-                        continue
-                    if node_id and msg.node_id != node_id:
-                        continue
-                    if not msg.replied:
-                        target = msg
-                        break
+                candidate = self._messages.get(message_id.strip())
+                if candidate is not None:
+                    if (not clean_bot or candidate.bot_id == clean_bot) and (
+                        not clean_node or candidate.node_id == clean_node
+                    ):
+                        target = candidate
+            else:
+                # 未指定 message_id 时仅待回复消息唯一才自动匹配，存在多条歧义时禁止盲选
+                candidates = [
+                    msg
+                    for msg in self._messages.values()
+                    if (not clean_bot or msg.bot_id == clean_bot)
+                    and (not clean_node or msg.node_id == clean_node)
+                    and not msg.replied
+                ]
+                if len(candidates) == 1:
+                    target = candidates[0]
             if target is not None:
                 target.acked = True
                 target.replied = True

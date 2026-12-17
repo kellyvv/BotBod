@@ -9,7 +9,20 @@
     "version": { "const": "1.0" },
     "type": {
       "type": "string",
-      "enum": ["bot.list", "voice.session", "tunnel.frame", "device.error", "wardrobe.event"]
+      "enum": [
+        "bot.list",
+        "voice.session",
+        "tunnel.frame",
+        "device.error",
+        "wardrobe.event",
+        "avatar.cue",
+        "approval.revoke",
+        "approval.result",
+        "audio.played",
+        "audio.progress",
+        "audio.config",
+        "proactive.notice"
+      ]
     },
     "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
     "ts": { "type": "integer", "minimum": 0 },
@@ -34,7 +47,12 @@
           "then": {
             "required": ["active_bot_id", "bots"],
             "properties": {
-              "active_bot_id": { "$ref": "#/$defs/botId" },
+              "active_bot_id": {
+                "anyOf": [
+                  { "$ref": "#/$defs/botId" },
+                  { "type": "string", "const": "" }
+                ]
+              },
               "bots": {
                 "type": "array",
                 "items": {
@@ -45,6 +63,7 @@
                     "display_name": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "enabled": { "type": "boolean" },
                     "healthy": { "type": "boolean" },
+                    "availability_status": { "type": "string", "maxLength": 32 },
                     "realtime_voice": { "type": "boolean" }
                   },
                   "additionalProperties": true
@@ -124,6 +143,126 @@
         "error": { "type": "string", "maxLength": 256 }
       },
       "additionalProperties": true
+    },
+    "avatarCuePayload": {
+      "type": "object",
+      "required": ["emotion", "gesture"],
+      "properties": {
+        "emotion": {
+          "type": "string",
+          "enum": [
+            "neutral",
+            "happy",
+            "excited",
+            "curious",
+            "thinking",
+            "shy",
+            "surprised",
+            "alert",
+            "comfort"
+          ]
+        },
+        "gesture": {
+          "type": "string",
+          "enum": [
+            "none",
+            "wave",
+            "celebrate",
+            "curious",
+            "stretch",
+            "bounce",
+            "pet",
+            "startle",
+            "ponder",
+            "blink"
+          ]
+        },
+        "intensity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "pace": { "type": "string", "enum": ["calm", "normal", "lively"] },
+        "source": { "type": "string", "enum": ["explicit", "inferred"] }
+      },
+      "additionalProperties": true
+    },
+    "approvalRevokePayload": {
+      "type": "object",
+      "required": ["approval_id"],
+      "properties": {
+        "approval_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 128 }
+      },
+      "additionalProperties": true
+    },
+    "approvalResultPayload": {
+      "type": "object",
+      "required": ["approval_id", "decision"],
+      "properties": {
+        "approval_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "decision": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "accepted": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "audioPlayedPayload": {
+      "type": "object",
+      "required": ["message_id"],
+      "properties": {
+        "message_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "generation": { "type": "integer", "minimum": 0 },
+        "played_samples": { "type": "integer", "minimum": 0 },
+        "buffer_ms": { "type": "integer", "minimum": 0 },
+        "sample_rate_hz": { "type": "integer", "enum": [8000, 16000, 24000, 48000] },
+        "underruns": { "type": "integer", "minimum": 0 },
+        "stopped_by_user": { "type": "boolean" },
+        "prebuf_ms": { "type": "integer", "minimum": 0 },
+        "detail": { "type": "string", "maxLength": 128 }
+      },
+      "additionalProperties": true
+    },
+    "audioProgressPayload": {
+      "type": "object",
+      "required": ["message_id", "played_samples"],
+      "properties": {
+        "message_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "generation": { "type": "integer", "minimum": 0 },
+        "played_samples": { "type": "integer", "minimum": 0 },
+        "buffer_ms": { "type": "integer", "minimum": 0 },
+        "sample_rate_hz": { "type": "integer", "enum": [8000, 16000, 24000, 48000] },
+        "underruns": { "type": "integer", "minimum": 0 },
+        "state": { "type": "string", "enum": ["buffering", "playing", "rebuffering", "stopped"] }
+      },
+      "additionalProperties": true
+    },
+    "audioConfigPayload": {
+      "type": "object",
+      "required": ["prebuf_ms"],
+      "properties": {
+        "prebuf_ms": { "type": "integer", "enum": [120, 240, 560] },
+        "rebuf_ms": { "type": "integer", "minimum": 80, "maximum": 560 },
+        "short_eos_immediate": { "type": "boolean" },
+        "generation": { "type": "integer", "minimum": 0 },
+        "reason": { "type": "string", "maxLength": 128 }
+      },
+      "additionalProperties": true
+    },
+    "proactiveNoticePayload": {
+      "type": "object",
+      "required": ["notice_id", "category", "title"],
+      "properties": {
+        "notice_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "job_id": { "type": "string", "maxLength": 128 },
+        "command_id": { "type": "string", "maxLength": 128 },
+        "generation": { "type": "integer", "minimum": 0 },
+        "category": { "type": "string", "enum": ["reply", "proactive", "approval", "focus", "build"] },
+        "urgency": { "type": "string", "enum": ["low", "normal", "high", "critical"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 1024 },
+        "silent_only": { "type": "boolean" },
+        "wake_screen": { "type": "boolean" },
+        "badge_count": { "type": "integer", "minimum": 0 },
+        "source": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 256 }
+      },
+      "additionalProperties": true
     }
   },
   "allOf": [
@@ -146,6 +285,34 @@
     {
       "if": { "properties": { "type": { "const": "wardrobe.event" } } },
       "then": { "properties": { "payload": { "$ref": "#/$defs/wardrobeEventPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "avatar.cue" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/avatarCuePayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "approval.revoke" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/approvalRevokePayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "approval.result" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/approvalResultPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "audio.played" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/audioPlayedPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "audio.progress" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/audioProgressPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "audio.config" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/audioConfigPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "proactive.notice" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/proactiveNoticePayload" } } }
     }
   ]
 }

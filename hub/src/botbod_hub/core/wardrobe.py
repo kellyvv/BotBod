@@ -117,6 +117,11 @@ BUILTIN_OUTFIT_SPECS: tuple[dict[str, Any], ...] = (
         ],
         "rel_bbdv": "var/jolly_sprite_16/jolly_sprite_16_466.bbdv",
         "rel_cover": "var/wardrobe_outfits/default/cover.png",
+        "fallback_bbdv": (
+            "web/firmware/botbod-waveshare-s3-175c/mochi_plush_466.bbdv",
+            "web/firmware/botbod-waveshare-s3-175c/starling_fluff_466.bbdv",
+        ),
+        "fallback_cover": "web/firmware/botbod-waveshare-s3-175c/avatars/mochi-plush.jpg",
     },
     {
         "id": "french_mime",
@@ -150,6 +155,10 @@ BUILTIN_OUTFIT_SPECS: tuple[dict[str, Any], ...] = (
         ],
         "rel_bbdv": "var/wardrobe_outfits/french_mime/french_mime_466.bbdv",
         "rel_cover": "var/wardrobe_outfits/french_mime/cover.png",
+        "fallback_bbdv": (
+            "web/firmware/botbod-waveshare-s3-175c/blackcat_vinyl_466.bbdv",
+        ),
+        "fallback_cover": "web/firmware/botbod-waveshare-s3-175c/avatars/blackcat-vinyl.jpg",
     },
     {
         "id": "raincoat",
@@ -181,6 +190,10 @@ BUILTIN_OUTFIT_SPECS: tuple[dict[str, Any], ...] = (
         ],
         "rel_bbdv": "var/wardrobe_outfits/raincoat/raincoat_466.bbdv",
         "rel_cover": "var/wardrobe_outfits/raincoat/cover.png",
+        "fallback_bbdv": (
+            "web/firmware/botbod-waveshare-s3-175c/fox_plush_466.bbdv",
+        ),
+        "fallback_cover": "web/firmware/botbod-waveshare-s3-175c/avatars/fox-plush.jpg",
     },
     {
         "id": "pajamas",
@@ -215,6 +228,10 @@ BUILTIN_OUTFIT_SPECS: tuple[dict[str, Any], ...] = (
         ],
         "rel_bbdv": "var/wardrobe_outfits/pajamas/pajamas_466.bbdv",
         "rel_cover": "var/wardrobe_outfits/pajamas/cover.png",
+        "fallback_bbdv": (
+            "web/firmware/botbod-waveshare-s3-175c/astro_buddy_466.bbdv",
+        ),
+        "fallback_cover": "web/firmware/botbod-waveshare-s3-175c/avatars/astro-buddy.jpg",
     },
 )
 
@@ -234,9 +251,12 @@ def _now_ms() -> int:
 def _find_repo_root() -> Path | None:
     cur = Path(__file__).resolve()
     for parent in cur.parents:
-        if (parent / "var" / "wardrobe_outfits").is_dir() or (
-            parent / "firmware" / "botbod-esp32"
-        ).is_dir():
+        if (
+            (parent / "var" / "wardrobe_outfits").is_dir()
+            or (parent / "firmware" / "botbod-esp32").is_dir()
+            or (parent / "web" / "firmware").is_dir()
+            or (parent / "hub" / "src" / "botbod_hub").is_dir()
+        ):
             return parent
     return None
 
@@ -430,6 +450,8 @@ class WardrobeOutfitRecord:
     is_builtin: bool = False
     is_custom: bool = False
     ready: bool = False
+    is_fallback: bool = False
+    asset_source: str = "primary"
     default_effect: str = "none"
     tags: list[str] = field(default_factory=list)
     prompt: str = ""
@@ -467,6 +489,8 @@ class WardrobeOutfitRecord:
             "is_builtin": bool(self.is_builtin),
             "is_custom": bool(self.is_custom),
             "ready": bool(self.ready),
+            "is_fallback": bool(self.is_fallback),
+            "asset_source": str(self.asset_source or "primary"),
             "has_cover": has_cover,
             "cover_url": f"/api/console/wardrobe/outfits/{self.id}/cover" if has_cover else None,
             "default_effect": self.default_effect,
@@ -484,6 +508,8 @@ class WardrobeOutfitRecord:
             "accent_hex": int(self.accent_hex),
             "ready": bool(self.ready),
             "is_custom": bool(self.is_custom),
+            "is_fallback": bool(self.is_fallback),
+            "asset_source": str(self.asset_source or "primary"),
         }
 
     def to_persisted_dict(self) -> dict[str, Any]:
@@ -727,24 +753,19 @@ class WardrobeStore:
         size_bytes = 0
         sha256_hex = ""
         ready = False
+        is_fallback = False
+        asset_source = "missing"
+        allow_fallback = (
+            os.environ.get("BOTBOD_WARDROBE_ALLOW_FALLBACK", "true").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
         if self._repo_root is not None:
-            cand_paths = [self._repo_root / str(spec["rel_bbdv"])]
-            if str(spec["id"]) == "default":
-                cand_paths.extend(
-                    [
-                        self._repo_root
-                        / "web"
-                        / "firmware"
-                        / "botbod-waveshare-s3-175c"
-                        / "mochi_plush_466.bbdv",
-                        self._repo_root
-                        / "web"
-                        / "firmware"
-                        / "botbod-waveshare-s3-175c"
-                        / "starling_fluff_466.bbdv",
-                    ]
-                )
-            for cand_bbdv in cand_paths:
+            primary_bbdv = self._repo_root / str(spec["rel_bbdv"])
+            cand_entries: list[tuple[Path, bool]] = [(primary_bbdv, False)]
+            if allow_fallback:
+                for fb_rel in spec.get("fallback_bbdv") or ():
+                    cand_entries.append((self._repo_root / str(fb_rel), True))
+            for cand_bbdv, is_fb in cand_entries:
                 if cand_bbdv.is_file():
                     try:
                         sz, dig = compute_file_sha256_cached(cand_bbdv)
@@ -753,12 +774,27 @@ class WardrobeStore:
                             size_bytes = sz
                             sha256_hex = dig
                             ready = True
+                            is_fallback = is_fb
+                            asset_source = "fallback" if is_fb else "primary"
+                            if is_fb:
+                                import logging
+
+                                logging.getLogger(__name__).warning(
+                                    "衣橱套装 %s 缺少原生服装包 (%s)，已降级使用替身角色包 (%s)",
+                                    spec["id"],
+                                    spec["rel_bbdv"],
+                                    cand_bbdv.name,
+                                )
                             break
                     except OSError:
                         pass
-            cand_cover = self._repo_root / str(spec["rel_cover"])
-            if cand_cover.is_file():
-                cover_path = str(cand_cover.resolve())
+            cover_cands = [self._repo_root / str(spec["rel_cover"])]
+            if allow_fallback and spec.get("fallback_cover"):
+                cover_cands.append(self._repo_root / str(spec["fallback_cover"]))
+            for cand_cover in cover_cands:
+                if cand_cover.is_file():
+                    cover_path = str(cand_cover.resolve())
+                    break
 
         return WardrobeOutfitRecord(
             id=str(spec["id"]),
@@ -778,6 +814,8 @@ class WardrobeStore:
             is_builtin=True,
             is_custom=False,
             ready=ready,
+            is_fallback=is_fallback,
+            asset_source=asset_source,
             default_effect=str(spec.get("default_effect") or "none"),
             tags=list(spec.get("tags") or []),
             created_at_ms=0,
