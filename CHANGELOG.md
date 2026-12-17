@@ -5,6 +5,36 @@ All notable changes to **BotBod** are documented in this file.
 
 ---
 
+## [v0.4.3] — 2026-12-17
+
+### English Summary
+
+Targeted security, reliability, and CI-stability patch resolving the remaining verified defects from `v0.4.2` (zero firmware/avatar binary changes; preserves `v0.4.1`/`v0.4.2` tags and carries forward the exact 20 verified release assets unchanged).
+
+- **Prevent OAuth scope escalation across repeated cold starts (`hub/src/botbod_hub/mcp_server/oauth_server.py`)**:
+  - Changed `_normalize_granted_scope` to fail closed by default (`allow_default=False`), reserving default full-scope fallback exclusively for initial authorization requests (`/oauth/authorize`) where the client omits `scope`.
+  - `_load_persisted_state` no longer falls back to `_FULL_SCOPE_STR` when a persisted token's `scope` is empty, whitespace-only, or missing (eliminating the two-cold-start privilege escalation where `"unknown:only"` persisted as `""` on restart 1 and was re-registered with all 7 scopes on restart 2). Invalid-scope entries without a usable refresh token are dropped; entries retaining a usable refresh token have their access token revoked (`access_token_revoked=True`, `expires_at=0`, `scope=""`) so refreshes continue to fail with `400 invalid_scope` and never register in the verifier.
+  - Enforced non-empty supported scopes in `create_authorization_code`, `_mint_token_pair_locked` (raising `ValueError` instead of issuing/persisting empty/invalid scopes), and `exchange_token` (`authorization_code` grant returns `400 invalid_scope`).
+  - Tightened `_evict_inactive_client_locked` and `_mint_token_pair_locked` expiration cleanup so revoked access tokens with `refresh_expires_at <= now` and invalid/empty-scope records no longer shield an inactive `client_id` from eviction; also zeroes stale `refresh_expires_at` when `refresh_token_hash` is absent on load and aligns `refresh_token` expiry boundary to `<= now`.
+- **Tighten edge-offline detection on `task_error` (`hub/src/botbod_hub/core/hub_core.py`)**: Removed the overly broad bare substring match `"边缘代理" in err_msg` from `is_edge_offline`. Only `BRIDGE_DISCONNECTED` (or `UPSTREAM_UNAVAILABLE` / empty code carrying word-bounded `edge_offline` or explicit disconnected phrases) triggers rollback and offline TTS hints, preventing non-offline permission/capability/timeout errors from `relay.py` and `transport.py` from being misclassified as offline.
+- **Deflake Grok approval callback E2E test (`tests/e2e/suites/test_f22_to_f27_adapters.py`)**: Replaced the fixed `0.2s` sleep in `test_tc_f23_l1_03_grok_approval_decision_callback` with bounded polling (`5.0s` timeout, `0.05s` interval) since `submit_approval_decision` resolves `approval_gate` before asynchronously posting the signed adapter webhook callback.
+- **Formatting & release script (`edge_bridge.py`, `console/router.py`, `oauth_server.py`, `test_f22_to_f27_adapters.py`, `scripts/fetch_release_assets.sh`)**: Aligned formatting with `ruff format` on touched and previously unformatted files, added regression tests for OAuth double cold starts/eviction and non-offline edge error messages, and bumped the default release tag in `scripts/fetch_release_assets.sh` to `v0.4.3`.
+
+### 中文更新说明
+
+针对 `v0.4.2` 独立复核阶段实锤的剩余缺陷发布的精准安全、可靠性与持续集成稳定性补丁（固件与角色形象二进制资产零改动，保留 `v0.4.1`/`v0.4.2` 标签并原样沿用全部 20 个已校验发布资产）：
+
+- **修复 OAuth 持久化空/无效权限二次冷启动提权（`hub/src/botbod_hub/mcp_server/oauth_server.py`）**：
+  - 将 `_normalize_granted_scope` 改为默认故障闭锁（`allow_default=False`），仅在客户端初次发起 `/oauth/authorize` 授权请求且省略 `scope` 时显式回退全量权限。
+  - `_load_persisted_state` 在遇到空串、纯空白或缺失 `scope` 的持久化记录时不再回退 `_FULL_SCOPE_STR`，彻底消除 `unknown:only` 首次重启写盘为 `""`、二次重启被注册为全部 7 项权限的提权缺陷；无有效刷新令牌的无效权限记录直接丢弃，保留有效刷新令牌的记录强制撤销访问令牌（`access_token_revoked=True`、`expires_at=0`、`scope=""`），既不注册验签器又保持刷新返回 `400 invalid_scope`。
+  - 加固 `create_authorization_code`、`_mint_token_pair_locked`（拒绝空/无效 `scope` 并抛出 `ValueError`）与 `exchange_token` 的 `authorization_code` 分支（空/无效 `scope` 返回 `400 invalid_scope`），杜绝空/无效权限被签发或落盘；同时在口令错误重渲染授权页时回填收敛后的合法 `scope`。
+  - 收紧 `_evict_inactive_client_locked` 与 `_mint_token_pair_locked` 的过期清理逻辑，已撤销 `access_token` 且 `refresh_expires_at <= now` 或显式空/无效 `scope` 的记录不再保护 `client_id`；加载时若缺失 `refresh_token_hash` 自动归零 `refresh_expires_at`，并将 `refresh_token` 到期边界统一为 `<= now`。
+- **收紧 `task_error` 边缘离线判定（`hub/src/botbod_hub/core/hub_core.py`）**：移除 `is_edge_offline` 中过宽的裸子串 `"边缘代理" in err_msg`，仅在 `BRIDGE_DISCONNECTED` 或 `UPSTREAM_UNAVAILABLE`/空错误码携带词边界 `edge_offline` 及明确断连/未连接短语时判定为离线，避免 `relay.py` 权限拒绝、能力禁用与超时等非离线报错被误判触发回滚与误播报。
+- **消除 Grok 审批回调端到端测试竞态（`tests/e2e/suites/test_f22_to_f27_adapters.py`）**：将 `test_tc_f23_l1_03_grok_approval_decision_callback` 中固定 `0.2s` 休眠替换为有界轮询（超时 `5.0s`、步进 `0.05s`），消除服务端先唤醒 `ask_approval` 再异步派发回调引发的偶发失败。
+- **格式对齐、回归测试与发布脚本**：使用 `ruff format` 对齐本轮触碰文件及前序遗留文件（`edge_bridge.py`、`console/router.py`、`oauth_server.py`、`test_f22_to_f27_adapters.py`），补充二次冷启动防提权、客户端淘汰与非离线报错负面回归测试，并将 `scripts/fetch_release_assets.sh` 默认标签更新为 `v0.4.3`。
+
+---
+
 ## [v0.4.2] — 2026-12-17
 
 ### English Summary

@@ -83,11 +83,15 @@ def _is_sha256_hex(raw: str) -> bool:
     return len(raw) == 64 and all(ch in "0123456789abcdef" for ch in raw)
 
 
-def _normalize_granted_scope(requested: str) -> str:
-    """将请求的空格分隔 scope 严格收敛到服务端支持白名单内并去重保序。"""
+def _normalize_granted_scope(requested: str, *, allow_default: bool = False) -> str:
+    """将请求的空格分隔 scope 严格收敛到服务端支持白名单内并去重保序。
+
+    默认采用故障闭锁语义（空串或仅含不支持项均返回空串），仅在客户端初次发起
+    授权请求省略 scope 时由调用方显式传入 allow_default=True 才回退全量 scope。
+    """
     cleaned = (requested or "").strip()
     if not cleaned:
-        return _FULL_SCOPE_STR
+        return _FULL_SCOPE_STR if allow_default else ""
     granted: list[str] = []
     seen: set[str] = set()
     for part in cleaned.split():
@@ -494,23 +498,44 @@ class McpOAuthServer:
         now = int(time.time())
         migrated = False
         with self._lock:
-            for cid, cmeta in (data.get("clients") or {}).items():
-                if isinstance(cid, str) and isinstance(cmeta, Mapping):
-                    self._clients[cid] = dict(cmeta)
+            raw_clients = data.get("clients")
+            if isinstance(raw_clients, Mapping):
+                for cid, cmeta in raw_clients.items():
+                    if isinstance(cid, str) and isinstance(cmeta, Mapping):
+                        self._clients[cid] = dict(cmeta)
+            elif raw_clients is not None:
+                migrated = True
 
-            for tok_key, tmeta in (data.get("tokens") or {}).items():
+            raw_tokens = data.get("tokens")
+            if not isinstance(raw_tokens, Mapping):
+                if raw_tokens is not None:
+                    migrated = True
+                raw_tokens = {}
+
+            for tok_key, tmeta in raw_tokens.items():
                 if not isinstance(tok_key, str) or not isinstance(tmeta, Mapping):
                     migrated = True
                     continue
-                exp = int(tmeta.get("expires_at") or 0)
-                rt_exp = int(tmeta.get("refresh_expires_at") or 0)
-                if exp <= now and rt_exp <= now:
+                rec = dict(tmeta)
+                try:
+                    exp = int(rec.get("expires_at") or 0)
+                    rt_exp = int(rec.get("refresh_expires_at") or 0)
+                except (TypeError, ValueError):
                     migrated = True
                     continue
-                rec = dict(tmeta)
                 access_revoked = bool(rec.get("access_token_revoked")) or tok_key.startswith(
                     "revoked_"
                 )
+                rt_hash = str(rec.get("refresh_token_hash") or "")
+                if not rt_hash and rt_exp > 0:
+                    rt_exp = 0
+                    rec["refresh_expires_at"] = 0
+                    migrated = True
+                access_usable = exp > now and not access_revoked
+                refresh_usable = rt_exp > now and bool(rt_hash)
+                if not access_usable and not refresh_usable:
+                    migrated = True
+                    continue
                 if access_revoked:
                     stored_key = tok_key
                 elif _is_sha256_hex(tok_key):
@@ -520,22 +545,28 @@ class McpOAuthServer:
                     stored_key = _sha256_hex(tok_key)
                     migrated = True
                 raw_scope = str(rec.get("scope") or "").strip()
-                granted_scope = (
-                    _normalize_granted_scope(raw_scope) if raw_scope else _FULL_SCOPE_STR
-                )
+                # 持久化记录绝不因 scope 为空或缺失而回退全量权限，防止二次冷启动提权
+                granted_scope = _normalize_granted_scope(raw_scope)
+                if not granted_scope:
+                    if not refresh_usable:
+                        migrated = True
+                        continue
+                    if not rec.get("access_token_revoked"):
+                        rec["access_token_revoked"] = True
+                        migrated = True
+                    if exp != 0:
+                        exp = 0
+                        rec["expires_at"] = 0
+                        migrated = True
+                    access_revoked = True
+                    access_usable = False
                 if granted_scope != rec.get("scope"):
                     rec["scope"] = granted_scope
                     migrated = True
                 self._tokens[stored_key] = rec
-                rt_hash = str(rec.get("refresh_token_hash") or "")
-                if rt_hash and rt_exp > now:
+                if refresh_usable:
                     self._refresh_index[rt_hash] = stored_key
-                if (
-                    exp > now
-                    and not access_revoked
-                    and granted_scope
-                    and _is_sha256_hex(stored_key)
-                ):
+                if access_usable and granted_scope and _is_sha256_hex(stored_key):
                     self._verifier.register_opaque_token_hash(
                         stored_key,
                         bot_id=str(rec.get("bot_id") or "openai-dots-mcp"),
@@ -647,15 +678,25 @@ class McpOAuthServer:
         """淘汰最早一个未持有活跃令牌或授权码的客户端，严禁驱逐已授权合法客户端。"""
         protected: set[str] = set()
         now_f = float(now)
-        for tmeta in self._tokens.values():
+        for tok_key, tmeta in self._tokens.items():
             exp = int(tmeta.get("expires_at") or 0)
             rt_exp = int(tmeta.get("refresh_expires_at") or 0)
-            if exp > now or rt_exp > now:
+            access_revoked = bool(tmeta.get("access_token_revoked")) or tok_key.startswith(
+                "revoked_"
+            )
+            if "scope" in tmeta and not _normalize_granted_scope(str(tmeta.get("scope") or "")):
+                continue
+            access_active = exp > now and not access_revoked
+            refresh_active = rt_exp > now
+            if access_active or refresh_active:
                 cid = str(tmeta.get("client_id") or "")
                 if cid:
                     protected.add(cid)
         for cmeta in self._auth_codes.values():
-            if float(cmeta.get("expires_at") or 0) >= now_f:
+            if float(cmeta.get("expires_at") or 0) >= now_f and (
+                "scope" not in cmeta
+                or bool(_normalize_granted_scope(str(cmeta.get("scope") or "")))
+            ):
                 cid = str(cmeta.get("client_id") or "")
                 if cid:
                     protected.add(cid)
@@ -853,6 +894,9 @@ class McpOAuthServer:
         bot_id: str,
         scope: str,
     ) -> str:
+        granted_scope = _normalize_granted_scope(scope)
+        if not granted_scope:
+            raise ValueError("Authorization code scope must include at least one supported scope")
         now = time.time()
         code = f"bboc_{secrets.token_urlsafe(24)}"
         with self._lock:
@@ -866,7 +910,7 @@ class McpOAuthServer:
                 "redirect_uri": redirect_uri,
                 "code_challenge": code_challenge,
                 "bot_id": bot_id,
-                "scope": scope,
+                "scope": granted_scope,
                 "expires_at": now + _CODE_TTL_S,
             }
         self._audit(
@@ -902,18 +946,24 @@ class McpOAuthServer:
         bot_id: str,
         scope: str,
     ) -> dict[str, Any]:
+        granted_scope = _normalize_granted_scope(scope)
+        if not granted_scope:
+            raise ValueError("Cannot mint token pair without a valid supported scope")
         now = int(time.time())
         access_token = f"bbdt_oauth_{secrets.token_urlsafe(32)}"
         refresh_token = f"bbrt_oauth_{secrets.token_urlsafe(32)}"
         access_hash = _sha256_hex(access_token)
         rt_hash = _sha256_hex(refresh_token)
-        granted_scope = _normalize_granted_scope(scope)
 
-        # 优先清理完全过期的令牌记录，避免误驱逐仍活跃的令牌
+        # 优先清理完全过期或已撤销且刷新令牌到期的记录，避免误驱逐仍活跃的令牌
         expired_keys = [
             k
             for k, meta in self._tokens.items()
-            if int(meta.get("expires_at") or 0) <= now
+            if (
+                int(meta.get("expires_at") or 0) <= now
+                or bool(meta.get("access_token_revoked"))
+                or k.startswith("revoked_")
+            )
             and int(meta.get("refresh_expires_at") or 0) <= now
         ]
         for k in expired_keys:
@@ -1014,11 +1064,18 @@ class McpOAuthServer:
                     "error_description": t("oauth.error.pkce_verify_failed", lang=lang),
                 }
 
+            granted_scope = _normalize_granted_scope(str(code_rec.get("scope") or ""))
+            if not granted_scope:
+                return 400, {
+                    "error": "invalid_scope",
+                    "error_description": "Authorization code has no valid supported scope",
+                }
+
             with self._lock:
                 tok_resp = self._mint_token_pair_locked(
                     client_id=client_id,
                     bot_id=str(code_rec["bot_id"]),
-                    scope=str(code_rec["scope"]),
+                    scope=granted_scope,
                 )
             self._audit(
                 "mcp.oauth.token",
@@ -1054,10 +1111,8 @@ class McpOAuthServer:
                         "error_description": t("oauth.error.invalid_refresh_token", lang=lang),
                     }
                 old_rec = self._tokens.get(old_access_key)
-                if (
-                    old_rec is None
-                    or int(old_rec.get("refresh_expires_at") or 0) < int(time.time())
-                ):
+                now_ts = int(time.time())
+                if old_rec is None or int(old_rec.get("refresh_expires_at") or 0) <= now_ts:
                     self._refresh_index.pop(rt_hash, None)
                     self._tokens.pop(old_access_key, None)
                     self._verifier.revoke_opaque_token_hash(old_access_key)
@@ -1072,8 +1127,7 @@ class McpOAuthServer:
                         "error": "invalid_grant",
                         "error_description": t("oauth.error.client_id_mismatch", lang=lang),
                     }
-                prev_scope = str(old_rec.get("scope") or "").strip()
-                granted_scope = _normalize_granted_scope(prev_scope) if prev_scope else ""
+                granted_scope = _normalize_granted_scope(str(old_rec.get("scope") or ""))
                 if not granted_scope:
                     return 400, {
                         "error": "invalid_scope",
@@ -1264,7 +1318,7 @@ def mount_mcp_oauth_to_fastapi(
         client_id = (qp.get("client_id") or "").strip()
         redirect_uri = (qp.get("redirect_uri") or "").strip()
         state = qp.get("state") or ""
-        scope = (qp.get("scope") or _FULL_SCOPE_STR).strip()
+        scope = (qp.get("scope") or "").strip()
         code_challenge = (qp.get("code_challenge") or "").strip()
         code_challenge_method = (qp.get("code_challenge_method") or "").strip()
 
@@ -1293,8 +1347,8 @@ def mount_mcp_oauth_to_fastapi(
             )
             return RedirectResponse(url=err_url, status_code=302)
 
-        granted_scope = _normalize_granted_scope(scope)
-        if scope and not granted_scope:
+        granted_scope = _normalize_granted_scope(scope, allow_default=True)
+        if not granted_scope:
             err_url = _append_query_params(
                 redirect_uri,
                 {"error": "invalid_scope", "state": state},
@@ -1348,7 +1402,7 @@ def mount_mcp_oauth_to_fastapi(
         client_id = form.get("client_id", "").strip()
         redirect_uri = form.get("redirect_uri", "").strip()
         state = form.get("state", "")
-        scope = form.get("scope", _FULL_SCOPE_STR).strip()
+        scope = form.get("scope", "").strip()
         code_challenge = form.get("code_challenge", "").strip()
         code_challenge_method = form.get("code_challenge_method", "").strip()
         csrf_token = form.get("csrf_token", "").strip()
@@ -1388,8 +1442,8 @@ def mount_mcp_oauth_to_fastapi(
         if not _SAFE_BOT_ID_RE.match(bot_id):
             bot_id = default_bot
 
-        granted_scope = _normalize_granted_scope(scope)
-        if scope and not granted_scope:
+        granted_scope = _normalize_granted_scope(scope, allow_default=True)
+        if not granted_scope:
             return RedirectResponse(
                 url=_append_query_params(redirect_uri, {"error": "invalid_scope", "state": state}),
                 status_code=302,
@@ -1420,14 +1474,14 @@ def mount_mcp_oauth_to_fastapi(
                 "client_id": client_id,
                 "redirect_uri": redirect_uri,
                 "state": state,
-                "scope": scope,
+                "scope": granted_scope,
                 "code_challenge": code_challenge,
                 "code_challenge_method": code_challenge_method,
             }
             page = _render_authorize_html(
                 client_name=str(client["client_name"]),
                 redirect_host=urlparse(redirect_uri).netloc or redirect_uri,
-                scope_display=scope or _FULL_SCOPE_STR,
+                scope_display=granted_scope,
                 bot_options=bot_options,
                 selected_bot_id=bot_id,
                 csrf_token=new_csrf,
@@ -1435,7 +1489,7 @@ def mount_mcp_oauth_to_fastapi(
                     "client_id": client_id,
                     "redirect_uri": redirect_uri,
                     "state": state,
-                    "scope": scope,
+                    "scope": granted_scope,
                     "code_challenge": code_challenge,
                     "code_challenge_method": code_challenge_method,
                 },
