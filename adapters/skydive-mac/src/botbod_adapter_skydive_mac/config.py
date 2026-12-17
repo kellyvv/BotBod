@@ -53,12 +53,39 @@ _REMOTE_HOST_RE = re.compile(
 )
 _FORBIDDEN_TOKEN_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])(?:"
-    r"(?:sk|pat|tok|sec|whsec)_[A-Za-z0-9_-]{4,}"
-    r"|sk-[A-Za-z0-9_-]{4,}"
+    r"(?:pat|tok|sec|whsec)_[A-Za-z0-9_-]{4,}"
+    r"|sk[-_][A-Za-z0-9_-]{12,}"
+    r"|AIza[0-9A-Za-z_-]{30,}"
+    r"|gh[pousr]_[A-Za-z0-9_]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|(?:bbdt|bbrt|bbsdk|bboc|bb_ocs)_[A-Za-z0-9_-]{12,}"
     r"|(?:xox[bpar]|xapp)-[A-Za-z0-9-]{6,}"
     r"|(?:bearer|basic)\s+[A-Za-z0-9._~+/=:-]{6,}"
     r")"
 )
+
+_SUBPROCESS_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "__CF_USER_TEXT_ENCODING",
+    "SHELL",
+)
+
+
+def build_minimal_subprocess_env(
+    source_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """构建启动原生桥接核子进程所需的最小环境变量白名单，防止泄露中枢密钥与令牌。"""
+    src = os.environ if source_env is None else source_env
+    return {k: str(src[k]) for k in _SUBPROCESS_ENV_ALLOWLIST if k in src and src[k] is not None}
+
 
 _FORBIDDEN_CREDENTIAL_KEYS: frozenset[str] = DEFAULT_SENSITIVE_KEYS | frozenset(
     {
@@ -191,9 +218,7 @@ def _check_string_safety(
             f"skydive-mac 配置项 {safe_hint} 检测到禁止注入的敏感令牌格式，已拒绝加载",
             retryable=False,
         )
-    if _contains_non_unix_scheme(value) or (
-        not allow_unix_scheme and _ANY_SCHEME_RE.search(value)
-    ):
+    if _contains_non_unix_scheme(value) or (not allow_unix_scheme and _ANY_SCHEME_RE.search(value)):
         raise AdapterError(
             AdapterErrorCode.PERMISSION_DENIED,
             f"skydive-mac 配置项 {safe_hint} 仅支持本机通信，严禁配置远程网络协议地址",
@@ -559,7 +584,9 @@ class SkydiveMacConfig:
         return default_host_binary_path()
 
     def base_host_params(self) -> dict[str, Any]:
-        """构造传递给原生桥接核的公共宿主校验参数。"""
+        """构造传递给原生桥接核的公共参数；reverse_ws 下严禁从远端下发签名校验覆盖字段。"""
+        if self.transport_mode == "reverse_ws":
+            return {}
         return {
             "host_bundle_id": self.host_bundle_id,
             "skydive_bundle_id": self.skydive_bundle_id,

@@ -128,6 +128,9 @@ final class ReplyChannel {
         onOpened: @escaping () -> Void,
         onComplete: @escaping (ReplyOutcome) -> Void
     ) -> (mode: ReplyMode, fallbackReason: String?) {
+        if !isClosed && (hotKeyRef != nil || eventHandlerRef != nil || panel != nil) {
+            close()
+        }
         self.isClosed = false
         self.hasNotifiedOpened = false
         self.onOpened = onOpened
@@ -449,7 +452,23 @@ final class ReplyChannel {
 
     @objc private func handleSubmitClick() {
         let raw = textView?.string ?? ""
-        finish(with: .submitted(raw))
+        let bounded: String
+        if raw.utf8.count > HostConstants.maxReplyTextBytes {
+            var utf8Count = 0
+            var endIdx = raw.startIndex
+            for idx in raw.indices {
+                let charBytes = raw[idx].utf8.count
+                if utf8Count + charBytes > HostConstants.maxReplyTextBytes {
+                    break
+                }
+                utf8Count += charBytes
+                endIdx = raw.index(after: idx)
+            }
+            bounded = String(raw[..<endIdx])
+        } else {
+            bounded = raw
+        }
+        finish(with: .submitted(bounded))
     }
 
     @objc private func handleCancelClick() {

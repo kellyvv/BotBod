@@ -8,6 +8,7 @@ import ipaddress
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +21,8 @@ CSRF_HEADER_NAME = "x-botbod-csrf"
 _SESSION_TTL_S = 12 * 3600
 _MAX_FAILURES_BEFORE_LOCK = 5
 _LOCKOUT_BASE_S = 30.0
+_FAILURE_TTL_S = 3600.0
+_MAX_FAILURE_ENTRIES = 4096
 _SCRYPT_N = 16384
 _SCRYPT_R = 8
 _SCRYPT_P = 1
@@ -164,20 +167,32 @@ class ConsoleAuthManager:
         self._session_ttl_s = max(300, int(session_ttl_s))
         self._lock = threading.RLock()
         self._sessions: dict[str, _SessionRecord] = {}
-        # client_ip -> (连续失败次数, 锁定截止时间戳)
-        self._failures: dict[str, tuple[int, float]] = {}
+        # client_ip -> (连续失败次数, 锁定截止时间戳, 最近失败时间戳)
+        self._failures: OrderedDict[str, tuple[int, float, float]] = OrderedDict()
 
     def _evict_expired_locked(self, now: float) -> None:
         expired = [sid for sid, rec in self._sessions.items() if rec.expires_at <= now]
         for sid in expired:
             self._sessions.pop(sid, None)
 
+    def _evict_stale_failures_locked(self, now: float) -> None:
+        stale = [
+            ip
+            for ip, (_cnt, lock_until, last_at) in self._failures.items()
+            if lock_until <= now and (now - last_at) >= _FAILURE_TTL_S
+        ]
+        for ip in stale:
+            self._failures.pop(ip, None)
+        while len(self._failures) >= _MAX_FAILURE_ENTRIES:
+            self._failures.popitem(last=False)
+
     def check_rate_limit(self, client_ip: str, *, lang: str = "zh-CN") -> None:
         now = time.monotonic()
         with self._lock:
-            count, lock_until = self._failures.get(client_ip, (0, 0.0))
-            if lock_until > now:
-                wait_s = int(lock_until - now) + 1
+            self._evict_stale_failures_locked(now)
+            rec = self._failures.get(client_ip)
+            if rec is not None and rec[1] > now:
+                wait_s = int(rec[1] - now) + 1
                 raise ConsoleAuthError(
                     t("console.auth.rate_limited", lang=lang, wait_s=wait_s),
                     status_code=429,
@@ -187,13 +202,19 @@ class ConsoleAuthManager:
     def record_login_failure(self, client_ip: str) -> None:
         now = time.monotonic()
         with self._lock:
-            count, _ = self._failures.get(client_ip, (0, 0.0))
+            prev = self._failures.get(client_ip)
+            if prev is None:
+                self._evict_stale_failures_locked(now)
+                count = 0
+            else:
+                count = 0 if (prev[1] <= now and (now - prev[2]) >= _FAILURE_TTL_S) else prev[0]
             next_count = count + 1
             lock_until = 0.0
             if next_count >= _MAX_FAILURES_BEFORE_LOCK:
                 exponent = min(next_count - _MAX_FAILURES_BEFORE_LOCK, 4)
                 lock_until = now + (_LOCKOUT_BASE_S * (2**exponent))
-            self._failures[client_ip] = (next_count, lock_until)
+            self._failures[client_ip] = (next_count, lock_until, now)
+            self._failures.move_to_end(client_ip)
 
     def reset_login_failures(self, client_ip: str) -> None:
         with self._lock:

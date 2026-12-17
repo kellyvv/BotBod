@@ -8,7 +8,21 @@ import AppKit
 import Darwin
 import Foundation
 
-/// 命令行运行模式。
+/// 启动配置（包含运行模式与进程级不可变的目标应用签名校验参数）。
+private struct LaunchOptions {
+    let mode: LaunchMode
+    let targetConfig: TargetConfig
+}
+
+/// 持有 Unix 域套接字监听描述符、互斥锁描述符与 inode 标识，确保退出不误删后起实例套接字。
+private struct UnixSocketHandle {
+    let listenFD: Int32
+    let lockFD: Int32
+    let path: String
+    let lockPath: String
+    let dev: dev_t
+    let inode: ino_t
+}
 private enum LaunchMode {
     case version
     case selfCheck
@@ -44,6 +58,7 @@ private final class TransportHub {
     }
 
     func attachClient(fd: Int32) -> UInt64 {
+        configureSendTimeout(fd: fd)
         lock.lock()
         activeFD = fd
         activeGeneration &+= 1
@@ -51,6 +66,17 @@ private final class TransportHub {
         let gen = activeGeneration
         lock.unlock()
         return gen
+    }
+
+    private func configureSendTimeout(fd: Int32) {
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        _ = withUnsafePointer(to: &tv) { ptr in
+            Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
+        }
+        var noSigPipe: Int32 = 1
+        _ = withUnsafePointer(to: &noSigPipe) { ptr in
+            Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, ptr, socklen_t(MemoryLayout<Int32>.size))
+        }
     }
 
     func detachClient(generation: UInt64) {
@@ -97,22 +123,24 @@ private final class HostController {
     private let transport: TransportHub
     private let stateLock = NSLock()
 
-    private var activeConfig: TargetConfig = .default
+    private let lockedConfig: TargetConfig
     private var activeTask: ActiveTaskHandle?
     private var activeShortOpCancel: TaskCancelToken?
     private var isTransitioning = false
+    private var pendingStopRequests: [(HostRequest, UInt64)] = []
     private var lastPublishedState: PublishedStateKey?
     private var pollTimer: Timer?
 
-    init(session: DesktopSession, transport: TransportHub) {
+    init(session: DesktopSession, transport: TransportHub, targetConfig: TargetConfig = .default) {
         self.session = session
         self.transport = transport
+        self.lockedConfig = targetConfig
     }
 
     /// 启动 1.0 秒后台纯只读状态轮询，仅在核心状态变化时推送事件。
     func startPolling() {
         pollTimer?.invalidate()
-        lastPublishedState = session.health(config: activeConfig).stateKey()
+        lastPublishedState = session.health(config: lockedConfig).stateKey()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.pollOnce()
         }
@@ -154,7 +182,7 @@ private final class HostController {
         transport.send(ReadyEvent(), toGeneration: generation)
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.lastPublishedState = self.session.health(config: self.activeConfig).stateKey()
+            self.lastPublishedState = self.session.health(config: self.lockedConfig).stateKey()
         }
     }
 
@@ -208,7 +236,7 @@ private final class HostController {
 
     private func pollOnce() {
         guard transport.hasActiveClient, !isTransitioning else { return }
-        let snapshot = session.health(config: activeConfig)
+        let snapshot = session.health(config: lockedConfig)
         publishStateIfChanged(snapshot)
     }
 
@@ -225,10 +253,20 @@ private final class HostController {
     }
 
     private func handleRequestOnMain(_ request: HostRequest, generation: UInt64) {
-        let config = request.targetConfig()
-        if request.hasTargetConfigOverride {
-            activeConfig = config
+        if let forbiddenField = request.conflictsWithLockedConfig(lockedConfig) {
+            transport.send(
+                ErrorResponse(
+                    id: request.id,
+                    error: HostError(
+                        kind: "target_config_override_forbidden",
+                        message: "禁止通过下行控制帧覆盖本地锁定的签名校验参数: \(forbiddenField)"
+                    )
+                ),
+                toGeneration: generation
+            )
+            return
         }
+        let config = lockedConfig
 
         guard let op = OperationKind(rawValue: request.op) else {
             transport.send(
@@ -276,6 +314,7 @@ private final class HostController {
         defer {
             isTransitioning = false
             setShortOpCancel(nil)
+            drainPendingStops()
         }
 
         do {
@@ -297,10 +336,27 @@ private final class HostController {
         }
     }
 
+    private func drainPendingStops() {
+        guard !isTransitioning, !pendingStopRequests.isEmpty else { return }
+        let queued = pendingStopRequests
+        pendingStopRequests.removeAll()
+        for (req, gen) in queued {
+            handleStop(req, config: lockedConfig, generation: gen)
+        }
+    }
+
     private func handleStop(_ request: HostRequest, config: TargetConfig, generation: UInt64) {
-        let wasTransitioning = isTransitioning
+        activeShortOpCancel?.cancel(reason: "stopped_by_request")
+        if isTransitioning {
+            // 当前正处于嵌套 RunLoop 同步过渡阶段：先触发取消信号并延后执行 stop，杜绝主线程重入竞态
+            pendingStopRequests.append((request, generation))
+            return
+        }
         isTransitioning = true
-        defer { isTransitioning = wasTransitioning }
+        defer {
+            isTransitioning = false
+            drainPendingStops()
+        }
 
         var cancelledPending = false
         if let pending = activeTask {
@@ -409,6 +465,7 @@ private final class HostController {
             }
         )
         isTransitioning = false
+        drainPendingStops()
     }
 }
 
@@ -462,10 +519,21 @@ private func readLinesLoop(
     }
 }
 
-/// 创建并绑定权限为 0600 的 Unix 域套接字，仅安全清理旧套接字文件。
-private func createUnixListeningSocket(at path: String) -> Int32? {
+/// 创建并绑定权限为 0600 的 Unix 域套接字（使用 flock 互斥、umask(0o177) 建权并记录 inode）。
+private func createUnixListeningSocket(at path: String) -> UnixSocketHandle? {
     guard path.hasPrefix("/") else {
         fputs("错误: --socket 必须传入绝对路径。\n", stderr)
+        return nil
+    }
+
+    let lockPath = "\(path).lock"
+    let lockFD = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK, 0o600)
+    guard lockFD >= 0 else {
+        if errno == EWOULDBLOCK || errno == EAGAIN {
+            fputs("错误: 已有另一实例正在占用套接字: \(path)\n", stderr)
+        } else {
+            fputs("错误: 创建套接字互斥锁文件失败: \(String(cString: strerror(errno)))\n", stderr)
+        }
         return nil
     }
 
@@ -474,10 +542,12 @@ private func createUnixListeningSocket(at path: String) -> Int32? {
         let isSocket = (st.st_mode & S_IFMT) == S_IFSOCK
         guard isSocket else {
             fputs("错误: 路径已存在且不是 Unix 域套接字，拒绝覆盖: \(path)\n", stderr)
+            Darwin.close(lockFD)
             return nil
         }
         guard unlink(path) == 0 else {
             fputs("错误: 清理旧套接字失败: \(String(cString: strerror(errno)))\n", stderr)
+            Darwin.close(lockFD)
             return nil
         }
     }
@@ -485,6 +555,7 @@ private func createUnixListeningSocket(at path: String) -> Int32? {
     let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else {
         fputs("错误: 创建 Unix 域套接字失败: \(String(cString: strerror(errno)))\n", stderr)
+        Darwin.close(lockFD)
         return nil
     }
 
@@ -494,6 +565,7 @@ private func createUnixListeningSocket(at path: String) -> Int32? {
     let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
     guard pathBytes.count <= maxLen else {
         Darwin.close(fd)
+        Darwin.close(lockFD)
         fputs("错误: 套接字路径长度超过系统限制（\(maxLen - 1) 字节）。\n", stderr)
         return nil
     }
@@ -510,14 +582,17 @@ private func createUnixListeningSocket(at path: String) -> Int32? {
 
     let offset = MemoryLayout<sockaddr_un>.offset(of: \.sun_path) ?? 2
     let addrLen = socklen_t(offset + pathBytes.count)
+    let prevUmask = Darwin.umask(0o177)
     let bindResult = withUnsafePointer(to: &addr) { ptr in
         ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
             Darwin.bind(fd, sockPtr, addrLen)
         }
     }
+    _ = Darwin.umask(prevUmask)
     guard bindResult == 0 else {
         fputs("错误: 绑定套接字失败: \(String(cString: strerror(errno)))\n", stderr)
         Darwin.close(fd)
+        Darwin.close(lockFD)
         return nil
     }
 
@@ -525,6 +600,7 @@ private func createUnixListeningSocket(at path: String) -> Int32? {
         fputs("错误: 设置套接字权限 0600 失败: \(String(cString: strerror(errno)))\n", stderr)
         Darwin.close(fd)
         _ = unlink(path)
+        Darwin.close(lockFD)
         return nil
     }
 
@@ -532,55 +608,113 @@ private func createUnixListeningSocket(at path: String) -> Int32? {
         fputs("错误: 监听套接字失败: \(String(cString: strerror(errno)))\n", stderr)
         Darwin.close(fd)
         _ = unlink(path)
+        Darwin.close(lockFD)
         return nil
     }
 
-    return fd
+    var boundSt = stat()
+    guard lstat(path, &boundSt) == 0 else {
+        fputs("错误: 读取已绑定套接字 inode 失败: \(String(cString: strerror(errno)))\n", stderr)
+        Darwin.close(fd)
+        _ = unlink(path)
+        Darwin.close(lockFD)
+        return nil
+    }
+
+    return UnixSocketHandle(
+        listenFD: fd,
+        lockFD: lockFD,
+        path: path,
+        lockPath: lockPath,
+        dev: boundSt.st_dev,
+        inode: boundSt.st_ino
+    )
 }
 
-/// 解析命令行参数。
-private func parseArguments() -> LaunchMode? {
+/// 解析命令行参数；签名校验与目标应用标识仅允许在本地启动时一次性锁定。
+private func parseArguments() -> LaunchOptions? {
     let args = Array(CommandLine.arguments.dropFirst())
-    if args.isEmpty {
-        return .stdio
-    }
-    if args.count == 1 {
-        switch args[0] {
+    var mode: LaunchMode = .stdio
+    var modeSpecified = false
+    var hostBundleID = HostConstants.defaultHostBundleID
+    var skydiveBundleID = HostConstants.defaultSkydiveBundleID
+    var teamIdentifier = HostConstants.defaultTeamIdentifier
+    var allowUnverifiedHost = HostConstants.defaultAllowUnverifiedHost
+
+    var idx = 0
+    while idx < args.count {
+        let arg = args[idx]
+        switch arg {
         case "--version":
-            return .version
+            guard !modeSpecified else {
+                fputs("错误: 参数组合无效，请使用 --help 查看说明。\n", stderr)
+                return nil
+            }
+            mode = .version
+            modeSpecified = true
         case "--self-check":
-            return .selfCheck
+            guard !modeSpecified else {
+                fputs("错误: 参数组合无效，请使用 --help 查看说明。\n", stderr)
+                return nil
+            }
+            mode = .selfCheck
+            modeSpecified = true
+        case "--socket":
+            guard !modeSpecified, idx + 1 < args.count else {
+                fputs("错误: --socket 缺少路径参数或与其他模式冲突。\n", stderr)
+                return nil
+            }
+            mode = .unixSocket(args[idx + 1])
+            modeSpecified = true
+            idx += 1
+        case "--host-bundle-id":
+            guard idx + 1 < args.count else { return nil }
+            hostBundleID = args[idx + 1]
+            idx += 1
+        case "--skydive-bundle-id":
+            guard idx + 1 < args.count else { return nil }
+            skydiveBundleID = args[idx + 1]
+            idx += 1
+        case "--team-identifier":
+            guard idx + 1 < args.count else { return nil }
+            teamIdentifier = args[idx + 1]
+            idx += 1
+        case "--allow-unverified-host":
+            allowUnverifiedHost = true
         case "-h", "--help":
-            print("用法: \(HostConstants.binaryName) [--version | --self-check | --socket <绝对路径>]")
+            print("用法: \(HostConstants.binaryName) [--version | --self-check | --socket <绝对路径>] [--host-bundle-id <id>] [--skydive-bundle-id <id>] [--team-identifier <id>] [--allow-unverified-host]")
             exit(0)
         default:
-            fputs("错误: 未知参数 '\(args[0])'\n", stderr)
+            fputs("错误: 未知参数 '\(arg)'\n", stderr)
             return nil
         }
+        idx += 1
     }
-    if args.count == 2 && args[0] == "--socket" {
-        return .unixSocket(args[1])
-    }
-    fputs("错误: 参数组合无效，请使用 --help 查看说明。\n", stderr)
-    return nil
+    let cfg = TargetConfig(
+        hostBundleID: hostBundleID,
+        skydiveBundleID: skydiveBundleID,
+        teamIdentifier: teamIdentifier,
+        allowUnverifiedHost: allowUnverifiedHost
+    )
+    return LaunchOptions(mode: mode, targetConfig: cfg)
 }
 
 // MARK: - 程序入口
 
 signal(SIGPIPE, SIG_IGN)
 
-guard let mode = parseArguments() else {
+guard let launchOptions = parseArguments() else {
     exit(2)
 }
 
-switch mode {
+switch launchOptions.mode {
 case .version:
     print("\(HostConstants.binaryName) \(HostConstants.version)")
     exit(0)
 
 case .selfCheck:
     let session = DesktopSession()
-    let data = session.health(config: .default)
+    let data = session.health(config: launchOptions.targetConfig)
     let response = SuccessResponse(id: "self-check", data: data)
     guard let line = JSONCodec.encodeLine(response) else {
         fputs("错误: 序列化自检响应失败。\n", stderr)
@@ -591,37 +725,40 @@ case .selfCheck:
     exit(0)
 
 case .stdio, .unixSocket:
-    let socketPathToCleanup: String?
-    let listenFD: Int32?
+    let socketHandle: UnixSocketHandle?
 
-    if case let .unixSocket(path) = mode {
-        guard let fd = createUnixListeningSocket(at: path) else {
+    if case let .unixSocket(path) = launchOptions.mode {
+        guard let handle = createUnixListeningSocket(at: path) else {
             exit(1)
         }
-        socketPathToCleanup = path
-        listenFD = fd
+        socketHandle = handle
     } else {
-        socketPathToCleanup = nil
-        listenFD = nil
+        socketHandle = nil
     }
 
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
 
-    let isStdio = (listenFD == nil)
+    let isStdio = (socketHandle == nil)
     let transport = TransportHub(isStdio: isStdio)
     let session = DesktopSession()
-    let controller = HostController(session: session, transport: transport)
+    let controller = HostController(
+        session: session,
+        transport: transport,
+        targetConfig: launchOptions.targetConfig
+    )
     controller.startPolling()
 
-    // 安装 SIGINT / SIGTERM 优雅退出处理。
+    // 安装 SIGINT / SIGTERM 优雅退出处理；仅删除自身 dev/inode 匹配的套接字。
     let cleanupAndExit: () -> Void = {
         controller.shutdown()
-        if let fd = listenFD {
-            Darwin.close(fd)
-        }
-        if let path = socketPathToCleanup {
-            _ = unlink(path)
+        if let handle = socketHandle {
+            Darwin.close(handle.listenFD)
+            var curSt = stat()
+            if lstat(handle.path, &curSt) == 0 && curSt.st_dev == handle.dev && curSt.st_ino == handle.inode {
+                _ = unlink(handle.path)
+            }
+            Darwin.close(handle.lockFD)
         }
         exit(0)
     }
@@ -656,7 +793,7 @@ case .stdio, .unixSocket:
                 cleanupAndExit()
             }
         }
-    } else if let serverFD = listenFD {
+    } else if let serverFD = socketHandle?.listenFD {
         readerQueue.async {
             while true {
                 var clientAddr = sockaddr_un()
@@ -684,8 +821,9 @@ case .stdio, .unixSocket:
                         )
                     }
                 )
-                Darwin.close(clientFD)
+                // 必须先按代次原子解绑再关闭 FD，防止高并发重连下 FD 复用被误写或误关闭
                 controller.handleClientDisconnected(generation: generation)
+                Darwin.close(clientFD)
             }
         }
     }

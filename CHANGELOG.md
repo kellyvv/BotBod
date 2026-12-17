@@ -5,6 +5,47 @@ All notable changes to **BotBod** are documented in this file.
 
 ---
 
+## [v0.4.1] — 2026-12-17
+
+### English Summary
+
+Security hardening, state-consistency, and reliability patch addressing all **11 high-severity (P1)** findings and associated **medium-severity (P2)** issues from the v0.4.0 full-chain audit.
+
+#### Security Fixes (P1)
+- **Authoritative binding consistency (`hub/src/botbod_hub/core/router.py`)**: Voice/session switches no longer silently overwrite `_authoritative_node_bindings` in memory without persisting to `console/state.json`. Only explicit console switches (`reason="console"`) update authoritative bindings; reconnecting devices converge deterministically back to the console-persisted binding.
+- **Strict webhook egress allowlist & DNS rebinding protection (`hub/src/botbod_hub/mcp_server/events.py`)**: Non-empty `BOTBOD_MCP_EVENTS_ALLOWED_HOSTS` now strictly **rejects** unlisted public HTTPS hosts across validation, DNS resolution, and TCP connection. Public allowlist entries (such as `chatgpt.com` and `*.openai.com`) no longer exempt DNS rebinding / private-IP pinning checks. Also fixed `_is_bot_authorized_for_node` to fail closed when `allowed_bots_restricted=True` with an empty list.
+- **OAuth 2.1 DCR rate limiting & active-client/CSRF eviction protection (`hub/src/botbod_hub/mcp_server/oauth_server.py`)**: Added sliding-window rate limits (per-IP and global) with `429` + `Retry-After` on `POST /oauth/register` and `GET /oauth/authorize`. Eviction at `_MAX_REGISTERED_CLIENTS` (256) skips clients holding active access tokens, refresh tokens, or authorization codes (returning `429 too_many_clients` if full). CSRF issuance isolates per-IP quotas and refuses to evict other IPs' pending admin CSRF tokens.
+- **Fail-closed OAuth public key path loading (`hub/src/botbod_hub/app.py`, `hub/src/botbod_hub/mcp_server/auth.py`)**: Missing or unreadable path-like `oauth_public_key` values (containing `/`, `\`, leading `~`, or `.pem`/`.pub`/`.crt`/`.cer`/`.der`/`.key` suffixes) now raise `ConfigError` / `ValueError` instead of silently falling back to `HS256` symmetric secrets.
+- **Minimal subprocess environment allowlist (`adapters/skydive-mac`)**: Both `StdioHostTransport` and `relay.py` now launch `botbod-skydive-host` with an explicit minimal environment allowlist (`PATH`, `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `__CF_USER_TEXT_ENCODING`, `SHELL`) so Hub secrets are never inherited.
+- **Immutable local code-signing target config (`Protocol.swift`, `main.swift`, `relay.py`, `config.py`)**: `host_bundle_id`, `skydive_bundle_id`, `team_identifier`, and `allow_unverified_host` are now locked at local process startup (via optional CLI flags or compiled defaults). `reverse_ws` omits them, `relay.py` strips defaults and rejects overrides, and `botbod-skydive-host` rejects conflicting downlink frames with `target_config_override_forbidden`.
+- **Write-action policy & secret-prefix coverage (`policy.py`, `config.py`)**: Added missing Chinese write verbs (including `写入`, `修改`, `保存`, `创建`, `覆盖`, `执行`, `运行`, `回复`, `转发`, etc.) and English inflection-aware patterns (`writing`, `sending`, `deleted`, `paid`, `removed`, `submitted`, `restarting`, etc.). Tightened `sk[-_]` minimum length to 12 and added `AIza`, `ghp_`/`github_pat_`, `AKIA`/`ASIA`, `bbdt_`/`bbrt_`/`bbsdk_`/`bboc_`/`bb_ocs_`, `whsec_`, and Slack prefixes in both policy blocking and `redact_skydive_text`.
+- **Hashed OAuth access tokens & strict scope enforcement (`oauth_server.py`, `auth.py`)**: Persists and indexes `access_token` strictly by SHA-256 hex digest (auto-migrating legacy plaintext keys on load) and verifies opaque tokens using constant-time `hmac.compare_digest`. Preserves narrowed granted `scope` consistently across storage, verifier registration, refresh rotation, and token responses, rejecting empty-intersection unknown scopes with `invalid_scope`. Retains `refresh_token_hash` across restarts when an `access_token` is expired or revoked so standard clients can refresh seamlessly without re-exposing the revoked token.
+- **Adapter config `fail_fast` & `bot_id` preservation (`plugin_loader.py`, `hot_reload.py`, `adapter.py`)**: Preserves the original target `bot_id` on config validation failure instead of resetting to `skydive-mac`, and propagates `fail_fast=True` on explicit console/plugin loading paths.
+- **Edge bridge concurrency & generation safety (`edge_bridge.py`)**: Eliminated `await` while holding `threading.RLock`, re-verified `token_digest` after `websocket.accept()`, introduced monotonic connection generations and slot `owner` checks, used `loop.call_soon_threadsafe` with close timeouts, and ensured old-generation `on_state_change(False)` notifications fire on rotation/replacement before new-generation `True`.
+- **Swift Unix socket security & FD lifecycle (`main.swift`)**: Atomic `O_EXLOCK | O_NONBLOCK` lockfile mutual exclusion, `umask(0o177)` before `bind()`, `dev`/`inode` verification before unlinking on exit, and `detachClient` before `Darwin.close(clientFD)` to prevent FD-reuse races.
+
+#### Reliability, Experience & Release Fixes (P2/P3)
+- **Idempotent MCP event subscriptions (`events.py`)**: Deduplicates same `(principal_key, bot_id, event_name, arguments, url)` subscriptions on `events/subscribe` and cold-start load, eliminating periodic overlapping double-delivery windows when clients renew without `subscriptionId`.
+- **Offline edge pre-check & error rollback (`hub_core.py`)**: Brand-neutral pre-check prevents switching into a registered-but-offline edge agent; `task_error` on `edge_offline` automatically rolls back to the prior voice-switched agent and speaks a brief TTS hint when enabled with a real TTS engine.
+- **Cold-start timeout, readiness & Swift UX (`adapter.py`, `DesktopSession.swift`, `main.swift`, `ReplyChannel.swift`, `build.sh`)**: Raised `start_voice` outer timeout floor to `55s` with best-effort `stop` on timeout/cancellation; `health()` reports `ready=false` when embedded `Skydive.app` is missing; added `SO_SNDTIMEO`/`SO_NOSIGPIPE`, serialized `stop` during nested `RunLoop` transitions, cleared owned `"Task: "` probe drafts on failure/cancel, accelerated `postUnicodeText`, restored cursor/frontmost app focus, guarded `ReplyChannel.prepare` re-entry, capped reply text at `1 MiB`, and updated `build.sh` to use atomic `mv -f`.
+- **Relay & hot-reload robustness (`relay.py`, `hot_reload.py`, `transport.py`, `adapter.py`)**: Unified `HTTP 403` / `1008` / `4003` 30s auth backoff, `ws.close_code` fallback on graceful close, heartbeat `pong` timeout, randomized `4001` jitter, per-reconnect `--token-file` reload, `UnicodeDecodeError` handling, `4003` rotation close prior to hot-reload unload, `CancelledError` cleanup for `_pending`, bounded history collections, `blocked` preferring `answer` over `fallback_reason`, pre-submit stage gating, and pure-punctuation rejection.
+- **Logging, auth table & release pipeline (`app.py`, `console/auth.py`, `pages.yml`, `fetch_release_assets.sh`)**: Lowered `httpx`/`httpcore` loggers to `WARNING`; bounded `ConsoleAuthManager._failures` with TTL eviction; updated `pages.yml` (`--exclude-drafts --exclude-pre-releases`, strict mandatory `SHA256SUMS.txt` verification for all 14 required files, excluding wardrobe packs) and `fetch_release_assets.sh` (fail closed on missing checksum entries, `TMP_TAR` cleanup trap, updated default tag and help text).
+
+#### Known Remaining Item
+- **Firmware `turn.ack` companion listening state (P2-2)**: `botbod-esp32.bin` in `v0.4.1` intentionally reuses the `v0.4.0` prebuilt firmware (`3,880,448` bytes, internal firmware version `0.3.2`) to avoid shipping unverified binary drift before the next hardware flashing window. Parsing `turn.ack.state` and ignoring `companion-*` pseudo-turns in the audio stop gate are queued for the next dedicated `ESP-IDF v6.0.3` firmware release.
+
+---
+
+### 中文更新说明
+
+面向 `v0.4.0` 全链路深度审核发现的**全部 11 项高危（P1）**与关联**中危（P2）**缺陷的安全加固、状态一致性与可靠性修复版本。
+
+- **全部 11 项 P1 修复**：语音切角不再静默覆写内存权威绑定；`BOTBOD_MCP_EVENTS_ALLOWED_HOSTS` 非空时改为强制出站域名拒绝且公网白名单不豁免 DNS 重绑定检查，同时修复 `allowed_bots_restricted=True` 空列表放行；`OAuth` 动态注册与授权页新增应用层限流、禁止驱逐持有活跃令牌的合法客户端与跨 IP 管理员 CSRF 令牌；缺失公钥文件路径改为故障闭锁抛错，严禁退化为 `HS256` 对称密钥；`StdioHostTransport` 与 `relay.py` 使用最小环境变量白名单启动子进程；`Swift` 原生桥接核锁定本地签名校验与目标包标识，`reverse_ws` 不下发、`relay.py` 剥离/拒绝、`Swift` 端拒收冲突下行帧；写操作策略补齐「写入」「修改」「保存」「执行」「回复」「转发」等中文动词、英文词形变化与主流密钥前缀（并收紧 `sk[-_]` 阈值）；`OAuth` `access_token` 改为 SHA-256 摘要键落盘（自动迁移旧明文键）与常数时间校验，严格执行缩小后的 `scope`；适配器配置非法时保留原 `bot_id` 并在显式加载路径支持 `fail_fast=True`；`edge_bridge.py` 消除持锁 `await`、补齐 `accept()` 后令牌二次核验、递增代次、属主校验与跨线程关闭/断连通知；`Swift` Unix 套接字改用 `O_EXLOCK` 原子互斥、`umask(0o177)` 建权、退出校验 `dev/inode` 与先解绑后 `close`。
+- **关联 P2/P3 修复**：事件订阅按同键幂等替换与冷启动去重（消除周期性并发双投）；离线边缘代理切换前预检与 `edge_offline` 错误自动回滚及 `TTS` 提示；`start_voice` 外层超时提升至至少 55 秒并超时/取消补发 `stop`；未发现内嵌 `Skydive.app` 时 `health()` 返回 `ready=false`；`Swift` 发送端超时、防重入、探针残留清理、回传上限 1 MiB 与原子替换编译；`relay.py` 统一 `403`/`1008`/`4003` 退避、心跳超时、抖动与重连重读令牌文件；热重载换令牌优先发 `4003`；`httpx`/`httpcore` 日志降级至 `WARNING`；`ConsoleAuthManager._failures` 增加 TTL 与容量上限；修复 `pages.yml` 与 `fetch_release_assets.sh` 校验与清理逻辑。
+- **固件说明（P2-2）**：为避免在无真机烧录窗口下造成源码与二进制漂移，`v0.4.1` 沿用 `v0.4.0` 预编译固件 `botbod-esp32.bin`（内部版本 `0.3.2`）；固件端 `turn.ack` 伴随监听态渲染与 `companion-*` 伪回合停声门控补丁留待下一固件发布窗口统一用 `ESP-IDF v6.0.3` 全量重编与真机验收。
+
+---
+
 ## [v0.4.0] — 2026-12-17
 
 ### English Summary

@@ -14,7 +14,9 @@ MAX_PROMPT_UTF8_BYTES = 7000
 _SENSITIVE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "密码或口令",
-        re.compile(r"(?i)(?:登录密码|支付密码|开机密码|密码|口令|\b(?:password|passwd|passphrase)\b)"),
+        re.compile(
+            r"(?i)(?:登录密码|支付密码|开机密码|密码|口令|\b(?:password|passwd|passphrase)\b)"
+        ),
     ),
     (
         "验证码或动态码",
@@ -45,13 +47,31 @@ _SENSITIVE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?i)(?:\bapi[\s_-]?key\b|\bapikey\b"
             r"|\baccess[\s_-]?token\b|\brefresh[\s_-]?token\b"
             r"|\bsecret[\s_-]?key\b|\bclient[\s_-]?secret\b"
-            r"|(?<![A-Za-z0-9_])sk[-_][A-Za-z0-9_-]{4,}"
+            r"|(?<![A-Za-z0-9_])sk[-_][A-Za-z0-9_-]{12,}"
+            r"|(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{30,}"
+            r"|(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})"
+            r"|(?<![A-Za-z0-9_])(?:AKIA|ASIA)[0-9A-Z]{16}"
+            r"|(?<![A-Za-z0-9_])(?:bbdt|bbrt|bbsdk|bboc|bb_ocs)_[A-Za-z0-9_-]{12,}"
+            r"|(?<![A-Za-z0-9_])whsec_[A-Za-z0-9+/=_-]{10,}"
+            r"|(?<![A-Za-z0-9_])(?:xox[bpar]|xapp)-[A-Za-z0-9-]{10,}"
             r"|(?<![A-Za-z0-9_])bearer\s+\S+)"
         ),
     ),
 )
 
 _ZH_WRITE_KEYWORDS: tuple[str, ...] = (
+    "写入",
+    "修改",
+    "编辑",
+    "保存",
+    "创建",
+    "新建",
+    "覆盖",
+    "替换",
+    "执行",
+    "运行",
+    "回复",
+    "转发",
     "发送",
     "群发",
     "删除",
@@ -72,25 +92,75 @@ _ZH_WRITE_KEYWORDS: tuple[str, ...] = (
     "卸载",
     "修改密码",
     "退出登录",
+    "上传",
+    "重命名",
+    "移动",
+    "撤回",
+    "注销",
+    "解绑",
+    "格式化",
+    "点击",
 )
 
-_EN_WRITE_KEYWORDS: tuple[str, ...] = (
-    "send",
-    "delete",
-    "remove",
-    "pay",
-    "transfer",
-    "purchase",
-    "submit",
-    "publish",
-    "login",
-    "shutdown",
-    "restart",
-    "uninstall",
-)
-
-_EN_WRITE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
-    (word, re.compile(rf"(?i)\b{re.escape(word)}\b")) for word in _EN_WRITE_KEYWORDS
+# 覆盖英文核心写动词及其常见词形变化（复数、进行时、过去式、过去分词）
+_EN_WRITE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("write", re.compile(r"(?i)\b(?:writes?|writing|wrote|written)\b")),
+    ("send", re.compile(r"(?i)\b(?:sends?|sending|sent)\b")),
+    ("delete", re.compile(r"(?i)\b(?:deletes?|deleted|deleting)\b")),
+    ("remove", re.compile(r"(?i)\b(?:removes?|removed|removing)\b")),
+    ("pay", re.compile(r"(?i)\b(?:pays?|paying|paid|payments?)\b")),
+    ("transfer", re.compile(r"(?i)\b(?:transfers?|transferred|transferring)\b")),
+    ("purchase", re.compile(r"(?i)\b(?:purchases?|purchased|purchasing)\b")),
+    ("buy", re.compile(r"(?i)\b(?:buys?|buying|bought)\b")),
+    ("submit", re.compile(r"(?i)\b(?:submits?|submitted|submitting)\b")),
+    ("publish", re.compile(r"(?i)\b(?:publish(?:es|ed|ing)?)\b")),
+    (
+        "login",
+        re.compile(
+            r"(?i)\b(?:login|logout|log(?:s|ged|ging)?\s*(?:in|out)|sign(?:s|ed|ing)?\s*(?:in|out))\b"
+        ),
+    ),
+    ("shutdown", re.compile(r"(?i)\b(?:shutdown|shut(?:s|ting)?\s+down)\b")),
+    (
+        "restart",
+        re.compile(r"(?i)\b(?:restarts?|restarted|restarting|reboots?|rebooted|rebooting)\b"),
+    ),
+    (
+        "install",
+        re.compile(
+            r"(?i)\b(?:installs?|installed|installing|uninstalls?|uninstalled|uninstalling)\b"
+        ),
+    ),
+    ("edit", re.compile(r"(?i)\b(?:edits?|edited|editing)\b")),
+    ("modify", re.compile(r"(?i)\b(?:modif(?:y|ies|ied|ying))\b")),
+    ("update", re.compile(r"(?i)\b(?:updates?|updated|updating)\b")),
+    ("save", re.compile(r"(?i)\b(?:saves?|saved|saving)\b")),
+    ("create", re.compile(r"(?i)\b(?:creates?|created|creating)\b")),
+    ("overwrite", re.compile(r"(?i)\b(?:overwrites?|overwriting|overwrote|overwritten)\b")),
+    ("replace", re.compile(r"(?i)\b(?:replaces?|replaced|replacing)\b")),
+    ("execute", re.compile(r"(?i)\b(?:executes?|executed|executing)\b")),
+    ("run", re.compile(r"(?i)\b(?:runs?|running|ran)\b")),
+    ("reply", re.compile(r"(?i)\b(?:repl(?:y|ies|ied|ying))\b")),
+    ("forward", re.compile(r"(?i)\b(?:forwards?|forwarded|forwarding)\b")),
+    ("post", re.compile(r"(?i)\b(?:posts?|posted|posting)\b")),
+    ("upload", re.compile(r"(?i)\b(?:uploads?|uploaded|uploading)\b")),
+    ("click", re.compile(r"(?i)\b(?:clicks?|clicked|clicking)\b")),
+    ("rename", re.compile(r"(?i)\b(?:renames?|renamed|renaming)\b")),
+    ("move", re.compile(r"(?i)\b(?:moves?|moved|moving)\b")),
+    (
+        "clear",
+        re.compile(r"(?i)\b(?:clears?|cleared|clearing|wipes?|wiped|wiping|resets?|resetting)\b"),
+    ),
+    (
+        "commit",
+        re.compile(
+            r"(?i)\b(?:commits?|committed|committing|push(?:es|ed|ing)?|merges?|merged|merging|deploys?|deployed|deploying)\b"
+        ),
+    ),
+    (
+        "terminate",
+        re.compile(r"(?i)\b(?:kills?|killed|killing|terminates?|terminated|terminating)\b"),
+    ),
 )
 
 
@@ -156,9 +226,7 @@ def evaluate_prompt(raw_prompt: str) -> PolicyDecision:
         requires_approval = True
         is_read_only = False
     else:
-        effective = (
-            prompt if READ_ONLY_GUARDRAIL in prompt else f"{prompt}\n{READ_ONLY_GUARDRAIL}"
-        )
+        effective = prompt if READ_ONLY_GUARDRAIL in prompt else f"{prompt}\n{READ_ONLY_GUARDRAIL}"
         risk_level = RiskLevel.LOW
         requires_approval = False
         is_read_only = True

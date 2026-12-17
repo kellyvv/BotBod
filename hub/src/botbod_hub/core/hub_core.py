@@ -252,6 +252,8 @@ class HubCore:
         self._turn_stream_tts_buf: OrderedDict[tuple[str, str, str], str] = OrderedDict()
         self._turn_stream_tts_emitted: OrderedDict[tuple[str, str, str], bool] = OrderedDict()
         self._turn_had_tts: OrderedDict[tuple[str, str, str], bool] = OrderedDict()
+        # 记录最近一次语音持久切换的前序活跃助手（用于边缘离线 task_error 时回滚，保持品牌中立）
+        self._last_voice_switch_prev: OrderedDict[str, tuple[str, str]] = OrderedDict()
         # 双向 MCP 硬件语音收件箱（只接收用户主动按键说话，绝不远程静默开麦）
         self.voice_inbox = HardwareVoiceInbox()
         # 消息送达与设备播放回执持久化追踪器
@@ -264,9 +266,7 @@ class HubCore:
         self.buffer_advisor = AdaptiveBufferAdvisor()
         # 第三、四阶段演进管理器装配（jobs / rules / long_memory / collaboration）
         self.jobs = JobManager(self.unified_storage, identity_manager=self.identity)
-        self.rules = DeterministicRuleEngine(
-            self.unified_storage, identity_manager=self.identity
-        )
+        self.rules = DeterministicRuleEngine(self.unified_storage, identity_manager=self.identity)
         self.long_memory = LongTermMemoryManager(
             self.unified_storage, identity_manager=self.identity
         )
@@ -751,11 +751,7 @@ class HubCore:
                 node_id=clean_node,
             )
 
-        now_hour = (
-            int(hour_24) % 24
-            if hour_24 is not None
-            else datetime.datetime.now().hour
-        )
+        now_hour = int(hour_24) % 24 if hour_24 is not None else datetime.datetime.now().hour
         in_quiet_hours = bool(profile.is_quiet_hour(now_hour)) if profile is not None else False
         effective_silent = (
             bool(silent_only)
@@ -766,11 +762,7 @@ class HubCore:
             effective_silent = True
         if dev_grant is not None and not dev_grant.can_speak:
             effective_silent = True
-        effective_wake = (
-            bool(wake_screen)
-            if wake_screen is not None
-            else (not effective_silent)
-        )
+        effective_wake = bool(wake_screen) if wake_screen is not None else (not effective_silent)
         if effective_silent and norm_urg != "critical":
             effective_wake = False
 
@@ -793,12 +785,7 @@ class HubCore:
 
         # 专注模式路由门控：普通主动消息在专注期内自动折叠归档不打扰；高危审批直接穿透放行
         jobs_mgr = getattr(self, "jobs", None)
-        if (
-            not bypass_focus
-            and norm_cat != "focus"
-            and jobs_mgr is not None
-            and clean_node
-        ):
+        if not bypass_focus and norm_cat != "focus" and jobs_mgr is not None and clean_node:
             focus_decision = jobs_mgr.route_notice_during_focus(
                 node_id=clean_node,
                 notice_id=notice_id,
@@ -832,8 +819,7 @@ class HubCore:
                 )
             )
             delivered_to_bus = (
-                pub_report.clean_node_deliveries > 0
-                and pub_report.dropped_node_new_count == 0
+                pub_report.clean_node_deliveries > 0 and pub_report.dropped_node_new_count == 0
             )
         else:
             delivered_to_bus = False
@@ -875,9 +861,7 @@ class HubCore:
                 )
 
         spoken_mid = (
-            str(spoken_result.get("message_id") or "")
-            if isinstance(spoken_result, Mapping)
-            else ""
+            str(spoken_result.get("message_id") or "") if isinstance(spoken_result, Mapping) else ""
         )
         out: dict[str, Any] = {
             "notice": payload,
@@ -1104,10 +1088,7 @@ class HubCore:
             bno = str(payload.get("build_number") or job.task_fact.build_number or "")
             title = str(payload.get("title") or (f"{proj} #{bno}" if bno else proj))
             summary = str(
-                payload.get("text")
-                or payload.get("summary")
-                or job.task_fact.summary
-                or ""
+                payload.get("text") or payload.get("summary") or job.task_fact.summary or ""
             )
             outcome = str(payload.get("outcome") or job.task_fact.status or "")
             category = "build"
@@ -1119,10 +1100,7 @@ class HubCore:
         else:
             title = str(payload.get("title") or job.purpose or "任务提醒")
             summary = str(
-                payload.get("text")
-                or payload.get("summary")
-                or job.task_fact.summary
-                or ""
+                payload.get("text") or payload.get("summary") or job.task_fact.summary or ""
             )
             category = "proactive"
             urgency = str(payload.get("urgency") or "normal")
@@ -1181,9 +1159,7 @@ class HubCore:
             "notice_result": res,
         }
 
-    async def flush_pending_job_outbox(
-        self, *, node_id: str | None = None
-    ) -> list[dict[str, Any]]:
+    async def flush_pending_job_outbox(self, *, node_id: str | None = None) -> list[dict[str, Any]]:
         """轮询并尝试真实投递待发出箱命令（离线或无订阅者维持 pending 绝不伪造已发）。"""
         jobs_mgr = getattr(self, "jobs", None)
         if jobs_mgr is None:
@@ -2526,6 +2502,12 @@ class HubCore:
                     self._turn_stream_tts_buf.pop(reply_key, None)
                     self._turn_stream_tts_emitted.pop(reply_key, None)
                 err_msg = str(hub_ev.payload.get("message") or "adapter_task_error")
+                err_code = str(hub_ev.payload.get("code") or "").strip().lower()
+                is_edge_offline = (
+                    err_code == "bridge_disconnected"
+                    or "edge_offline" in err_msg.lower()
+                    or "边缘代理" in err_msg
+                )
                 recs = self.state_machine.fail_and_recover(
                     node_id,
                     bot_id,
@@ -2533,6 +2515,42 @@ class HubCore:
                     turn_id=turn_id,
                     task_id=event.task_id,
                 )
+                if is_edge_offline and router_obj is not None:
+                    prev_to_restore: str | None = None
+                    with self._lock:
+                        sw_rec = self._last_voice_switch_prev.get(node_id)
+                        if sw_rec is not None and sw_rec[0] == bot_id:
+                            prev_to_restore = sw_rec[1]
+                            self._last_voice_switch_prev.pop(node_id, None)
+                    if (
+                        prev_to_restore
+                        and prev_to_restore != bot_id
+                        and prev_to_restore in router_obj.loaded_plugins
+                        and router_obj.get_active_bot(node_id) == bot_id
+                    ):
+                        router_obj.switch_bot(node_id, prev_to_restore, reason="error_rollback")
+                if self.media.config.auto_tts_on_bot_reply and self._has_real_tts_engine():
+                    disp = (
+                        router_obj.get_bot_display_name(bot_id)
+                        if router_obj is not None
+                        else bot_id
+                    )
+                    tts_hint = (
+                        f"{disp} 当前离线，未能完成请求。"
+                        if is_edge_offline
+                        else f"{disp} 执行失败，请稍后重试。"
+                    )
+                    with contextlib.suppress(Exception):
+                        await self._synthesize_and_publish_auto_tts(
+                            text=tts_hint,
+                            node_id=node_id,
+                            bot_id=bot_id,
+                            session_id=event.session_id,
+                            turn_id=turn_id,
+                            task_id=event.task_id,
+                            final=True,
+                            source="auto_task_error",
+                        )
                 await self.event_bus.apublish(hub_ev)
                 for rec in recs:
                     await self.event_bus.apublish(
@@ -2694,9 +2712,7 @@ class HubCore:
                     },
                 )
                 if online_matches:
-                    await self.execute_rule_matches(
-                        online_matches, fallback_node_id=clean_node
-                    )
+                    await self.execute_rule_matches(online_matches, fallback_node_id=clean_node)
 
     async def mark_device_offline(
         self,
@@ -2741,9 +2757,7 @@ class HubCore:
         cancelled_map = getattr(self, "_cancelled_turns", None)
         with self._lock:
             in_cancelled = (
-                (node_id, turn_id) in cancelled_map
-                if isinstance(cancelled_map, Mapping)
-                else False
+                (node_id, turn_id) in cancelled_map if isinstance(cancelled_map, Mapping) else False
             )
         return in_cancelled or self.state_machine.is_turn_cancelled(node_id, bot_id, turn_id)
 
@@ -3215,6 +3229,20 @@ class HubCore:
                 )
 
             if voice_route is not None and voice_route.mode == "switch_active":
+                # 通用边缘反向通道预检：目标代理已注册但离线时直接语音提示并保持原助手，避免静默切入
+                if self.edge_bridge.is_registered(
+                    target_bot_id
+                ) and not self.edge_bridge.is_connected(target_bot_id):
+                    disp = self.router.get_bot_display_name(target_bot_id)
+                    return await self._finish_local_turn_reply(
+                        request=request,
+                        bot_id=target_bot_id,
+                        session_id=session_id,
+                        task_prefix="vsw",
+                        reason="edge_offline",
+                        reply_text=f"{disp} 当前离线，请先在对应设备上启动边缘代理后再试。",
+                        transcript_text=transcript_text,
+                    )
                 prev_active = self.router.get_active_bot(request.node_id)
                 if prev_active != target_bot_id:
                     if prev_active:
@@ -3224,6 +3252,14 @@ class HubCore:
                             request.turn_id,
                             reason="voice_switch",
                         )
+                        with self._lock:
+                            self._last_voice_switch_prev[request.node_id] = (
+                                target_bot_id,
+                                prev_active,
+                            )
+                            self._last_voice_switch_prev.move_to_end(request.node_id)
+                            while len(self._last_voice_switch_prev) > 256:
+                                self._last_voice_switch_prev.popitem(last=False)
                     self.router.switch_bot(
                         request.node_id,
                         target_bot_id,
@@ -3387,9 +3423,7 @@ class HubCore:
                                 ctrl_res.candidate_memory_ids[0]
                             )
                             ctrl_action_data["deleted_memory_id"] = del_receipt.memory_id
-                            ctrl_action_data["paused_rule_ids"] = list(
-                                del_receipt.paused_rule_ids
-                            )
+                            ctrl_action_data["paused_rule_ids"] = list(del_receipt.paused_rule_ids)
                             paused_note = (
                                 f"，并自动暂停了 {len(del_receipt.paused_rule_ids)} 条依赖规则"
                                 if del_receipt.paused_rule_ids
@@ -3586,8 +3620,7 @@ class HubCore:
                         )
                     raise
                 reply_text = wd_intent.reply_for(reply_lang) or str(
-                    wd_res.get("summary")
-                    or t("wardrobe.summary.updated_fallback", lang=reply_lang)
+                    wd_res.get("summary") or t("wardrobe.summary.updated_fallback", lang=reply_lang)
                 )
                 await self.memory.aappend_message(
                     node_id=request.node_id,
@@ -3678,9 +3711,7 @@ class HubCore:
             if is_session_wake:
                 effective_text: str | None = None
             elif voice_route is not None and voice_route.mode == "stop_target":
-                effective_text = (
-                    voice_route.stripped_text or voice_route.matched_prefix or "停止"
-                )
+                effective_text = voice_route.stripped_text or voice_route.matched_prefix or "停止"
             elif (
                 voice_route is not None
                 and voice_route.mode == "switch_active"
@@ -3942,12 +3973,9 @@ class HubCore:
         )
         if not target_bot_id:
             # 用户按停无回合流（如系统提醒或 mcp_speak）时，若节点尚无激活 Bot 则安全停流不弹误报错
-            has_playout = (
-                getattr(self, "playout_clock", None) is not None
-                and (
-                    self.playout_clock.get_message_snapshot(turn_id) is not None
-                    or self.playout_clock.get_node_snapshot(node_id) is not None
-                )
+            has_playout = getattr(self, "playout_clock", None) is not None and (
+                self.playout_clock.get_message_snapshot(turn_id) is not None
+                or self.playout_clock.get_node_snapshot(node_id) is not None
             )
             if reason in {"user_interrupt", "user_stopped_playout"} and has_playout:
                 self.playout_clock.invalidate_node(node_id, stopped_by_user=True)
@@ -4773,9 +4801,7 @@ class HubCore:
             tracer_spk.mark_stage(
                 message_id, "capture_end", node_id=target_node, bot_id=effective_bot
             )
-            tracer_spk.mark_stage(
-                message_id, "stt_done", node_id=target_node, bot_id=effective_bot
-            )
+            tracer_spk.mark_stage(message_id, "stt_done", node_id=target_node, bot_id=effective_bot)
             tracer_spk.mark_stage(
                 message_id, "first_token", node_id=target_node, bot_id=effective_bot
             )
@@ -5062,9 +5088,7 @@ class HubCore:
                     cmd = self.jobs.get_command(cmd_id)
                     if job is not None and cmd is not None:
                         eff_gen = (
-                            gen_val
-                            if (gen_val is not None and gen_val > 0)
-                            else cmd.generation
+                            gen_val if (gen_val is not None and gen_val > 0) else cmd.generation
                         )
                         seq = cmd.last_receipt_seq + 1
                         if job.status == JobStatus.ACCEPTED and cmd.status == OutboxStatus.PENDING:
@@ -6709,9 +6733,7 @@ class HubCore:
                     "pack_id": pack_id
                     if pack_id
                     else (
-                        ""
-                        if cur_dev_oid == "default"
-                        else str(fallback_base.get("pack_id") or "")
+                        "" if cur_dev_oid == "default" else str(fallback_base.get("pack_id") or "")
                     ),
                 }
                 merged = merge_wardrobe_state(fallback_base, fail_patch)
@@ -6728,10 +6750,7 @@ class HubCore:
                 else t(
                     "wardrobe.install_done.failed",
                     lang=dev_lang,
-                    error=(
-                        err_text
-                        or t("wardrobe.install_done.fallback_reason", lang=dev_lang)
-                    ),
+                    error=(err_text or t("wardrobe.install_done.fallback_reason", lang=dev_lang)),
                     outfit_name=merged["outfit_name"],
                 )
             )
@@ -6822,9 +6841,7 @@ class HubCore:
             return []
         outfits = self.wardrobe_store.list_outfits()
         targets = (
-            [self.registry.get_device(node_id)]
-            if node_id
-            else list(self.registry.list_devices())
+            [self.registry.get_device(node_id)] if node_id else list(self.registry.list_devices())
         )
         applied: list[dict[str, Any]] = []
         for dev in targets:

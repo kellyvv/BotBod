@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import inspect
 import logging
 import math
@@ -29,6 +31,25 @@ _HMAC_ALGORITHMS: tuple[str, ...] = ("HS256", "HS384", "HS512")
 _RSA_ALGORITHMS: tuple[str, ...] = ("RS256", "RS384", "RS512", "PS256", "PS384", "PS512")
 _EC_ALGORITHMS: tuple[str, ...] = ("ES256", "ES384", "ES512")
 _ED_ALGORITHMS: tuple[str, ...] = ("EdDSA",)
+_KEY_PATH_SUFFIXES: tuple[str, ...] = (".pem", ".pub", ".crt", ".cer", ".der", ".key")
+
+
+def _sha256_hex(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _is_sha256_hex(value: str) -> bool:
+    return len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
+
+
+def _looks_like_key_path(value: str) -> bool:
+    low = value.lower()
+    return (
+        "/" in value
+        or "\\" in value
+        or value.startswith("~")
+        or any(low.endswith(suffix) for suffix in _KEY_PATH_SUFFIXES)
+    )
 
 
 def _is_pem_public_key_text(raw: str) -> bool:
@@ -138,24 +159,31 @@ class JwtTokenVerifier(TokenVerifier):
                 else:
                     raise ValueError(f"不支持的非对称公钥类型: {type(loaded_key).__name__}")
             else:
-                # 兼容测试环境把 HS256 对称密钥直接写入 oauth_public_key 字段
+                if _looks_like_key_path(pk_text):
+                    raise ValueError(
+                        "oauth_public_key 疑似缺失或未加载的公钥文件路径，"
+                        "拒绝作为 HS256 对称密钥使用"
+                    )
+                # 兼容历史测试把非路径形态的 HS256 对称密钥写入 oauth_public_key；
+                # 生产环境应通过独立 oauth_shared_secret 显式声明对称密钥。
                 if pk_text not in self._hmac_secrets:
                     self._hmac_secrets.append(pk_text)
 
         self._opaque_lock = threading.RLock()
+        # 统一以令牌 SHA-256 十六进制摘要为键存储，避免内存中直接以明文令牌作字典索引
         self._opaque_tokens: dict[str, dict[str, Any]] = {}
         if opaque_tokens:
             for tok_str, meta in opaque_tokens.items():
                 if isinstance(tok_str, str) and tok_str.strip() and isinstance(meta, Mapping):
-                    self._opaque_tokens[tok_str.strip()] = dict(meta)
+                    clean_tok = tok_str.strip()
+                    digest_key = clean_tok if _is_sha256_hex(clean_tok) else _sha256_hex(clean_tok)
+                    self._opaque_tokens[digest_key] = dict(meta)
 
     @classmethod
     def from_hub_config(cls, config: HubConfig) -> JwtTokenVerifier:
         """从 HubConfig（含 extra_sections['mcp'] 与可选静态 Bearer 环境变量）构建验签器实例。"""
         mcp_cfg = (
-            config.extra_sections.get("mcp")
-            if isinstance(config.extra_sections, Mapping)
-            else None
+            config.extra_sections.get("mcp") if isinstance(config.extra_sections, Mapping) else None
         )
         mcp_map = mcp_cfg if isinstance(mcp_cfg, Mapping) else {}
         opaque_raw = mcp_map.get("opaque_tokens")
@@ -204,6 +232,40 @@ class JwtTokenVerifier(TokenVerifier):
             or self._introspect_fn is not None
         )
 
+    def register_opaque_token_hash(
+        self,
+        token_hash: str,
+        *,
+        bot_id: str = "grok-bot",
+        scope: str = (
+            "mcp:tools physical:read physical:speak physical:ui "
+            "physical:approve physical:camera physical:write "
+            "physical:approval botbod:physical"
+        ),
+        ttl_s: int = 10 * 365 * 24 * 3600,
+    ) -> None:
+        """线程安全按 SHA-256 摘要热注册不透明 MCP 令牌，无需保留明文原文。"""
+        clean_hash = str(token_hash or "").strip().lower()
+        if not _is_sha256_hex(clean_hash):
+            return
+        clean_bot = str(bot_id or "grok-bot").strip() or "grok-bot"
+        with self._opaque_lock:
+            self._opaque_tokens[clean_hash] = {
+                "sub": f"bot:{clean_bot}",
+                "bot_id": clean_bot,
+                "client_id": clean_bot,
+                "scope": scope,
+                "exp": int(time.time()) + max(1, int(ttl_s)),
+            }
+
+    def revoke_opaque_token_hash(self, token_hash: str) -> bool:
+        """线程安全按 SHA-256 摘要撤销不透明 MCP 令牌。"""
+        clean_hash = str(token_hash or "").strip().lower()
+        if not _is_sha256_hex(clean_hash):
+            return False
+        with self._opaque_lock:
+            return self._opaque_tokens.pop(clean_hash, None) is not None
+
     def register_opaque_token(
         self,
         token: str,
@@ -216,37 +278,29 @@ class JwtTokenVerifier(TokenVerifier):
         ),
         ttl_s: int = 10 * 365 * 24 * 3600,
     ) -> None:
-        """线程安全热注册控制台静态 MCP Bearer 令牌，立即对 /mcp 请求生效。"""
+        """线程安全热注册控制台静态 MCP Bearer 令牌（内部转存 SHA-256 摘要）。"""
         clean = str(token or "").strip()
         if not clean:
             return
-        clean_bot = str(bot_id or "grok-bot").strip() or "grok-bot"
-        with self._opaque_lock:
-            self._opaque_tokens[clean] = {
-                "sub": f"bot:{clean_bot}",
-                "bot_id": clean_bot,
-                "client_id": clean_bot,
-                "scope": scope,
-                "exp": int(time.time()) + max(300, int(ttl_s)),
-            }
+        self.register_opaque_token_hash(
+            _sha256_hex(clean),
+            bot_id=bot_id,
+            scope=scope,
+            ttl_s=ttl_s,
+        )
 
     def revoke_opaque_token(self, token: str) -> bool:
         """线程安全撤销指定的运行时静态 MCP 令牌。"""
         clean = str(token or "").strip()
         if not clean:
             return False
-        with self._opaque_lock:
-            return self._opaque_tokens.pop(clean, None) is not None
+        return self.revoke_opaque_token_hash(_sha256_hex(clean))
 
     def _claims_to_access_token(
         self, raw_token: str, claims: Mapping[str, Any]
     ) -> AccessToken | None:
         exp_raw = claims.get("exp")
-        if (
-            exp_raw is None
-            or isinstance(exp_raw, bool)
-            or not isinstance(exp_raw, (int, float))
-        ):
+        if exp_raw is None or isinstance(exp_raw, bool) or not isinstance(exp_raw, (int, float)):
             return None
         exp_float = float(exp_raw)
         if not math.isfinite(exp_float):
@@ -287,9 +341,7 @@ class JwtTokenVerifier(TokenVerifier):
         if isinstance(resource_raw, str):
             resource = resource_raw
         elif (
-            isinstance(resource_raw, Sequence)
-            and resource_raw
-            and isinstance(resource_raw[0], str)
+            isinstance(resource_raw, Sequence) and resource_raw and isinstance(resource_raw[0], str)
         ):
             resource = resource_raw[0]
 
@@ -304,10 +356,15 @@ class JwtTokenVerifier(TokenVerifier):
         )
 
     async def _verify_opaque(self, token: str) -> AccessToken | None:
+        presented_hash = _sha256_hex(token)
         with self._opaque_lock:
-            record = self._opaque_tokens.get(token)
-        if record is not None:
-            return self._claims_to_access_token(token, record)
+            snapshot = list(self._opaque_tokens.items())
+        matched_record: dict[str, Any] | None = None
+        for stored_hash, rec in snapshot:
+            if hmac.compare_digest(stored_hash, presented_hash):
+                matched_record = rec
+        if matched_record is not None:
+            return self._claims_to_access_token(token, matched_record)
 
         if self._introspect_fn is not None:
             res = self._introspect_fn(token)

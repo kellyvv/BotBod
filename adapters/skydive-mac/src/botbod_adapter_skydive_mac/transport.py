@@ -18,7 +18,21 @@ from pathlib import Path
 from typing import Any
 
 from ._sdk_compat import AdapterError, AdapterErrorCode
-from .config import MAX_LINE_BYTES, normalize_socket_path, redact_skydive_text
+from .config import (
+    MAX_LINE_BYTES,
+    build_minimal_subprocess_env,
+    normalize_socket_path,
+    redact_skydive_text,
+)
+
+
+def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
 
 EventHandler = Callable[[dict[str, Any]], Awaitable[None] | None]
 
@@ -272,9 +286,9 @@ class _BaseNdjsonStreamTransport(SkydiveTransport):
                 if value is not None:
                     payload[str(key)] = value
 
-        encoded = (
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
-        ).encode("utf-8")
+        encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+            "utf-8"
+        )
         if len(encoded) > self._max_line_bytes:
             raise HostCallError(
                 "invalid_request",
@@ -321,6 +335,9 @@ class _BaseNdjsonStreamTransport(SkydiveTransport):
                 submitted=False,
                 retryable=False,
             ) from exc
+        except BaseException:
+            self._pending.pop(req_id, None)
+            raise
 
         try:
             return await asyncio.wait_for(entry.future, timeout=max(float(timeout_s), 0.1))
@@ -431,6 +448,7 @@ class StdioHostTransport(_BaseNdjsonStreamTransport):
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=build_minimal_subprocess_env(),
                 limit=self._max_line_bytes,
             )
         except OSError as exc:
@@ -617,12 +635,15 @@ class ReverseWsHostTransport(SkydiveTransport):
                 )
             if self._started:
                 return
-            result = self._edge_bridge.register_channel(
-                self._bot_id,
-                token=self._edge_token,
-                on_message=self._on_message,
-                on_state_change=self._on_state_change,
-            )
+            reg_fn = self._edge_bridge.register_channel
+            reg_kwargs: dict[str, Any] = {
+                "token": self._edge_token,
+                "on_message": self._on_message,
+                "on_state_change": self._on_state_change,
+            }
+            if _accepts_kwarg(reg_fn, "owner"):
+                reg_kwargs["owner"] = self
+            result = reg_fn(self._bot_id, **reg_kwargs)
             if inspect.isawaitable(result):
                 await result
             self._started = True
@@ -734,18 +755,24 @@ class ReverseWsHostTransport(SkydiveTransport):
         try:
             await self._edge_bridge.send_text(self._bot_id, encoded_text)
             entry.written = True
-        except Exception as exc:  # noqa: BLE001
+        except BaseException as exc:
             self._pending.pop(req_id, None)
             if entry.future.done() and not entry.future.cancelled():
                 # 消费可能已被断连回调写入的异常，避免未检索告警
                 with contextlib.suppress(Exception):
                     entry.future.exception()
+            if not isinstance(exc, Exception):
+                raise
             submitted = op == "run_task" and entry.written
-            retryable = False if submitted else isinstance(exc, ConnectionError)
-            kind = "edge_offline" if isinstance(exc, ConnectionError) else "disconnected"
+            is_conn_err = isinstance(exc, ConnectionError)
+            retryable = False if (submitted or (op == "run_task" and is_conn_err)) else is_conn_err
+            kind = "edge_offline" if is_conn_err else "disconnected"
+            detail = f"向远端 macOS 边缘代理发送请求 {op} 失败: {exc}"
+            if op == "run_task" and is_conn_err and not submitted:
+                detail = f"{detail}；若连接在传输中途中断，请先核对桌面实际状态后再决定是否重新发起"
             raise HostCallError(
                 kind,
-                f"向远端 macOS 边缘代理发送请求 {op} 失败: {exc}",
+                detail,
                 submitted=submitted,
                 retryable=retryable,
             ) from exc
@@ -777,4 +804,8 @@ class ReverseWsHostTransport(SkydiveTransport):
         self._started = False
         if was_started:
             with contextlib.suppress(Exception):
-                await self._edge_bridge.unregister_channel(self._bot_id)
+                unreg_fn = self._edge_bridge.unregister_channel
+                if _accepts_kwarg(unreg_fn, "owner"):
+                    await unreg_fn(self._bot_id, owner=self)
+                else:
+                    await unreg_fn(self._bot_id)
