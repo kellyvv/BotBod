@@ -12,6 +12,7 @@ import hmac
 import html
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -83,13 +84,51 @@ def _is_sha256_hex(raw: str) -> bool:
     return len(raw) == 64 and all(ch in "0123456789abcdef" for ch in raw)
 
 
-def _normalize_granted_scope(requested: str, *, allow_default: bool = False) -> str:
+def _safe_timestamp_int(value: Any) -> int | None:
+    """安全解析整数时间戳，拒绝 bool、NaN、Infinity 与非法类型。"""
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _safe_timestamp_float(value: Any) -> float | None:
+    """安全解析有限浮点时间戳，拒绝 bool、NaN、Infinity 与非法类型。"""
+    if value is None:
+        return 0.0
+    if isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _valid_refresh_hash(value: Any) -> str:
+    """仅接受合法的 64 位小写 SHA-256 十六进制刷新令牌摘要，其余返回空串。"""
+    return value if isinstance(value, str) and _is_sha256_hex(value) else ""
+
+
+def _normalize_granted_scope(requested: Any, *, allow_default: bool = False) -> str:
     """将请求的空格分隔 scope 严格收敛到服务端支持白名单内并去重保序。
 
-    默认采用故障闭锁语义（空串或仅含不支持项均返回空串），仅在客户端初次发起
-    授权请求省略 scope 时由调用方显式传入 allow_default=True 才回退全量 scope。
+    默认采用故障闭锁语义（非字符串、空串或仅含不支持项均返回空串），仅在客户端
+    初次发起授权请求省略 scope 时由调用方显式传入 allow_default=True 才回退全量 scope。
     """
-    cleaned = (requested or "").strip()
+    if requested is None:
+        return _FULL_SCOPE_STR if allow_default else ""
+    if not isinstance(requested, str):
+        return ""
+    cleaned = requested.strip()
     if not cleaned:
         return _FULL_SCOPE_STR if allow_default else ""
     granted: list[str] = []
@@ -490,7 +529,7 @@ class McpOAuthServer:
             return
         try:
             data = json.loads(self._state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return
         if not isinstance(data, Mapping):
             return
@@ -503,6 +542,8 @@ class McpOAuthServer:
                 for cid, cmeta in raw_clients.items():
                     if isinstance(cid, str) and isinstance(cmeta, Mapping):
                         self._clients[cid] = dict(cmeta)
+                    else:
+                        migrated = True
             elif raw_clients is not None:
                 migrated = True
 
@@ -512,67 +553,111 @@ class McpOAuthServer:
                     migrated = True
                 raw_tokens = {}
 
+            # 预先收集所有规范键（64 位摘要与 revoked_<摘要>），
+            # 避免陈旧明文键或未撤销副本复活已撤销/已过期记录
+            canonical_hashes: set[str] = set()
+            revoked_canonical_hashes: set[str] = set()
+            canonical_items: list[tuple[Any, Any]] = []
+            legacy_items: list[tuple[Any, Any]] = []
             for tok_key, tmeta in raw_tokens.items():
-                if not isinstance(tok_key, str) or not isinstance(tmeta, Mapping):
-                    migrated = True
-                    continue
-                rec = dict(tmeta)
-                try:
-                    exp = int(rec.get("expires_at") or 0)
-                    rt_exp = int(rec.get("refresh_expires_at") or 0)
-                except (TypeError, ValueError):
-                    migrated = True
-                    continue
-                access_revoked = bool(rec.get("access_token_revoked")) or tok_key.startswith(
-                    "revoked_"
-                )
-                rt_hash = str(rec.get("refresh_token_hash") or "")
-                if not rt_hash and rt_exp > 0:
-                    rt_exp = 0
-                    rec["refresh_expires_at"] = 0
-                    migrated = True
-                access_usable = exp > now and not access_revoked
-                refresh_usable = rt_exp > now and bool(rt_hash)
-                if not access_usable and not refresh_usable:
-                    migrated = True
-                    continue
-                if access_revoked:
-                    stored_key = tok_key
-                elif _is_sha256_hex(tok_key):
-                    stored_key = tok_key
+                if isinstance(tok_key, str) and _is_sha256_hex(tok_key):
+                    canonical_hashes.add(tok_key)
+                    canonical_items.append((tok_key, tmeta))
+                elif isinstance(tok_key, str) and tok_key.startswith("revoked_"):
+                    suffix = tok_key[len("revoked_") :]
+                    if _is_sha256_hex(suffix):
+                        canonical_hashes.add(suffix)
+                        revoked_canonical_hashes.add(suffix)
+                    canonical_items.append((tok_key, tmeta))
                 else:
-                    # 兼容迁移历史明文 access_token 键为 SHA-256 摘要，并立即重写落盘文件
-                    stored_key = _sha256_hex(tok_key)
-                    migrated = True
-                raw_scope = str(rec.get("scope") or "").strip()
-                # 持久化记录绝不因 scope 为空或缺失而回退全量权限，防止二次冷启动提权
-                granted_scope = _normalize_granted_scope(raw_scope)
-                if not granted_scope:
-                    if not refresh_usable:
+                    legacy_items.append((tok_key, tmeta))
+
+            for is_legacy, items in ((False, canonical_items), (True, legacy_items)):
+                for tok_key, tmeta in items:
+                    if not isinstance(tok_key, str) or not isinstance(tmeta, Mapping):
                         migrated = True
                         continue
-                    if not rec.get("access_token_revoked"):
-                        rec["access_token_revoked"] = True
+                    if is_legacy:
+                        legacy_digest = _sha256_hex(tok_key)
+                        if legacy_digest in canonical_hashes:
+                            migrated = True
+                            continue
+                        canonical_hashes.add(legacy_digest)
+                    elif _is_sha256_hex(tok_key) and tok_key in revoked_canonical_hashes:
                         migrated = True
-                    if exp != 0:
-                        exp = 0
-                        rec["expires_at"] = 0
+                        continue
+                    rec = dict(tmeta)
+                    exp = _safe_timestamp_int(rec.get("expires_at"))
+                    rt_exp = _safe_timestamp_int(rec.get("refresh_expires_at"))
+                    if exp is None or rt_exp is None:
                         migrated = True
-                    access_revoked = True
-                    access_usable = False
-                if granted_scope != rec.get("scope"):
-                    rec["scope"] = granted_scope
-                    migrated = True
-                self._tokens[stored_key] = rec
-                if refresh_usable:
-                    self._refresh_index[rt_hash] = stored_key
-                if access_usable and granted_scope and _is_sha256_hex(stored_key):
-                    self._verifier.register_opaque_token_hash(
-                        stored_key,
-                        bot_id=str(rec.get("bot_id") or "openai-dots-mcp"),
-                        scope=granted_scope,
-                        ttl_s=max(1, exp - now),
+                        continue
+                    access_revoked = bool(rec.get("access_token_revoked")) or tok_key.startswith(
+                        "revoked_"
                     )
+                    raw_rt_hash = rec.get("refresh_token_hash")
+                    rt_hash = _valid_refresh_hash(raw_rt_hash)
+                    if not rt_hash and (raw_rt_hash not in (None, "") or rt_exp > 0):
+                        rec.pop("refresh_token_hash", None)
+                        rt_exp = 0
+                        rec["refresh_expires_at"] = 0
+                        migrated = True
+                    elif rt_hash and rt_hash in self._refresh_index:
+                        rec.pop("refresh_token_hash", None)
+                        rt_hash = ""
+                        rt_exp = 0
+                        rec["refresh_expires_at"] = 0
+                        migrated = True
+                    access_usable = exp > now and not access_revoked
+                    refresh_usable = rt_exp > now and bool(rt_hash)
+                    if not access_usable and not refresh_usable:
+                        migrated = True
+                        continue
+                    if access_revoked:
+                        if tok_key.startswith("revoked_") or _is_sha256_hex(tok_key):
+                            stored_key = tok_key
+                        else:
+                            # 历史明文已撤销键必须改写为摘要哨兵，严禁明文令牌残留磁盘
+                            stored_key = f"revoked_{_sha256_hex(tok_key)}"
+                            migrated = True
+                    elif _is_sha256_hex(tok_key):
+                        stored_key = tok_key
+                    else:
+                        # 兼容迁移历史明文 access_token 键为 SHA-256 摘要，并立即重写落盘文件
+                        stored_key = _sha256_hex(tok_key)
+                        migrated = True
+                    if stored_key in self._tokens:
+                        migrated = True
+                        continue
+                    # 持久化记录绝不因 scope 非字符串、为空或缺失而回退全量权限，
+                    # 防止二次冷启动提权与类型混淆
+                    granted_scope = _normalize_granted_scope(rec.get("scope"))
+                    if not granted_scope:
+                        if not refresh_usable:
+                            migrated = True
+                            continue
+                        if not rec.get("access_token_revoked"):
+                            rec["access_token_revoked"] = True
+                            migrated = True
+                        if exp != 0:
+                            exp = 0
+                            rec["expires_at"] = 0
+                            migrated = True
+                        access_revoked = True
+                        access_usable = False
+                    if granted_scope != rec.get("scope"):
+                        rec["scope"] = granted_scope
+                        migrated = True
+                    self._tokens[stored_key] = rec
+                    if refresh_usable:
+                        self._refresh_index[rt_hash] = stored_key
+                    if access_usable and granted_scope and _is_sha256_hex(stored_key):
+                        self._verifier.register_opaque_token_hash(
+                            stored_key,
+                            bot_id=str(rec.get("bot_id") or "openai-dots-mcp"),
+                            scope=granted_scope,
+                            ttl_s=max(1, exp - now),
+                        )
             if migrated:
                 self._persist_locked()
 
@@ -674,28 +759,46 @@ class McpOAuthServer:
                 max_hits=_AUTHORIZE_MAX_PER_IP,
             )
 
+    def _drop_token_locked(self, token_key: str) -> None:
+        old_meta = self._tokens.pop(token_key, None)
+        self._verifier.revoke_opaque_token_hash(token_key)
+        if isinstance(old_meta, Mapping):
+            old_rt = _valid_refresh_hash(old_meta.get("refresh_token_hash"))
+            if old_rt and self._refresh_index.get(old_rt) == token_key:
+                self._refresh_index.pop(old_rt, None)
+
     def _evict_inactive_client_locked(self, now: int) -> bool:
         """淘汰最早一个未持有活跃令牌或授权码的客户端，严禁驱逐已授权合法客户端。"""
         protected: set[str] = set()
         now_f = float(now)
         for tok_key, tmeta in self._tokens.items():
-            exp = int(tmeta.get("expires_at") or 0)
-            rt_exp = int(tmeta.get("refresh_expires_at") or 0)
+            if not isinstance(tmeta, Mapping):
+                continue
+            exp = _safe_timestamp_int(tmeta.get("expires_at"))
+            rt_exp = _safe_timestamp_int(tmeta.get("refresh_expires_at"))
             access_revoked = bool(tmeta.get("access_token_revoked")) or tok_key.startswith(
                 "revoked_"
             )
-            if "scope" in tmeta and not _normalize_granted_scope(str(tmeta.get("scope") or "")):
+            if "scope" in tmeta and not _normalize_granted_scope(tmeta.get("scope")):
                 continue
-            access_active = exp > now and not access_revoked
-            refresh_active = rt_exp > now
+            access_active = exp is not None and exp > now and not access_revoked
+            refresh_active = (
+                rt_exp is not None
+                and rt_exp > now
+                and bool(_valid_refresh_hash(tmeta.get("refresh_token_hash")))
+            )
             if access_active or refresh_active:
                 cid = str(tmeta.get("client_id") or "")
                 if cid:
                     protected.add(cid)
         for cmeta in self._auth_codes.values():
-            if float(cmeta.get("expires_at") or 0) >= now_f and (
-                "scope" not in cmeta
-                or bool(_normalize_granted_scope(str(cmeta.get("scope") or "")))
+            if not isinstance(cmeta, Mapping):
+                continue
+            c_exp = _safe_timestamp_float(cmeta.get("expires_at"))
+            if (
+                c_exp is not None
+                and c_exp >= now_f
+                and ("scope" not in cmeta or bool(_normalize_granted_scope(cmeta.get("scope"))))
             ):
                 cid = str(cmeta.get("client_id") or "")
                 if cid:
@@ -955,30 +1058,43 @@ class McpOAuthServer:
         access_hash = _sha256_hex(access_token)
         rt_hash = _sha256_hex(refresh_token)
 
-        # 优先清理完全过期或已撤销且刷新令牌到期的记录，避免误驱逐仍活跃的令牌
-        expired_keys = [
-            k
-            for k, meta in self._tokens.items()
-            if (
-                int(meta.get("expires_at") or 0) <= now
-                or bool(meta.get("access_token_revoked"))
-                or k.startswith("revoked_")
+        # 优先清理完全过期、或已撤销且无有效未过期刷新令牌的记录，避免误驱逐仍活跃的令牌
+        expired_keys: list[str] = []
+        for k, meta in self._tokens.items():
+            if not isinstance(meta, Mapping):
+                expired_keys.append(k)
+                continue
+            exp = _safe_timestamp_int(meta.get("expires_at"))
+            rt_exp = _safe_timestamp_int(meta.get("refresh_expires_at"))
+            access_revoked = bool(meta.get("access_token_revoked")) or k.startswith("revoked_")
+            access_live = exp is not None and exp > now and not access_revoked
+            refresh_live = (
+                rt_exp is not None
+                and rt_exp > now
+                and bool(_valid_refresh_hash(meta.get("refresh_token_hash")))
             )
-            and int(meta.get("refresh_expires_at") or 0) <= now
-        ]
+            if not access_live and not refresh_live:
+                expired_keys.append(k)
         for k in expired_keys:
-            old_meta = self._tokens.pop(k, None) or {}
-            self._verifier.revoke_opaque_token_hash(k)
-            old_rt = str(old_meta.get("refresh_token_hash") or "")
-            if old_rt:
-                self._refresh_index.pop(old_rt, None)
+            self._drop_token_locked(k)
+
+        # 容量仍满时优先清理携带空/无效 scope 的僵尸记录，防止挤掉合法活跃令牌
+        if len(self._tokens) >= _MAX_ISSUED_TOKENS:
+            zombie_keys = [
+                k
+                for k, meta in self._tokens.items()
+                if isinstance(meta, Mapping)
+                and "scope" in meta
+                and not _normalize_granted_scope(meta.get("scope"))
+            ]
+            for k in zombie_keys:
+                self._drop_token_locked(k)
+                if len(self._tokens) < _MAX_ISSUED_TOKENS:
+                    break
 
         while len(self._tokens) >= _MAX_ISSUED_TOKENS:
-            old_key, old_meta = self._tokens.popitem(last=False)
-            self._verifier.revoke_opaque_token_hash(old_key)
-            old_rt = str(old_meta.get("refresh_token_hash") or "")
-            if old_rt:
-                self._refresh_index.pop(old_rt, None)
+            old_key = next(iter(self._tokens))
+            self._drop_token_locked(old_key)
 
         rec = {
             "client_id": client_id,
@@ -1064,7 +1180,7 @@ class McpOAuthServer:
                     "error_description": t("oauth.error.pkce_verify_failed", lang=lang),
                 }
 
-            granted_scope = _normalize_granted_scope(str(code_rec.get("scope") or ""))
+            granted_scope = _normalize_granted_scope(code_rec.get("scope"))
             if not granted_scope:
                 return 400, {
                     "error": "invalid_scope",
@@ -1112,10 +1228,14 @@ class McpOAuthServer:
                     }
                 old_rec = self._tokens.get(old_access_key)
                 now_ts = int(time.time())
-                if old_rec is None or int(old_rec.get("refresh_expires_at") or 0) <= now_ts:
+                rt_exp = (
+                    _safe_timestamp_int(old_rec.get("refresh_expires_at"))
+                    if isinstance(old_rec, Mapping)
+                    else None
+                )
+                if old_rec is None or rt_exp is None or rt_exp <= now_ts:
                     self._refresh_index.pop(rt_hash, None)
-                    self._tokens.pop(old_access_key, None)
-                    self._verifier.revoke_opaque_token_hash(old_access_key)
+                    self._drop_token_locked(old_access_key)
                     self._persist_locked()
                     return 400, {
                         "error": "invalid_grant",
@@ -1127,15 +1247,14 @@ class McpOAuthServer:
                         "error": "invalid_grant",
                         "error_description": t("oauth.error.client_id_mismatch", lang=lang),
                     }
-                granted_scope = _normalize_granted_scope(str(old_rec.get("scope") or ""))
+                granted_scope = _normalize_granted_scope(old_rec.get("scope"))
                 if not granted_scope:
                     return 400, {
                         "error": "invalid_scope",
                         "error_description": "Refresh token has no valid supported scope",
                     }
                 self._refresh_index.pop(rt_hash, None)
-                self._tokens.pop(old_access_key, None)
-                self._verifier.revoke_opaque_token_hash(old_access_key)
+                self._drop_token_locked(old_access_key)
                 tok_resp = self._mint_token_pair_locked(
                     client_id=client_id,
                     bot_id=str(old_rec.get("bot_id") or "openai-dots-mcp"),
@@ -1318,7 +1437,8 @@ def mount_mcp_oauth_to_fastapi(
         client_id = (qp.get("client_id") or "").strip()
         redirect_uri = (qp.get("redirect_uri") or "").strip()
         state = qp.get("state") or ""
-        scope = (qp.get("scope") or "").strip()
+        scope_omitted = "scope" not in qp
+        raw_scope_param = qp.get("scope")
         code_challenge = (qp.get("code_challenge") or "").strip()
         code_challenge_method = (qp.get("code_challenge_method") or "").strip()
 
@@ -1347,7 +1467,7 @@ def mount_mcp_oauth_to_fastapi(
             )
             return RedirectResponse(url=err_url, status_code=302)
 
-        granted_scope = _normalize_granted_scope(scope, allow_default=True)
+        granted_scope = _normalize_granted_scope(raw_scope_param, allow_default=scope_omitted)
         if not granted_scope:
             err_url = _append_query_params(
                 redirect_uri,
@@ -1402,7 +1522,6 @@ def mount_mcp_oauth_to_fastapi(
         client_id = form.get("client_id", "").strip()
         redirect_uri = form.get("redirect_uri", "").strip()
         state = form.get("state", "")
-        scope = form.get("scope", "").strip()
         code_challenge = form.get("code_challenge", "").strip()
         code_challenge_method = form.get("code_challenge_method", "").strip()
         csrf_token = form.get("csrf_token", "").strip()
@@ -1438,11 +1557,24 @@ def mount_mcp_oauth_to_fastapi(
                 status_code=302,
             )
 
+        if code_challenge_method != "S256" or len(code_challenge) < 32:
+            return RedirectResponse(
+                url=_append_query_params(
+                    redirect_uri,
+                    {
+                        "error": "invalid_request",
+                        "error_description": "PKCE S256 required",
+                        "state": state,
+                    },
+                ),
+                status_code=302,
+            )
+
         bot_options, default_bot = oauth.list_bot_options(lang=lang)
         if not _SAFE_BOT_ID_RE.match(bot_id):
             bot_id = default_bot
 
-        granted_scope = _normalize_granted_scope(scope, allow_default=True)
+        granted_scope = _normalize_granted_scope(form.get("scope"))
         if not granted_scope:
             return RedirectResponse(
                 url=_append_query_params(redirect_uri, {"error": "invalid_scope", "state": state}),

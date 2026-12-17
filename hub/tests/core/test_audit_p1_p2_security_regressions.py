@@ -1329,6 +1329,14 @@ async def test_v043_task_error_offline_detection_not_triggered_by_non_offline_ed
                 AdapterErrorCode.UPSTREAM_UNAVAILABLE,
                 "status=not_edge_offline",
             ),
+            (
+                AdapterErrorCode.UPSTREAM_UNAVAILABLE,
+                "status=non-edge_offline",
+            ),
+            (
+                AdapterErrorCode.UPSTREAM_UNAVAILABLE,
+                "edge_offline-ignored",
+            ),
         ]
         for idx, (code, msg) in enumerate(non_offline_cases):
             spoken.clear()
@@ -1346,10 +1354,12 @@ async def test_v043_task_error_offline_detection_not_triggered_by_non_offline_ed
             assert core.router.get_active_bot("dev-edge-msg") == "bot-edge"
             assert spoken == ["远端助手 执行失败，请稍后重试。"]
 
-        # 确认明确离线信号（BRIDGE_DISCONNECTED 与 UPSTREAM_UNAVAILABLE 显式离线标记）仍正常回滚
+        # 确认明确离线信号（BRIDGE_DISCONNECTED、edge_offline 错误码及显式离线标记）仍正常回滚
         offline_cases = [
             (AdapterErrorCode.BRIDGE_DISCONNECTED, "远端 macOS 边缘代理连接已断开"),
             (AdapterErrorCode.UPSTREAM_UNAVAILABLE, "edge_offline"),
+            (AdapterErrorCode.UPSTREAM_UNAVAILABLE, "边缘代理edge_offline"),
+            (AdapterErrorCode.UPSTREAM_UNAVAILABLE, "edge_offline提示"),
             (AdapterErrorCode.UPSTREAM_UNAVAILABLE, "远端 macOS 边缘代理尚未连接"),
         ]
         for idx, (code, msg) in enumerate(offline_cases):
@@ -1369,3 +1379,440 @@ async def test_v043_task_error_offline_detection_not_triggered_by_non_offline_ed
             assert spoken == ["远端助手 当前离线，未能完成请求。"]
     finally:
         await core.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_v044_oauth_type_confusion_duplicates_infinity_zombie_and_authorize_hardening(
+    tmp_path: Path,
+) -> None:
+    """验证 OAuth 持久化类型混淆、重复明文/摘要冲突、非法浮点时间戳、僵尸占坑与授权端点加固。"""
+    from types import SimpleNamespace
+
+    from botbod_hub.mcp_server.auth import JwtTokenVerifier
+    from botbod_hub.mcp_server.oauth_server import McpOAuthServer, _pkce_s256_challenge
+
+    now = int(time.time())
+    rt_stub = SimpleNamespace(core=SimpleNamespace(ledger=None, router=None), console_handle=None)
+
+    # 1. 非字符串 scope（列表/字典）不得通过 str() 注入合法权限；Infinity/NaN/bool 不得崩溃；
+    #    clients 单独含坏条目也应触发落盘清理
+    p_bad = tmp_path / "bad_state.json"
+    tok_list = "bbdt_list_scope_0123456789"
+    h_list = hashlib.sha256(tok_list.encode()).hexdigest()
+    h_dict = "a" * 64
+    h_inf = "b" * 64
+    h_ws_rt = "c" * 64
+    h_list_rt = "d" * 64
+    p_bad.write_text(
+        json.dumps(
+            {
+                "clients": {
+                    "c_ok": {"client_id": "c_ok", "redirect_uris": ["https://a.example/cb"]},
+                    "c_bad": "not_a_mapping",
+                    "c_ws": {"client_id": "c_ws", "redirect_uris": ["https://a.example/cb"]},
+                },
+                "tokens": {
+                    h_list: {
+                        "client_id": "c_ok",
+                        "bot_id": "b1",
+                        "scope": ["x", " physical:approve ", "y"],
+                        "expires_at": now + 3600,
+                        "refresh_expires_at": 0,
+                    },
+                    h_dict: {
+                        "client_id": "c_ok",
+                        "bot_id": "b1",
+                        "scope": {"k": " physical:camera "},
+                        "expires_at": now + 3600,
+                        "refresh_expires_at": 0,
+                    },
+                    h_ws_rt: {
+                        "client_id": "c_ws",
+                        "bot_id": "b1",
+                        "scope": "physical:read",
+                        "expires_at": 0,
+                        "access_token_revoked": True,
+                        "refresh_expires_at": now + 3600,
+                        "refresh_token_hash": "   ",
+                    },
+                    h_list_rt: {
+                        "client_id": "c_ws",
+                        "bot_id": "b1",
+                        "scope": "physical:read",
+                        "expires_at": 0,
+                        "access_token_revoked": True,
+                        "refresh_expires_at": now + 3600,
+                        "refresh_token_hash": ["not_hex"],
+                    },
+                    "7" * 64: {
+                        "client_id": "c_ws",
+                        "bot_id": "b1",
+                        "scope": "physical:read",
+                        "expires_at": True,
+                        "refresh_expires_at": False,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    # 注入 JSON Infinity/NaN 时间戳（Python json.loads 默认接受）
+    raw_bad = json.loads(p_bad.read_text(encoding="utf-8"))
+    raw_bad_str = json.dumps(raw_bad).replace(
+        '"tokens": {',
+        f'"tokens": {{"{h_inf}": {{"client_id": "c_ok", "scope": "physical:read", '
+        '"expires_at": Infinity, "refresh_expires_at": 0}, '
+        f'"{"6" * 64}": {{"client_id": "c_ok", "scope": "physical:read", '
+        '"expires_at": 0, "refresh_expires_at": NaN, '
+        f'"refresh_token_hash": "{"5" * 64}"}}, ',
+        1,
+    )
+    p_bad.write_text(raw_bad_str, encoding="utf-8")
+    v_bad = JwtTokenVerifier()
+    s_bad = McpOAuthServer(runtime=rt_stub, token_verifier=v_bad, state_path=p_bad)
+    assert len(v_bad._opaque_tokens) == 0
+    assert s_bad._tokens == {}
+    assert s_bad._refresh_index == {}
+    assert "c_bad" not in json.loads(p_bad.read_text(encoding="utf-8"))["clients"]
+
+    # 仅 clients 含坏条目时也触发写盘清理
+    p_cli = tmp_path / "cli_only.json"
+    p_cli.write_text(json.dumps({"clients": {"bad": 123}, "tokens": {}}), encoding="utf-8")
+    McpOAuthServer(runtime=rt_stub, token_verifier=JwtTokenVerifier(), state_path=p_cli)
+    assert json.loads(p_cli.read_text(encoding="utf-8"))["clients"] == {}
+
+    # 2. 明文已撤销键改写为 revoked_<sha256> 绝不残留明文；
+    #    重复明文与摘要/已撤销哨兵冲突绝不复活或提权
+    plain_revoked = "bbdt_oauth_plain_revoked_secret_012345"
+    dup_a = "bbdt_oauth_dup_a_0123456789"
+    dup_ah = hashlib.sha256(dup_a.encode()).hexdigest()
+    dup_b = "bbdt_oauth_dup_b_0123456789"
+    dup_bh = hashlib.sha256(dup_b.encode()).hexdigest()
+    dup_c = "bbdt_oauth_dup_c_0123456789"
+    dup_ch = hashlib.sha256(dup_c.encode()).hexdigest()
+    rt_keep = "e" * 64
+    rt_a_new = hashlib.sha256(b"rt_a_new").hexdigest()
+    rt_a_old = hashlib.sha256(b"rt_a_old").hexdigest()
+    rt_b_new = hashlib.sha256(b"rt_b_new").hexdigest()
+    rt_b_old = hashlib.sha256(b"rt_b_old").hexdigest()
+    p_dup = tmp_path / "dup.json"
+    p_dup.write_text(
+        json.dumps(
+            {
+                "clients": {"c": {"client_id": "c", "redirect_uris": ["https://a.example/cb"]}},
+                "tokens": {
+                    plain_revoked: {
+                        "client_id": "c",
+                        "bot_id": "b1",
+                        "scope": "physical:read",
+                        "expires_at": 0,
+                        "access_token_revoked": True,
+                        "refresh_expires_at": now + 3600,
+                        "refresh_token_hash": rt_keep,
+                    },
+                    # 2a: 摘要(已撤销)在前，明文(未撤销+高权)在后
+                    dup_ah: {
+                        "client_id": "c",
+                        "bot_id": "b1",
+                        "scope": "physical:read",
+                        "expires_at": 0,
+                        "access_token_revoked": True,
+                        "refresh_expires_at": now + 3600,
+                        "refresh_token_hash": rt_a_new,
+                    },
+                    dup_a: {
+                        "client_id": "c",
+                        "bot_id": "b1",
+                        "scope": "botbod:physical physical:approve",
+                        "expires_at": now + 3600,
+                        "refresh_expires_at": now + 7200,
+                        "refresh_token_hash": rt_a_old,
+                    },
+                    # 2b: 明文(未撤销)在前，摘要(已撤销)在后
+                    dup_b: {
+                        "client_id": "c",
+                        "bot_id": "b1",
+                        "scope": "physical:read",
+                        "expires_at": now + 3600,
+                        "refresh_expires_at": now + 7200,
+                        "refresh_token_hash": rt_b_old,
+                    },
+                    dup_bh: {
+                        "client_id": "c",
+                        "bot_id": "b1",
+                        "scope": "physical:read",
+                        "expires_at": 0,
+                        "access_token_revoked": True,
+                        "refresh_expires_at": now + 3600,
+                        "refresh_token_hash": rt_b_new,
+                    },
+                    # 2c: revoked_<摘要> 与未撤销 <摘要> 及过期明文并存
+                    dup_ch: {
+                        "client_id": "c",
+                        "bot_id": "b1",
+                        "scope": "physical:read",
+                        "expires_at": now + 3600,
+                        "refresh_expires_at": 0,
+                    },
+                    f"revoked_{dup_ch}": {
+                        "client_id": "c",
+                        "bot_id": "b1",
+                        "scope": "physical:read",
+                        "expires_at": 0,
+                        "access_token_revoked": True,
+                        "refresh_expires_at": 0,
+                    },
+                    dup_c: {
+                        "client_id": "c",
+                        "bot_id": "b1",
+                        "scope": "botbod:physical",
+                        "expires_at": now + 3600,
+                        "refresh_expires_at": 0,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    v_dup = JwtTokenVerifier()
+    s_dup = McpOAuthServer(runtime=rt_stub, token_verifier=v_dup, state_path=p_dup)
+    disk_dup = p_dup.read_text(encoding="utf-8")
+    assert plain_revoked not in disk_dup
+    assert f"revoked_{hashlib.sha256(plain_revoked.encode()).hexdigest()}" in s_dup._tokens
+    assert dup_a not in disk_dup and dup_b not in disk_dup and dup_c not in disk_dup
+    assert len(v_dup._opaque_tokens) == 0
+    assert s_dup._refresh_index.get(rt_a_new) == dup_ah
+    assert rt_a_old not in s_dup._refresh_index
+    assert s_dup._refresh_index.get(rt_b_new) == dup_bh
+    assert rt_b_old not in s_dup._refresh_index
+    assert dup_ch not in s_dup._tokens
+
+    # 3. 签发/换证/刷新均拒绝非字符串 scope，且 s_dup 二次冷启动仍 0 注册
+    v_dup2 = JwtTokenVerifier()
+    McpOAuthServer(runtime=rt_stub, token_verifier=v_dup2, state_path=p_dup)
+    assert len(v_dup2._opaque_tokens) == 0
+
+    s_dup._clients["c"]["token_endpoint_auth_method"] = "none"
+    ver = "v" * 48
+    ch = _pkce_s256_challenge(ver)
+    with pytest.raises(ValueError):
+        s_dup.create_authorization_code(
+            client_id="c",
+            redirect_uri="https://a.example/cb",
+            code_challenge=ch,
+            bot_id="b1",
+            scope=["x", " physical:approve "],  # type: ignore[arg-type]
+        )
+    with s_dup._lock, pytest.raises(ValueError):
+        s_dup._mint_token_pair_locked(
+            client_id="c",
+            bot_id="b1",
+            scope={"k": " physical:camera "},  # type: ignore[arg-type]
+        )
+    s_dup._auth_codes["code_non_str"] = {
+        "client_id": "c",
+        "redirect_uri": "https://a.example/cb",
+        "code_challenge": ch,
+        "bot_id": "b1",
+        "scope": ["x", " physical:approve "],
+        "expires_at": time.time() + 180,
+    }
+    st_c, bd_c = s_dup.exchange_token(
+        grant_type="authorization_code",
+        client_id="c",
+        client_secret="",
+        code="code_non_str",
+        redirect_uri="https://a.example/cb",
+        code_verifier=ver,
+    )
+    assert st_c == 400 and bd_c["error"] == "invalid_scope"
+
+    rt_non_str = "bbrt_non_str_scope_0123456789"
+    rt_non_str_h = hashlib.sha256(rt_non_str.encode()).hexdigest()
+    s_dup._tokens["f" * 64] = {
+        "client_id": "c",
+        "bot_id": "b1",
+        "scope": {"k": " physical:approve "},
+        "expires_at": 0,
+        "access_token_revoked": True,
+        "refresh_expires_at": now + 3600,
+        "refresh_token_hash": rt_non_str_h,
+    }
+    s_dup._refresh_index[rt_non_str_h] = "f" * 64
+    st_r, bd_r = s_dup.exchange_token(
+        grant_type="refresh_token",
+        client_id="c",
+        client_secret="",
+        refresh_token=rt_non_str,
+    )
+    assert st_r == 400 and bd_r["error"] == "invalid_scope"
+
+    # 4. _evict_inactive_client_locked 面对孤立 refresh_expires_at 与 Infinity 不崩溃且正确淘汰；
+    #    _mint_token_pair_locked 满载时优先清理空 scope 僵尸记录，不挤掉合法活跃令牌
+    s_cap = McpOAuthServer(
+        runtime=rt_stub, token_verifier=JwtTokenVerifier(), state_path=tmp_path / "cap.json"
+    )
+    s_cap._clients["c_orphan"] = {"client_id": "c_orphan"}
+    s_cap._tokens["1" * 64] = {
+        "client_id": "c_orphan",
+        "scope": "physical:read",
+        "expires_at": float("inf"),
+        "refresh_expires_at": now + 3600,
+    }
+    with s_cap._lock:
+        assert s_cap._evict_inactive_client_locked(now) is True
+        assert "c_orphan" not in s_cap._clients
+        s_cap._tokens.clear()
+        legit_h = "9" * 64
+        s_cap._tokens[legit_h] = {
+            "client_id": "c_legit",
+            "bot_id": "b1",
+            "scope": "physical:read",
+            "expires_at": now + 3600,
+            "refresh_expires_at": now + 7200,
+            "refresh_token_hash": "8" * 64,
+        }
+        for i in range(oauth_mod._MAX_ISSUED_TOKENS - 1):
+            zh = f"{i:064x}"
+            zrt = hashlib.sha256(f"z{i}".encode()).hexdigest()
+            s_cap._tokens[zh] = {
+                "client_id": "c_z",
+                "bot_id": "b1",
+                "scope": "",
+                "expires_at": 0,
+                "access_token_revoked": True,
+                "refresh_expires_at": now + 7200,
+                "refresh_token_hash": zrt,
+            }
+            s_cap._refresh_index[zrt] = zh
+        s_cap._mint_token_pair_locked(client_id="c_new", bot_id="b1", scope="physical:read")
+        assert legit_h in s_cap._tokens
+        assert len(s_cap._tokens) == oauth_mod._MAX_ISSUED_TOKENS
+
+    # 5. GET 显式空/空白 scope、POST 空/省略 scope 与非 S256/过短 PKCE 必须拒绝
+    app = _build_oauth_app(tmp_path / "app")
+    with TestClient(app) as client:
+        client.post(
+            "/api/console/bootstrap/init",
+            json={
+                "hub_name": "SecHubV044",
+                "admin_password": "secret-admin-pass-123",
+                "network_mode": "lan",
+                "public_base_url": "",
+            },
+        )
+        cid = client.post(
+            "/oauth/register",
+            json={"client_name": "c", "redirect_uris": ["https://chatgpt.com/cb"]},
+        ).json()["client_id"]
+        # GET 显式空串/空白拒绝，省略 scope 仍允许展示默认权限页
+        for bad_q in ("", "   "):
+            g_bad = client.get(
+                "/oauth/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": cid,
+                    "redirect_uri": "https://chatgpt.com/cb",
+                    "state": "s",
+                    "scope": bad_q,
+                    "code_challenge": ch,
+                    "code_challenge_method": "S256",
+                },
+                follow_redirects=False,
+            )
+            assert g_bad.status_code == 302
+            assert "error=invalid_scope" in g_bad.headers["location"]
+        g_ok = client.get(
+            "/oauth/authorize",
+            params={
+                "response_type": "code",
+                "client_id": cid,
+                "redirect_uri": "https://chatgpt.com/cb",
+                "state": "s",
+                "code_challenge": ch,
+                "code_challenge_method": "S256",
+            },
+        )
+        assert g_ok.status_code == 200
+        csrf1 = re.search(r'name="csrf_token"\s+value="([^"]+)"', g_ok.text).group(1)  # type: ignore[union-attr]
+        # POST 空/省略 scope 拒绝（绝不静默放大为 7 项全权）
+        p_empty = client.post(
+            "/oauth/authorize",
+            data={
+                "client_id": cid,
+                "redirect_uri": "https://chatgpt.com/cb",
+                "state": "s",
+                "scope": "",
+                "code_challenge": ch,
+                "code_challenge_method": "S256",
+                "csrf_token": csrf1,
+                "decision": "approve",
+                "bot_id": "openai-dots-mcp",
+                "admin_password": "secret-admin-pass-123",
+            },
+            follow_redirects=False,
+        )
+        assert p_empty.status_code == 302
+        assert "error=invalid_scope" in p_empty.headers["location"]
+        g_omit = client.get(
+            "/oauth/authorize",
+            params={
+                "response_type": "code",
+                "client_id": cid,
+                "redirect_uri": "https://chatgpt.com/cb",
+                "state": "s",
+                "scope": "physical:read",
+                "code_challenge": ch,
+                "code_challenge_method": "S256",
+            },
+        )
+        csrf_omit = re.search(r'name="csrf_token"\s+value="([^"]+)"', g_omit.text).group(1)  # type: ignore[union-attr]
+        p_omit = client.post(
+            "/oauth/authorize",
+            data={
+                "client_id": cid,
+                "redirect_uri": "https://chatgpt.com/cb",
+                "state": "s",
+                "code_challenge": ch,
+                "code_challenge_method": "S256",
+                "csrf_token": csrf_omit,
+                "decision": "approve",
+                "bot_id": "openai-dots-mcp",
+                "admin_password": "secret-admin-pass-123",
+            },
+            follow_redirects=False,
+        )
+        assert p_omit.status_code == 302
+        assert "error=invalid_scope" in p_omit.headers["location"]
+        # POST 非 S256 / 过短 code_challenge 拒绝
+        g_ok2 = client.get(
+            "/oauth/authorize",
+            params={
+                "response_type": "code",
+                "client_id": cid,
+                "redirect_uri": "https://chatgpt.com/cb",
+                "state": "s",
+                "scope": "physical:read",
+                "code_challenge": ch,
+                "code_challenge_method": "S256",
+            },
+        )
+        csrf2 = re.search(r'name="csrf_token"\s+value="([^"]+)"', g_ok2.text).group(1)  # type: ignore[union-attr]
+        p_pkce = client.post(
+            "/oauth/authorize",
+            data={
+                "client_id": cid,
+                "redirect_uri": "https://chatgpt.com/cb",
+                "state": "s",
+                "scope": "physical:read",
+                "code_challenge": "short",
+                "code_challenge_method": "plain",
+                "csrf_token": csrf2,
+                "decision": "approve",
+                "bot_id": "openai-dots-mcp",
+                "admin_password": "secret-admin-pass-123",
+            },
+            follow_redirects=False,
+        )
+        assert p_pkce.status_code == 302
+        assert "error=invalid_request" in p_pkce.headers["location"]
