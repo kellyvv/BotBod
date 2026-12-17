@@ -5,6 +5,36 @@ All notable changes to **BotBod** are documented in this file.
 
 ---
 
+## [v0.4.4] — 2026-12-17
+
+### English Summary
+
+Follow-up security hardening patch closing edge cases discovered during independent review of `v0.4.3` (zero firmware/avatar binary changes; preserves `v0.4.1`/`v0.4.2`/`v0.4.3` tags and carries forward the exact 20 verified release assets unchanged).
+
+- **Harden OAuth state loading, eviction, and authorization endpoints (`hub/src/botbod_hub/mcp_server/oauth_server.py`)**:
+  - **Reject non-string `scope` values**: `_normalize_granted_scope` now rejects any non-`str` input (such as lists or dicts) instead of coercing via `str()`, preventing whitespace splitting of serialized containers from injecting supported scopes during persistence load, authorization-code creation/exchange, token minting, refresh, or eviction.
+  - **Prevent duplicate plaintext/hash revival & plaintext residue**: `_load_persisted_state` loads canonical keys (`64-hex` SHA-256 and `revoked_*`) first, discards legacy plaintext keys whose digest matches any canonical or revoked key (even if expired), enforces `revoked_<sha256>` precedence over an unrevoked `<sha256>` twin, rewrites legacy plaintext revoked keys to `revoked_<sha256>` on disk, and deduplicates conflicting `refresh_token_hash` entries.
+  - **Crash-safe timestamp & strict refresh-hash validation**: Added `_safe_timestamp_int` / `_safe_timestamp_float` (rejecting `bool`, `NaN`, and `Infinity`/`OverflowError`) and `_valid_refresh_hash` (strict 64-char lowercase hex) across persistence loading, `_evict_inactive_client_locked`, `_mint_token_pair_locked`, and `refresh_token` exchange; also catches `UnicodeDecodeError` and persists cleanup when only `clients` contains malformed entries.
+  - **Prevent zombie empty-scope tokens from evicting active tokens**: At `_MAX_ISSUED_TOKENS` capacity, `_mint_token_pair_locked` evicts expired/revoked records without valid refresh hashes first, then invalid/empty-scope zombie records before touching live tokens.
+  - **Enforce `POST /oauth/authorize` scope & PKCE `S256` symmetry**: Default full-scope fallback is now restricted strictly to `GET /oauth/authorize` when `scope` is omitted (`"scope" not in query_params`); explicit empty/whitespace `GET` `scope`, empty/omitted `POST` `scope`, and `POST` requests with `code_challenge_method != "S256"` or `len(code_challenge) < 32` are rejected with standard redirects.
+- **Refine `edge_offline` token boundary matching (`hub/src/botbod_hub/core/hub_core.py`)**: Replaced Unicode `\bedge_offline\b` with ASCII-aware boundary regex `(?<![A-Za-z0-9_-])edge_offline(?![A-Za-z0-9_-])` so hyphenated negative tokens (`non-edge_offline`, `edge_offline-ignored`) are not misclassified as offline while CJK-adjacent tokens (`边缘代理edge_offline`, `edge_offline提示`) and direct `edge_offline` error codes still trigger rollback.
+- **Regression tests & release script**: Added comprehensive regression tests covering all above cases in `hub/tests/core/test_audit_p1_p2_security_regressions.py` and updated the default release tag in `scripts/fetch_release_assets.sh` to `v0.4.4`.
+
+### 中文更新说明
+
+针对 `v0.4.3` 独立复核中发现的边界缺陷发布的补充安全加固补丁（固件与角色形象二进制资产零改动，保留 `v0.4.1`/`v0.4.2`/`v0.4.3` 标签并原样沿用全部 20 个已校验发布资产）：
+
+- **加固 OAuth 持久化加载、淘汰策略与授权端点（`hub/src/botbod_hub/mcp_server/oauth_server.py`）**：
+  - **拒绝非字符串 `scope` 类型混淆**：`_normalize_granted_scope` 严格拒绝非字符串输入（如列表、字典），不再通过 `str()` 强转后按空白拆分，杜绝序列化容器片段在冷启动加载、授权码签发/换证、发证、刷新或淘汰时注入合法权限。
+  - **杜绝重复明文/摘要键复活与明文残留**：`_load_persisted_state` 优先加载规范键（64 位小写摘要与 `revoked_*`），丢弃与任何规范/已撤销键摘要碰撞的陈旧明文键（即便规范键已过期），确保 `revoked_<摘要>` 优先于同摘要未撤销副本，将历史明文已撤销键改写为 `revoked_<摘要>` 落盘消除明文残留，并对重复 `refresh_token_hash` 去重。
+  - **时间戳防崩溃与刷新令牌摘要强校验**：在加载、`_evict_inactive_client_locked`、`_mint_token_pair_locked` 与刷新分支统一引入 `_safe_timestamp_int` / `_safe_timestamp_float`（拒绝布尔值、`NaN` 与 `Infinity` 避免 `OverflowError` 崩溃）及 `_valid_refresh_hash`（仅接受 64 位小写十六进制）；补充捕获 `UnicodeDecodeError`，并在仅 `clients` 含非法条目时也触发落盘清理。
+  - **防止空权限僵尸令牌挤掉活跃令牌**：`_mint_token_pair_locked` 在达到 `_MAX_ISSUED_TOKENS` 上限时，先清理已过期/无有效刷新摘要的撤销记录，再清理空/无效 `scope` 僵尸记录，避免误驱逐合法活跃令牌。
+  - **收紧 `/oauth/authorize` 权限回退与 PKCE 校验**：默认全量权限回退严格限定为 `GET /oauth/authorize` 省略 `scope` 参数时；`GET` 显式空串/纯空白 `scope`、`POST` 空串/省略 `scope`，以及 `POST` 携带非 `S256` 或长度不足 32 的 `code_challenge` 均按标准重定向拒绝。
+- **修正 `edge_offline` 词边界正则（`hub/src/botbod_hub/core/hub_core.py`）**：将 Unicode `\bedge_offline\b` 替换为 `(?<![A-Za-z0-9_-])edge_offline(?![A-Za-z0-9_-])`，避免 `non-edge_offline`、`edge_offline-ignored` 被误判为离线，同时确保紧贴中文的 `边缘代理edge_offline`、`edge_offline提示` 及 `edge_offline` 错误码正常识别回滚。
+- **回归测试与发布脚本**：在 `hub/tests/core/test_audit_p1_p2_security_regressions.py` 补充上述全量边界回归测试，并将 `scripts/fetch_release_assets.sh` 默认标签更新为 `v0.4.4`。
+
+---
+
 ## [v0.4.3] — 2026-12-17
 
 ### English Summary

@@ -163,6 +163,10 @@ _UUID4_STRICT_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
 )
 _CTRL_TEXT_RE = re.compile(r"[\x00-\x1f\x7f]")
+_EDGE_OFFLINE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])edge_offline(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
 _MAX_HOSTED_CLOCKS_PER_NODE = 8
 
 
@@ -2503,10 +2507,10 @@ class HubCore:
                     self._turn_stream_tts_emitted.pop(reply_key, None)
                 err_msg = str(hub_ev.payload.get("message") or "adapter_task_error")
                 err_code = str(hub_ev.payload.get("code") or "").strip().lower()
-                is_edge_offline = err_code == "bridge_disconnected" or (
+                is_edge_offline = err_code in {"bridge_disconnected", "edge_offline"} or (
                     err_code in {"", "upstream_unavailable"}
                     and (
-                        bool(re.search(r"\bedge_offline\b", err_msg, re.IGNORECASE))
+                        bool(_EDGE_OFFLINE_TOKEN_RE.search(err_msg))
                         or "边缘代理尚未连接" in err_msg
                         or "边缘代理连接已断开" in err_msg
                     )
