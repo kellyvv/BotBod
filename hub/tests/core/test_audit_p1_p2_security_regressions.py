@@ -1015,3 +1015,357 @@ async def test_p2_1_cold_start_dedup_before_quota_truncation(tmp_path: Path) -> 
         assert list(mgr._subscriptions.keys()) == ["sub_3"]
     finally:
         await core.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_v043_oauth_double_cold_start_no_scope_escalation_and_eviction(
+    tmp_path: Path,
+) -> None:
+    """验证 OAuth 持久化空/无效 scope 二次冷启动不提权、发证入口故障闭锁及失效令牌淘汰。"""
+    import hashlib
+    import json
+    import time
+    from types import SimpleNamespace
+
+    from botbod_hub.mcp_server.auth import JwtTokenVerifier
+    from botbod_hub.mcp_server.oauth_server import McpOAuthServer, _pkce_s256_challenge
+
+    now = int(time.time())
+    rt_stub = SimpleNamespace(core=SimpleNamespace(ledger=None, router=None), console_handle=None)
+
+    tok_unknown_only = "bbdt_unknown_only_no_rt_0123456789"
+    tok_unknown_hash = hashlib.sha256(tok_unknown_only.encode("utf-8")).hexdigest()
+    tok_unknown_with_rt = "bbdt_unknown_with_rt_0123456789"
+    tok_unknown_rt_hash = hashlib.sha256(tok_unknown_with_rt.encode("utf-8")).hexdigest()
+    rt_unknown = "bbrt_unknown_scope_0123456789"
+    tok_empty = "bbdt_empty_scope_0123456789"
+    tok_empty_hash = hashlib.sha256(tok_empty.encode("utf-8")).hexdigest()
+    tok_missing = "bbdt_missing_scope_0123456789"
+    tok_missing_hash = hashlib.sha256(tok_missing.encode("utf-8")).hexdigest()
+    tok_narrow = "bbdt_narrow_scope_0123456789"
+    tok_narrow_hash = hashlib.sha256(tok_narrow.encode("utf-8")).hexdigest()
+    tok_revoked_dead = "bbdt_revoked_dead_0123456789"
+    tok_revoked_dead_hash = hashlib.sha256(tok_revoked_dead.encode("utf-8")).hexdigest()
+    tok_revoked_sentinel = "revoked_dead_sentinel_0001"
+    tok_orphan_rt = "bbdt_orphan_rt_0123456789"
+    tok_orphan_rt_hash = hashlib.sha256(tok_orphan_rt.encode("utf-8")).hexdigest()
+
+    state_path = tmp_path / "mcp_oauth_state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "clients": {
+                    cid: {
+                        "client_id": cid,
+                        "token_endpoint_auth_method": "none",
+                        "redirect_uris": ["https://example.com/cb"],
+                        "client_name": cid,
+                    }
+                    for cid in ("c_unknown_rt", "c_revoked_dead", "c_sentinel_dead", "c_active")
+                },
+                "tokens": {
+                    # 1. 无有效 refresh_token 的 unknown:only 记录：首启丢弃，二次冷启动绝不提权
+                    tok_unknown_hash: {
+                        "client_id": "c_unknown_rt",
+                        "bot_id": "b1",
+                        "scope": "unknown:only",
+                        "expires_at": now + 3600,
+                        "refresh_expires_at": 0,
+                    },
+                    # 2. 携带有效 refresh_token 的 unknown:only 记录：首启撤销访问令牌并写空 scope，
+                    #    二次冷启动仍不得注册，刷新返回 400 invalid_scope
+                    tok_unknown_rt_hash: {
+                        "client_id": "c_unknown_rt",
+                        "bot_id": "b1",
+                        "scope": "unknown:only",
+                        "expires_at": now + 3600,
+                        "refresh_expires_at": now + 7200,
+                        "refresh_token_hash": hashlib.sha256(
+                            rt_unknown.encode("utf-8")
+                        ).hexdigest(),
+                    },
+                    # 3. 直接为空串或缺失 scope 键的记录：两次冷启动均不注册
+                    tok_empty_hash: {
+                        "client_id": "c_unknown_rt",
+                        "bot_id": "b1",
+                        "scope": "",
+                        "expires_at": now + 3600,
+                        "refresh_expires_at": 0,
+                    },
+                    tok_missing_hash: {
+                        "client_id": "c_unknown_rt",
+                        "bot_id": "b1",
+                        "expires_at": now + 3600,
+                        "refresh_expires_at": 0,
+                    },
+                    # 4. 已撤销 access_token（即使 expires_at 未到期）且 refresh_expires_at <= now
+                    tok_revoked_dead_hash: {
+                        "client_id": "c_revoked_dead",
+                        "bot_id": "b1",
+                        "scope": "physical:read",
+                        "expires_at": now + 3600,
+                        "refresh_expires_at": now - 1,
+                        "access_token_revoked": True,
+                    },
+                    tok_revoked_sentinel: {
+                        "client_id": "c_sentinel_dead",
+                        "bot_id": "b1",
+                        "scope": "physical:read",
+                        "expires_at": now + 3600,
+                        "refresh_expires_at": now,
+                    },
+                    # 5. 无 refresh_token_hash 但 refresh_expires_at > now：加载时应归零
+                    tok_orphan_rt_hash: {
+                        "client_id": "c_active",
+                        "bot_id": "b1",
+                        "scope": "physical:read",
+                        "expires_at": now + 3600,
+                        "refresh_expires_at": now + 7200,
+                    },
+                    # 6. 混合合法窄权限与未知项：两次冷启动均严格保持 ["physical:read"]
+                    tok_narrow_hash: {
+                        "client_id": "c_active",
+                        "bot_id": "b1",
+                        "scope": "physical:read bogus:admin",
+                        "expires_at": now + 3600,
+                        "refresh_expires_at": now + 7200,
+                        "refresh_token_hash": hashlib.sha256(b"rt_narrow_ok").hexdigest(),
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 第一次冷启动
+    v1 = JwtTokenVerifier()
+    srv1 = McpOAuthServer(runtime=rt_stub, token_verifier=v1, state_path=state_path)
+    assert set(v1._opaque_tokens.keys()) == {tok_orphan_rt_hash, tok_narrow_hash}
+    narrow_info1 = await v1.verify_token(tok_narrow)
+    assert narrow_info1 is not None and narrow_info1.scopes == ["physical:read"]
+    for bad_tok in (
+        tok_unknown_only,
+        tok_unknown_with_rt,
+        tok_empty,
+        tok_missing,
+        tok_revoked_dead,
+    ):
+        assert await v1.verify_token(bad_tok) is None
+    assert tok_unknown_hash not in srv1._tokens
+    assert tok_empty_hash not in srv1._tokens
+    assert tok_missing_hash not in srv1._tokens
+    assert tok_revoked_dead_hash not in srv1._tokens
+    assert tok_revoked_sentinel not in srv1._tokens
+    assert srv1._tokens[tok_orphan_rt_hash]["refresh_expires_at"] == 0
+    assert srv1._tokens[tok_unknown_rt_hash]["scope"] == ""
+    assert srv1._tokens[tok_unknown_rt_hash]["access_token_revoked"] is True
+    assert srv1._tokens[tok_unknown_rt_hash]["expires_at"] == 0
+
+    # 第二次冷启动：此前落盘为 scope="" 的记录绝不可回退全量权限被重新注册
+    v2 = JwtTokenVerifier()
+    srv2 = McpOAuthServer(runtime=rt_stub, token_verifier=v2, state_path=state_path)
+    assert set(v2._opaque_tokens.keys()) == {tok_orphan_rt_hash, tok_narrow_hash}
+    narrow_info2 = await v2.verify_token(tok_narrow)
+    assert narrow_info2 is not None and narrow_info2.scopes == ["physical:read"]
+    for bad_tok in (
+        tok_unknown_only,
+        tok_unknown_with_rt,
+        tok_empty,
+        tok_missing,
+        tok_revoked_dead,
+    ):
+        assert await v2.verify_token(bad_tok) is None
+
+    # 带无效 scope 的刷新令牌仍返回 400 invalid_scope
+    rf_code, rf_body = srv2.exchange_token(
+        grant_type="refresh_token",
+        client_id="c_unknown_rt",
+        client_secret="",
+        refresh_token=rt_unknown,
+    )
+    assert rf_code == 400 and rf_body["error"] == "invalid_scope"
+
+    # 授权码签发与内部发证均拒绝空/无效 scope，不落盘不写入内存
+    verifier_str = "pkce-verifier-0123456789abcdefghijklmnopqrstuvwxyz"
+    challenge_str = _pkce_s256_challenge(verifier_str)
+    tokens_before = dict(srv2._tokens)
+    for bad_scope in ("", "   ", "unknown:only"):
+        with pytest.raises(ValueError):
+            srv2.create_authorization_code(
+                client_id="c_active",
+                redirect_uri="https://example.com/cb",
+                code_challenge=challenge_str,
+                bot_id="b1",
+                scope=bad_scope,
+            )
+        with srv2._lock, pytest.raises(ValueError):
+            srv2._mint_token_pair_locked(client_id="c_active", bot_id="b1", scope=bad_scope)
+    assert srv2._auth_codes == {}
+    assert srv2._tokens == tokens_before
+
+    # authorization_code 分支遇到被篡改为空/无效 scope 的授权码时返回 400 invalid_scope
+    for idx, bad_scope in enumerate(("", "   ", "unknown:only")):
+        injected = f"bboc_bad_{idx}"
+        with srv2._lock:
+            srv2._auth_codes[injected] = {
+                "client_id": "c_active",
+                "redirect_uri": "https://example.com/cb",
+                "code_challenge": challenge_str,
+                "bot_id": "b1",
+                "scope": bad_scope,
+                "expires_at": time.time() + 180,
+            }
+        ex_code, ex_body = srv2.exchange_token(
+            grant_type="authorization_code",
+            client_id="c_active",
+            client_secret="",
+            code=injected,
+            redirect_uri="https://example.com/cb",
+            code_verifier=verifier_str,
+        )
+        assert ex_code == 400 and ex_body["error"] == "invalid_scope"
+    assert srv2._tokens == tokens_before
+
+    # _evict_inactive_client_locked：已撤销 access_token 且 refresh_expires_at <= now 或空 scope
+    # 不得继续保护 client_id，仅 c_active 受保护
+    with srv2._lock:
+        srv2._tokens[tok_revoked_dead_hash] = {
+            "client_id": "c_revoked_dead",
+            "bot_id": "b1",
+            "scope": "physical:read",
+            "expires_at": now + 3600,
+            "refresh_expires_at": now - 5,
+            "access_token_revoked": True,
+        }
+        srv2._tokens[tok_revoked_sentinel] = {
+            "client_id": "c_sentinel_dead",
+            "bot_id": "b1",
+            "scope": "physical:read",
+            "expires_at": now + 3600,
+            "refresh_expires_at": now,
+        }
+        assert srv2._evict_inactive_client_locked(now) is True
+        assert "c_unknown_rt" not in srv2._clients
+        assert srv2._evict_inactive_client_locked(now) is True
+        assert "c_revoked_dead" not in srv2._clients
+        assert srv2._evict_inactive_client_locked(now) is True
+        assert "c_sentinel_dead" not in srv2._clients
+        assert srv2._evict_inactive_client_locked(now) is False
+        assert "c_active" in srv2._clients
+
+
+@pytest.mark.asyncio
+async def test_v043_task_error_offline_detection_not_triggered_by_non_offline_edge_messages(
+    tmp_path: Path,
+) -> None:
+    """验证含「边缘代理」字样的非离线错误不会被误判为 edge_offline 触发回滚与误播报。"""
+    from botbod_hub.core.models import AdapterError, AdapterErrorCode
+
+    cfg = load_config(
+        env={"BOTBOD_AUTO_TTS_ON_BOT_REPLY": "true"},
+        overrides={
+            "db_path": tmp_path / "hub.sqlite3",
+            "audit_ledger_path": tmp_path / "audit.jsonl",
+            "plugins_dir": tmp_path / "empty",
+            "media_stub_mode": "deterministic",
+        },
+    )
+    core = HubCore(cfg)
+    core.router.register_adapter(
+        "bot-main",
+        _MinimalAdapter("bot-main"),
+        manifest=_manifest("bot-main", "主助手"),
+        make_default=True,
+    )
+    core.router.register_adapter(
+        "bot-edge",
+        _MinimalAdapter("bot-edge"),
+        manifest=_manifest("bot-edge", "远端助手", session_wake=True),
+    )
+    spoken: list[str] = []
+
+    async def _fake_tts(**kwargs: object) -> None:
+        spoken.append(str(kwargs.get("text") or ""))
+
+    core._has_real_tts_engine = lambda: True  # type: ignore[method-assign]
+    core._synthesize_and_publish_auto_tts = _fake_tts  # type: ignore[method-assign]
+    core.media.config = core.media.config.model_copy(update={"auto_tts_on_bot_reply": True})
+    await core.startup()
+    try:
+        await core.register_device(
+            DeviceRegistrationInput(
+                node_id="dev-edge-msg",
+                display_name="机",
+                protocol=DeviceProtocol.BBP_LITE,
+                platform="esp32s3",
+                device_family="desktop_companion",
+                model_id="m",
+                firmware_version="0.4.0",
+                active_bot_id="bot-main",
+            )
+        )
+        non_offline_cases = [
+            (
+                AdapterErrorCode.PERMISSION_DENIED,
+                "边缘代理拒绝下行帧覆盖本机安全校验字段: team_identifier",
+            ),
+            (
+                AdapterErrorCode.UNSUPPORTED_CAPABILITY,
+                "该 macOS 边缘代理已禁用桌面任务执行（--disable-tasks）",
+            ),
+            (
+                AdapterErrorCode.UPSTREAM_TIMEOUT,
+                "等待远端 macOS 边缘代理响应 run_task 超时（30.0 秒）",
+            ),
+            (
+                AdapterErrorCode.INTERNAL_ERROR,
+                "边缘代理内部异常: edge_offline 仅作诊断文案",
+            ),
+            (
+                AdapterErrorCode.UPSTREAM_UNAVAILABLE,
+                "边缘代理返回操作被阻塞，请先解锁屏幕",
+            ),
+            (
+                AdapterErrorCode.UPSTREAM_UNAVAILABLE,
+                "status=not_edge_offline",
+            ),
+        ]
+        for idx, (code, msg) in enumerate(non_offline_cases):
+            spoken.clear()
+            core.router.switch_bot("dev-edge-msg", "bot-edge", reason="voice_switch")
+            core._last_voice_switch_prev["dev-edge-msg"] = ("bot-edge", "bot-main")
+            await core._on_adapter_outbound_event(
+                OutboundEvent.task_error(
+                    bot_id="bot-edge",
+                    session_id="s1",
+                    node_id="dev-edge-msg",
+                    task_id=f"t-non-off-{idx}",
+                    error=AdapterError(code, msg),
+                )
+            )
+            assert core.router.get_active_bot("dev-edge-msg") == "bot-edge"
+            assert spoken == ["远端助手 执行失败，请稍后重试。"]
+
+        # 确认明确离线信号（BRIDGE_DISCONNECTED 与 UPSTREAM_UNAVAILABLE 显式离线标记）仍正常回滚
+        offline_cases = [
+            (AdapterErrorCode.BRIDGE_DISCONNECTED, "远端 macOS 边缘代理连接已断开"),
+            (AdapterErrorCode.UPSTREAM_UNAVAILABLE, "edge_offline"),
+            (AdapterErrorCode.UPSTREAM_UNAVAILABLE, "远端 macOS 边缘代理尚未连接"),
+        ]
+        for idx, (code, msg) in enumerate(offline_cases):
+            spoken.clear()
+            core.router.switch_bot("dev-edge-msg", "bot-edge", reason="voice_switch")
+            core._last_voice_switch_prev["dev-edge-msg"] = ("bot-edge", "bot-main")
+            await core._on_adapter_outbound_event(
+                OutboundEvent.task_error(
+                    bot_id="bot-edge",
+                    session_id="s1",
+                    node_id="dev-edge-msg",
+                    task_id=f"t-off-{idx}",
+                    error=AdapterError(code, msg),
+                )
+            )
+            assert core.router.get_active_bot("dev-edge-msg") == "bot-main"
+            assert spoken == ["远端助手 当前离线，未能完成请求。"]
+    finally:
+        await core.shutdown()

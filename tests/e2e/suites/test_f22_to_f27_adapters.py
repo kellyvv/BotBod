@@ -720,11 +720,17 @@ async def test_tc_f23_l1_03_grok_approval_decision_callback(
             )
             outcome = await ask_task
             assert not outcome.is_error
-            await asyncio.sleep(0.2)
-            assert any(
+            # 服务端先唤醒 ask_approval 再异步向适配器派发签名回调，改用有界轮询消除时序竞态
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not any(
                 req_p["approval_id"] in r["raw_body"] and r["verified"]
                 for r in grok_stub.received_requests
-            )
+            ):
+                assert asyncio.get_running_loop().time() < deadline, (
+                    f"等待 Grok 审批签名回调超时 (approval_id={req_p['approval_id']!r}, "
+                    f"received={len(grok_stub.received_requests)})"
+                )
+                await asyncio.sleep(0.05)
 
 
 @pytest.mark.tier1
@@ -1001,11 +1007,7 @@ async def test_tc_f24_l1_01_local_companion_unix_socket_companion_info(
         enabled_bots=("local-companion",),
         adapter_endpoints={"local-companion": sock_str},
         extra_env={"BOTBOD_LOCAL_COMPANION_SOCKET_PATH": sock_str},
-        extra_config={
-            "adapters": {
-                "local-companion": {"socket_path": sock_str}
-            }
-        },
+        extra_config={"adapters": {"local-companion": {"socket_path": sock_str}}},
     )
     async with httpx.AsyncClient(trust_env=False, timeout=10.0) as client:
         init_resp = await client.post(
@@ -1044,9 +1046,7 @@ asyncio.run(main())
     probe_json = json.loads(stdout.strip().splitlines()[-1])
     assert probe_json["healthy"] is True, probe_json
     assert "My Personal Companion" in str(probe_json.get("detail", ""))
-    assert any(
-        m.get("op") == "companion_info" for m in local_companion_stub.received_messages
-    )
+    assert any(m.get("op") == "companion_info" for m in local_companion_stub.received_messages)
 
 
 @pytest.mark.tier1
@@ -1062,9 +1062,7 @@ async def test_tc_f24_l1_02_local_companion_single_line_json_roundtrip(
         enabled_bots=("local-companion",),
         adapter_endpoints={"local-companion": str(local_companion_stub.socket_path)},
         extra_config={
-            "adapters": {
-                "local-companion": {"socket_path": str(local_companion_stub.socket_path)}
-            }
+            "adapters": {"local-companion": {"socket_path": str(local_companion_stub.socket_path)}}
         },
     )
     envelopes = await _run_bbp_text_turn(
@@ -1073,10 +1071,7 @@ async def test_tc_f24_l1_02_local_companion_single_line_json_roundtrip(
         "发送给本地伴侣",
         bot_id="local-companion",
     )
-    assert any(
-        "message" in m and "session_id" in m
-        for m in local_companion_stub.received_messages
-    )
+    assert any("message" in m and "session_id" in m for m in local_companion_stub.received_messages)
     assert "本地伴侣已收到您的私密消息。" in json.dumps(envelopes, ensure_ascii=False)
 
 
@@ -1092,9 +1087,7 @@ async def test_tc_f24_l1_03_local_companion_subscribe_chat_stream_forwarding(
         enabled_bots=("local-companion",),
         adapter_endpoints={"local-companion": str(local_companion_stub.socket_path)},
         extra_config={
-            "adapters": {
-                "local-companion": {"socket_path": str(local_companion_stub.socket_path)}
-            }
+            "adapters": {"local-companion": {"socket_path": str(local_companion_stub.socket_path)}}
         },
     )
     tok = await _mint_token(hub, "bbp-f24-03")
@@ -1251,14 +1244,10 @@ async def test_tc_f24_l2_03_local_companion_error_event_stream_abort(
         enabled_bots=("local-companion",),
         adapter_endpoints={"local-companion": str(local_companion_stub.socket_path)},
         extra_config={
-            "adapters": {
-                "local-companion": {"socket_path": str(local_companion_stub.socket_path)}
-            }
+            "adapters": {"local-companion": {"socket_path": str(local_companion_stub.socket_path)}}
         },
     )
-    envelopes = await _run_bbp_text_turn(
-        hub, "bbp-f24-l2-03", "触发订阅断流", collect_duration=2.0
-    )
+    envelopes = await _run_bbp_text_turn(hub, "bbp-f24-l2-03", "触发订阅断流", collect_duration=2.0)
     joined = json.dumps(envelopes, ensure_ascii=False)
     assert "BRIDGE_DISCONNECTED" in joined or "error" in joined.lower()
 
@@ -1645,9 +1634,7 @@ async def test_tc_f25_l2_02_dots_slack_429_backoff_and_rate_limited(
         },
     )
     start = time.monotonic()
-    envelopes = await _run_bbp_text_turn(
-        hub, "bbp-f25-l2-02", "触发限流退避", collect_duration=3.5
-    )
+    envelopes = await _run_bbp_text_turn(hub, "bbp-f25-l2-02", "触发限流退避", collect_duration=3.5)
     elapsed = time.monotonic() - start
     assert elapsed >= 1.0
     assert "RATE_LIMITED" in json.dumps(envelopes)
@@ -2192,9 +2179,7 @@ async def test_tc_f26_l2_05_xiaodou_unconfigured_credentials_isolated(
     )
     assert "AUTH_INVALID" in json.dumps(envelopes) or "error" in json.dumps(envelopes).lower()
 
-    _ = await _run_bbp_text_turn(
-        hub, "bbp-f26-l2-05-b", "同中枢 Grok 正常", bot_id="grok-bot"
-    )
+    _ = await _run_bbp_text_turn(hub, "bbp-f26-l2-05-b", "同中枢 Grok 正常", bot_id="grok-bot")
     assert len(grok_stub.received_requests) >= 1
 
 
@@ -2353,9 +2338,7 @@ async def test_tc_f27_l1_02_coze_sse_ordered_delta_streaming(
         },
     )
     envelopes = await _run_bbp_text_turn(hub, "bbp-f27-02", "流式序校验", collect_duration=2.5)
-    deltas = [
-        e["payload"]["text_delta"] for e in envelopes if e.get("type") == "turn.delta"
-    ]
+    deltas = [e["payload"]["text_delta"] for e in envelopes if e.get("type") == "turn.delta"]
     joined = "".join(deltas) or json.dumps(envelopes, ensure_ascii=False)
     assert "第一片、" in joined and "第二片、" in joined and "第三片完结。" in joined
 
@@ -2593,9 +2576,7 @@ async def test_tc_f27_l2_02_coze_sse_midstream_disconnect_cleanup(
             }
         },
     )
-    envelopes = await _run_bbp_text_turn(
-        hub, "bbp-f27-l2-02", "断流容错测试", collect_duration=2.5
-    )
+    envelopes = await _run_bbp_text_turn(hub, "bbp-f27-l2-02", "断流容错测试", collect_duration=2.5)
     joined = json.dumps(envelopes, ensure_ascii=False)
     assert any(code in joined for code in ("UPSTREAM_UNAVAILABLE", "BRIDGE_DISCONNECTED", "error"))
     assert hub.is_running
@@ -2654,9 +2635,7 @@ async def test_tc_f27_l2_04_coze_realtime_voice_invalid_sample_rate_rejected(
         },
     )
     tok = await _mint_token(hub, "botbod-f27-l2-04")
-    async with BBPLiteClient(
-        hub.bbp_lite_ws_url, node_id="botbod-f27-l2-04", token=tok
-    ) as bbp:
+    async with BBPLiteClient(hub.bbp_lite_ws_url, node_id="botbod-f27-l2-04", token=tok) as bbp:
         await bbp.send_device_manifest(node_id="botbod-f27-l2-04", active_bot_id="coze")
         await bbp.open_voice_session("vs-bad-sr", bot_id="coze", sample_rate=8000)
         err_msg = await bbp.recv_message(timeout=5.0)

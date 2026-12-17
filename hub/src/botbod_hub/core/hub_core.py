@@ -2503,10 +2503,13 @@ class HubCore:
                     self._turn_stream_tts_emitted.pop(reply_key, None)
                 err_msg = str(hub_ev.payload.get("message") or "adapter_task_error")
                 err_code = str(hub_ev.payload.get("code") or "").strip().lower()
-                is_edge_offline = (
-                    err_code == "bridge_disconnected"
-                    or "edge_offline" in err_msg.lower()
-                    or "边缘代理" in err_msg
+                is_edge_offline = err_code == "bridge_disconnected" or (
+                    err_code in {"", "upstream_unavailable"}
+                    and (
+                        bool(re.search(r"\bedge_offline\b", err_msg, re.IGNORECASE))
+                        or "边缘代理尚未连接" in err_msg
+                        or "边缘代理连接已断开" in err_msg
+                    )
                 )
                 recs = self.state_machine.fail_and_recover(
                     node_id,

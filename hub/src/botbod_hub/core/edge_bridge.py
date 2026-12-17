@@ -49,6 +49,8 @@ def _track_bg_task(task: asyncio.Task[Any]) -> None:
             _BG_TASKS.discard(finished)
 
     task.add_done_callback(_done)
+
+
 _BOT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$")
 _SAFE_HEADER_RE = re.compile(r"[^A-Za-z0-9._:@/-]+")
 
@@ -337,9 +339,7 @@ class EdgeBridgeRegistry:
                 and not slot_loop.is_closed()
             ):
                 self._schedule_state_change(state_cb, False, info, loop=slot_loop)
-                self._schedule_close(
-                    ws, code=1001, reason="channel_unregistered", loop=slot_loop
-                )
+                self._schedule_close(ws, code=1001, reason="channel_unregistered", loop=slot_loop)
             else:
                 if state_cb is not None:
                     with contextlib.suppress(Exception):

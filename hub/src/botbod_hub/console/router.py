@@ -362,9 +362,7 @@ def mount_console_to_fastapi(
     @router.get("/bootstrap/status")
     async def get_bootstrap_status(request: Request) -> JSONResponse:
         lang = resolve_request_lang(request)
-        auth.enforce_access_boundary(
-            request, remote_console_enabled=_remote_enabled(), lang=lang
-        )
+        auth.enforce_access_boundary(request, remote_console_enabled=_remote_enabled(), lang=lang)
         state = store.get_state_copy()
         sess = auth.get_session(request)
         return JSONResponse(
@@ -441,9 +439,7 @@ def mount_console_to_fastapi(
     @router.post("/auth/login")
     async def post_login(request: Request, body: LoginRequest) -> JSONResponse:
         lang = resolve_request_lang(request)
-        auth.enforce_access_boundary(
-            request, remote_console_enabled=_remote_enabled(), lang=lang
-        )
+        auth.enforce_access_boundary(request, remote_console_enabled=_remote_enabled(), lang=lang)
         if not store.is_initialized():
             raise ConsoleAuthError(
                 t("console.auth.not_initialized", lang=lang),
@@ -1351,19 +1347,13 @@ def mount_console_to_fastapi(
         except ValueError as exc:
             err_text = str(exc)
             err_lower = err_text.lower()
-            is_builtin_err = (
-                "内置" in err_text
-                or "built-in" in err_lower
-                or "builtin" in err_lower
-            )
+            is_builtin_err = "内置" in err_text or "built-in" in err_lower or "builtin" in err_lower
             msg = (
                 t("console.wardrobe.builtin_delete_forbidden", lang=lang)
                 if is_builtin_err
                 else err_text
             )
-            raise ConsoleAuthError(
-                msg, status_code=400, code="OUTFIT_DELETE_FORBIDDEN"
-            ) from exc
+            raise ConsoleAuthError(msg, status_code=400, code="OUTFIT_DELETE_FORBIDDEN") from exc
         if not deleted:
             raise ConsoleAuthError(
                 t("console.wardrobe.custom_not_found", lang=lang, outfit_id=outfit_id),
