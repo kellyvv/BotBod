@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from botbod_hub.core.models import HubEvent, OutboundEvent
@@ -19,6 +20,22 @@ if not any(isinstance(f, RedactingLogFilter) for f in logger.filters):
     logger.addFilter(RedactingLogFilter())
 
 OverflowPolicy = Literal["drop_oldest", "drop_newest"]
+
+
+@dataclass(frozen=True)
+class PublishReport:
+    """事件总线单次发布后的真实投递与溢出统计报告。"""
+
+    event: HubEvent
+    matched_subscribers: int = 0
+    matched_node_subscribers: int = 0
+    clean_node_deliveries: int = 0
+    overflow_node_deliveries: int = 0
+    dropped_new_count: int = 0
+    dropped_node_new_count: int = 0
+    active_node_consumers: int = 0
+    evicted_events: tuple[HubEvent, ...] = ()
+    callback_invocations: int = 0
 
 
 class EventSubscription:
@@ -35,6 +52,7 @@ class EventSubscription:
         event_types: frozenset[str] | None = None,
         maxsize: int = 256,
         overflow_policy: OverflowPolicy = "drop_oldest",
+        is_device_channel: bool = False,
     ) -> None:
         self._bus = bus
         self.subscription_id = subscription_id
@@ -43,6 +61,7 @@ class EventSubscription:
         self.bot_id = bot_id
         self.event_types = event_types
         self.overflow_policy: OverflowPolicy = overflow_policy
+        self.is_device_channel: bool = bool(is_device_channel)
         self._queue: asyncio.Queue[HubEvent | None] = asyncio.Queue(maxsize=max(1, maxsize))
         self._lock = threading.RLock()
         self._closed = False
@@ -52,6 +71,8 @@ class EventSubscription:
             self._loop = None
         self.delivered_count: int = 0
         self.dropped_count: int = 0
+        self.consumed_count: int = 0
+        self.active_waiters: int = 0
         self._last_drop_warn_ts: float = 0.0
 
     @property
@@ -78,15 +99,15 @@ class EventSubscription:
             return False
         return True
 
-    def try_deliver(self, event: HubEvent) -> bool:
-        """非阻塞投递事件；队列满时按溢出策略安全丢弃并计数，绝不阻塞发布方。"""
+    def try_deliver_detailed(self, event: HubEvent) -> tuple[bool, bool, bool, HubEvent | None]:
+        """非阻塞投递事件并返回 (是否匹配, 是否入队成功, 是否发生队列溢出, 被挤出丢弃的旧事件)。"""
         with self._lock:
             if self._closed or not self.matches(event):
-                return False
+                return False, False, False, None
             try:
                 self._queue.put_nowait(event)
                 self.delivered_count += 1
-                return True
+                return True, True, False, None
             except asyncio.QueueFull:
                 self.dropped_count += 1
                 now = time.monotonic()
@@ -100,17 +121,25 @@ class EventSubscription:
                         self.dropped_count,
                     )
                 if self.overflow_policy == "drop_oldest":
+                    evicted: HubEvent | None = None
                     try:
-                        self._queue.get_nowait()
+                        raw_evicted = self._queue.get_nowait()
+                        if isinstance(raw_evicted, HubEvent):
+                            evicted = raw_evicted
                     except asyncio.QueueEmpty:
-                        return False
+                        return True, False, True, None
                     try:
                         self._queue.put_nowait(event)
                         self.delivered_count += 1
-                        return True
+                        return True, True, True, evicted
                     except asyncio.QueueFull:
-                        return False
-                return False
+                        return True, False, True, evicted
+                return True, False, True, None
+
+    def try_deliver(self, event: HubEvent) -> bool:
+        """非阻塞投递事件；队列满时按溢出策略安全丢弃并计数，绝不阻塞发布方。"""
+        _matched, delivered, _overflow, _evicted = self.try_deliver_detailed(event)
+        return delivered
 
     async def get(self, timeout: float | None = None) -> HubEvent:
         """异步拉取下一条事件（可选超时秒数）。"""
@@ -121,16 +150,25 @@ class EventSubscription:
                 pass
             if self._closed and self._queue.empty():
                 raise StopAsyncIteration("事件订阅已关闭")
-        coro = self._queue.get()
-        item = await (asyncio.wait_for(coro, timeout=timeout) if timeout is not None else coro)
+            self.active_waiters += 1
+        try:
+            coro = self._queue.get()
+            item = await (asyncio.wait_for(coro, timeout=timeout) if timeout is not None else coro)
+        finally:
+            with self._lock:
+                self.active_waiters = max(0, self.active_waiters - 1)
         if item is None:
             raise StopAsyncIteration("事件订阅已关闭")
+        with self._lock:
+            self.consumed_count += 1
         return item
 
     def get_nowait(self) -> HubEvent:
         """非阻塞拉取一条事件；空队列或已关闭抛出对应异常。"""
         with self._lock:
             item = self._queue.get_nowait()
+            if item is not None:
+                self.consumed_count += 1
         if item is None:
             raise StopAsyncIteration("事件订阅已关闭")
         return item
@@ -289,6 +327,7 @@ class EventBus:
         event_types: Iterable[str] | None = None,
         maxsize: int | None = None,
         overflow_policy: OverflowPolicy | None = None,
+        is_device_channel: bool = False,
     ) -> EventSubscription:
         """创建一个带多维度过滤器的独立有界事件订阅句柄。"""
         self._capture_running_loop()
@@ -307,6 +346,7 @@ class EventBus:
             overflow_policy=(
                 self._default_overflow_policy if overflow_policy is None else overflow_policy
             ),
+            is_device_channel=is_device_channel,
         )
         with self._lock:
             self._subscriptions[sub_id] = sub
@@ -417,20 +457,51 @@ class EventBus:
 
         return event
 
-    async def apublish(self, raw: HubEvent | OutboundEvent | Mapping[str, Any]) -> HubEvent:
-        """异步广播事件：非阻塞投递队列订阅者并逐一安全等待匹配的异步回调。"""
+    async def apublish_with_report(
+        self, raw: HubEvent | OutboundEvent | Mapping[str, Any]
+    ) -> PublishReport:
+        """异步广播事件并返回精准的订阅投递、溢出丢弃及被挤出事件报告。"""
         self._capture_running_loop()
         event = self._normalize_event(raw)
         with self._lock:
             subs = list(self._subscriptions.values())
             callbacks = list(self._callbacks.values())
 
-        for sub in subs:
-            sub.try_deliver(event)
+        matched_subscribers = 0
+        matched_node_subscribers = 0
+        clean_node_deliveries = 0
+        overflow_node_deliveries = 0
+        dropped_new_count = 0
+        dropped_node_new_count = 0
+        active_node_consumers = 0
+        evicted_events: list[HubEvent] = []
 
+        for sub in subs:
+            matched, enqueued, overflowed, evicted = sub.try_deliver_detailed(event)
+            if not matched:
+                continue
+            matched_subscribers += 1
+            is_node_sub = event.node_id is not None and sub.node_id == event.node_id
+            if is_node_sub:
+                matched_node_subscribers += 1
+                if sub.is_device_channel or sub.consumed_count > 0 or sub.active_waiters > 0:
+                    active_node_consumers += 1
+                if overflowed:
+                    overflow_node_deliveries += 1
+                elif enqueued:
+                    clean_node_deliveries += 1
+                if not enqueued:
+                    dropped_node_new_count += 1
+            if not enqueued:
+                dropped_new_count += 1
+            if evicted is not None:
+                evicted_events.append(evicted)
+
+        callback_invocations = 0
         for cb in callbacks:
             if not cb.matches(event):
                 continue
+            callback_invocations += 1
             try:
                 outcome = cb.handler(event)
                 if inspect.isawaitable(outcome):
@@ -438,7 +509,23 @@ class EventBus:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("事件总线异步回调 %s 执行异常已隔离: %s", cb.callback_id, exc)
 
-        return event
+        return PublishReport(
+            event=event,
+            matched_subscribers=matched_subscribers,
+            matched_node_subscribers=matched_node_subscribers,
+            clean_node_deliveries=clean_node_deliveries,
+            overflow_node_deliveries=overflow_node_deliveries,
+            dropped_new_count=dropped_new_count,
+            dropped_node_new_count=dropped_node_new_count,
+            active_node_consumers=active_node_consumers,
+            evicted_events=tuple(evicted_events),
+            callback_invocations=callback_invocations,
+        )
+
+    async def apublish(self, raw: HubEvent | OutboundEvent | Mapping[str, Any]) -> HubEvent:
+        """异步广播事件：非阻塞投递队列订阅者并逐一安全等待匹配的异步回调。"""
+        report = await self.apublish_with_report(raw)
+        return report.event
 
     def close_all(self) -> None:
         """关闭所有队列订阅句柄并清空回调注册表。"""
@@ -453,4 +540,5 @@ __all__ = [
     "EventBus",
     "EventSubscription",
     "OverflowPolicy",
+    "PublishReport",
 ]

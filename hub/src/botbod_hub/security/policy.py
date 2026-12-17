@@ -148,6 +148,7 @@ class DevicePolicyState(BaseModel):
     camera_authorized: bool = False
     sensors: tuple[str, ...] = ()
     allowed_bots: tuple[str, ...] = ()
+    allowed_bots_restricted: bool = False
 
 
 class PolicyContext(BaseModel):
@@ -1051,8 +1052,10 @@ class PolicyEngine:
     def _evaluate_layer2(
         self, ctx: PolicyContext
     ) -> tuple[ScopeStatus, InternalSecurityErrorCode | None, str]:
-        # 1. Bot 访问控制与设备级白名单隔离
-        if ctx.device is not None and ctx.device.allowed_bots:
+        # 1. Bot 访问控制与设备级白名单隔离（显式撤权清空时同样严格拒绝）
+        if ctx.device is not None and (
+            ctx.device.allowed_bots or ctx.device.allowed_bots_restricted
+        ):
             if not ctx.bot_id or ctx.bot_id not in ctx.device.allowed_bots:
                 return (
                     ScopeStatus.BLOCK,

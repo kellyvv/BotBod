@@ -33,12 +33,13 @@ export function validateWifiSsid(ssid) {
   return byteLength >= 1 && byteLength <= 32;
 }
 
-// 校验 Wi-Fi 密码：允许空串表示开放热点，加密网络须为 8..63 字符，拒绝换行与控制字符。
+// 校验 Wi-Fi 密码：允许空串表示开放热点，加密网络须为 8..63 字节 UTF-8，拒绝换行与控制字符。
 export function validateWifiPassword(pass) {
   if (typeof pass !== "string") return false;
   if (pass.length === 0) return true;
   if (WIFI_CONTROL_RE.test(pass)) return false;
-  return pass.length >= 8 && pass.length <= 63;
+  const byteLength = UTF8_ENCODER.encode(pass).length;
+  return byteLength >= 8 && byteLength <= 63;
 }
 
 // 严格校验自主中枢地址：仅允许 http:// 或 https://，拒绝空白、控制与格式字符、不可见字符、引号及权威段内嵌 @ 账密。
@@ -295,26 +296,35 @@ export async function sendProvisioning(
         const line = text.slice(0, nl).replace(/\r$/, "");
         text = text.slice(nl + 1);
         const ssidMatch =
-          line.match(/@wifi\.ssid (ok|(?:error|err) \S+)/i) ||
-          line.match(/cmd wifi\.ssid=.*->\s*(ok|(?:error|err)\S*)/i);
+          line.match(/@wifi\.ssid (ok|(?:error|err)(?:\s+\S+)?)/i) ||
+          line.match(/cmd wifi\.ssid=.*->\s*(ok|(?:error|err)(?:\s+\S+)?)/i);
         if (ssidMatch) wifiSsidAnswer = normalizeSerialAnswer(ssidMatch[1]).toLowerCase();
         const passMatch =
-          line.match(/@wifi\.pass (ok|(?:error|err) \S+)/i) ||
-          line.match(/cmd wifi\.pass=.*->\s*(ok|(?:error|err)\S*)/i);
+          line.match(/@wifi\.pass (ok|(?:error|err)(?:\s+\S+)?)/i) ||
+          line.match(/cmd wifi\.pass=.*->\s*(ok|(?:error|err)(?:\s+\S+)?)/i);
         if (passMatch) wifiPassAnswer = normalizeSerialAnswer(passMatch[1]).toLowerCase();
         const connMatch =
-          line.match(/@wifi\.connect (ok|(?:error|err) \S+)/i) ||
-          line.match(/cmd wifi\.connect\s*->\s*(ok|(?:error|err)\S*)/i);
+          line.match(/@wifi\.connect (ok|(?:error|err)(?:\s+\S+)?)/i) ||
+          line.match(/cmd wifi\.connect\s*->\s*(ok|(?:error|err)(?:\s+\S+)?)/i);
         if (connMatch) wifiConnectAnswer = normalizeSerialAnswer(connMatch[1]).toLowerCase();
-        const devIdMatch = line.match(/@botbod_device_id (ok|(?:error|err) \S+)/i);
+        const devIdMatch = line.match(/@botbod_device_id (ok|(?:error|err)(?:\s+\S+)?)/i);
         if (devIdMatch) deviceIdAnswer = normalizeSerialAnswer(devIdMatch[1]);
-        const hubMatch = line.match(/@botbod_hub (ok|(?:error|err) \S+)/);
+        const hubMatch = line.match(/@botbod_hub (ok|(?:error|err)(?:\s+\S+)?)/);
         if (hubMatch) hubAnswer = normalizeSerialAnswer(hubMatch[1]);
-        const tokenMatch = line.match(/@botbod_token (ok|(?:error|err) \S+)/);
+        const tokenMatch = line.match(/@botbod_token (ok|(?:error|err)(?:\s+\S+)?)/);
         if (tokenMatch) tokenAnswer = normalizeSerialAnswer(tokenMatch[1]);
       }
     }
   })().catch(() => {});
+
+  const steps = {
+    wifiSsid: hasWifiSsid ? "pending" : "skipped",
+    wifiPassword: hasWifiSsid && hasWifiPassword ? "pending" : "skipped",
+    deviceId: cleanDeviceId ? "pending" : "skipped",
+    hubUrl: cleanHubUrl ? "pending" : "skipped",
+    token: "pending",
+    wifiConnect: autoConnectWifi ? "pending" : "skipped",
+  };
 
   try {
     const deadline = Date.now() + timeoutMs;
@@ -331,6 +341,11 @@ export async function sendProvisioning(
         stepTimeoutMs: wifiStepTimeoutMs,
         onWriteTimeout,
       });
+      if (wifiSsidAnswer && wifiSsidAnswer !== "ok") {
+        steps.wifiSsid = "rejected";
+        throw new LocalizedError("wifi.ssidFailed", { answer: wifiSsidAnswer });
+      }
+      steps.wifiSsid = wifiSsidAnswer === "ok" ? "ok" : "unconfirmed";
       if (hasWifiPassword) {
         await sendOptionalWifiCommand({
           port,
@@ -340,6 +355,11 @@ export async function sendProvisioning(
           stepTimeoutMs: wifiStepTimeoutMs,
           onWriteTimeout,
         });
+        if (wifiPassAnswer && wifiPassAnswer !== "ok") {
+          steps.wifiPassword = "rejected";
+          throw new LocalizedError("wifi.passFailed", { answer: wifiPassAnswer });
+        }
+        steps.wifiPassword = wifiPassAnswer === "ok" ? "ok" : "unconfirmed";
       }
     }
 
@@ -353,8 +373,10 @@ export async function sendProvisioning(
         onWriteTimeout,
       });
       if (deviceIdAnswer && deviceIdAnswer !== "ok") {
+        steps.deviceId = "rejected";
         throw new LocalizedError("token.storeFailed", { answer: deviceIdAnswer });
       }
+      steps.deviceId = deviceIdAnswer === "ok" ? "ok" : "unconfirmed";
     }
 
     if (cleanHubUrl) {
@@ -369,6 +391,7 @@ export async function sendProvisioning(
       if (hubAnswer === "error invalid") throw new LocalizedError("hub.rejected");
       if (hubAnswer && hubAnswer !== "ok") throw new LocalizedError("hub.storeFailed", { answer: hubAnswer });
       if (!hubAnswer) throw new LocalizedError("hub.noAnswer");
+      steps.hubUrl = "ok";
     }
 
     await sendCommandAndWait({
@@ -380,6 +403,10 @@ export async function sendProvisioning(
       onWriteTimeout,
     });
 
+    if (tokenAnswer === "ok") {
+      steps.token = "ok";
+    }
+
     if (tokenAnswer === "ok" && autoConnectWifi) {
       await sendOptionalWifiCommand({
         port,
@@ -389,6 +416,11 @@ export async function sendProvisioning(
         stepTimeoutMs: wifiStepTimeoutMs,
         onWriteTimeout,
       });
+      if (wifiConnectAnswer && wifiConnectAnswer !== "ok") {
+        steps.wifiConnect = "rejected";
+        throw new LocalizedError("wifi.connectFailed", { answer: wifiConnectAnswer });
+      }
+      steps.wifiConnect = wifiConnectAnswer === "ok" ? "ok" : "unconfirmed";
     }
   } finally {
     await reader.cancel().catch(() => {});
@@ -397,7 +429,16 @@ export async function sendProvisioning(
     await port.close().catch(() => {});
   }
 
-  if (tokenAnswer === "ok") return;
+  if (tokenAnswer === "ok") {
+    const unconfirmedSteps = Object.entries(steps)
+      .filter(([, state]) => state === "unconfirmed")
+      .map(([name]) => name);
+    return {
+      confirmed: unconfirmedSteps.length === 0,
+      unconfirmedSteps,
+      steps,
+    };
+  }
   if (tokenAnswer === "error invalid") throw new LocalizedError("token.rejected");
   if (tokenAnswer) throw new LocalizedError("token.storeFailed", { answer: tokenAnswer });
   throw new LocalizedError("token.noAnswer");

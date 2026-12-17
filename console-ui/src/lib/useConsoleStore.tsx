@@ -160,27 +160,61 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     async (silent = false) => {
       if (!silent) setRefreshing(true);
       try {
-        const [ov, tun, bots, devs, med, sec, aud, hist] = await Promise.all([
-          api.getOverview(),
-          api.getTunnelStatus(),
-          api.getBots(),
-          api.getDevices(),
-          api.getMedia(),
-          api.getSecurityPolicy(),
-          api.getSecurityAudit({ limit: 50 }),
-          api.getStreamHistory({ limit: 80 }),
-        ]);
-        setOverview(ov);
-        setTunnel(tun);
-        setBotsData(bots);
-        setDevices(Array.isArray(devs.devices) ? devs.devices : []);
-        setMedia(med);
-        setSecurity(sec);
-        setAuditEntries(Array.isArray(aud.entries) ? aud.entries : []);
-        setStreamEvents(Array.isArray(hist.events) ? hist.events : []);
-      } catch (err) {
-        if (!silent) {
-          toast.error(err instanceof Error ? err.message : i18n.tr("common.loadFailed"));
+        // 使用 Promise.allSettled 独立刷新各面板模块，单模块异常绝不阻塞其他模块数据更新
+        const [ovRes, tunRes, botsRes, devsRes, medRes, secRes, audRes, histRes] =
+          await Promise.allSettled([
+            api.getOverview(),
+            api.getTunnelStatus(),
+            api.getBots(),
+            api.getDevices(),
+            api.getMedia(),
+            api.getSecurityPolicy(),
+            api.getSecurityAudit({ limit: 50 }),
+            api.getStreamHistory({ limit: 80 }),
+          ]);
+        const errors: string[] = [];
+        if (ovRes.status === "fulfilled") {
+          setOverview(ovRes.value);
+        } else {
+          errors.push(ovRes.reason instanceof Error ? ovRes.reason.message : String(ovRes.reason));
+        }
+        if (tunRes.status === "fulfilled") {
+          setTunnel(tunRes.value);
+        } else {
+          errors.push(tunRes.reason instanceof Error ? tunRes.reason.message : String(tunRes.reason));
+        }
+        if (botsRes.status === "fulfilled") {
+          setBotsData(botsRes.value);
+        } else {
+          errors.push(botsRes.reason instanceof Error ? botsRes.reason.message : String(botsRes.reason));
+        }
+        if (devsRes.status === "fulfilled") {
+          setDevices(Array.isArray(devsRes.value.devices) ? devsRes.value.devices : []);
+        } else {
+          errors.push(devsRes.reason instanceof Error ? devsRes.reason.message : String(devsRes.reason));
+        }
+        if (medRes.status === "fulfilled") {
+          setMedia(medRes.value);
+        } else {
+          errors.push(medRes.reason instanceof Error ? medRes.reason.message : String(medRes.reason));
+        }
+        if (secRes.status === "fulfilled") {
+          setSecurity(secRes.value);
+        } else {
+          errors.push(secRes.reason instanceof Error ? secRes.reason.message : String(secRes.reason));
+        }
+        if (audRes.status === "fulfilled") {
+          setAuditEntries(Array.isArray(audRes.value.entries) ? audRes.value.entries : []);
+        } else {
+          errors.push(audRes.reason instanceof Error ? audRes.reason.message : String(audRes.reason));
+        }
+        if (histRes.status === "fulfilled") {
+          setStreamEvents(Array.isArray(histRes.value.events) ? histRes.value.events : []);
+        } else {
+          errors.push(histRes.reason instanceof Error ? histRes.reason.message : String(histRes.reason));
+        }
+        if (!silent && errors.length > 0) {
+          toast.error(errors[0] || i18n.tr("common.loadFailed"));
         }
       } finally {
         if (!silent) setRefreshing(false);

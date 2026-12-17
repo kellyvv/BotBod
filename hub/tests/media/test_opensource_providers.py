@@ -273,11 +273,19 @@ async def test_system_local_tts_macos_produces_real_16k_wav() -> None:
     val = sanitize_tts_text("你好，我是微雪终端")
     syn = await engine.synthesize(validation=val, output_format="wav", sample_rate_hz=16000)
     assert syn.mime_type == "audio/wav"
+    assert syn.voice_id == "Tingting"
     pcm = WavCodecPlugin().decode(syn.audio_bytes)
     assert pcm.sample_rate_hz == 16000
     assert pcm.channels == 1
     assert len(pcm.pcm_bytes) > 8000
     assert compute_rms_pcm16le(pcm.pcm_bytes, channels=1) > 0.005
+
+    # 切本地引擎保留云端音色名（zh-CN-XiaoxiaoNeural）时，必须命中普通话 Tingting
+    engine_cloud_voice = SystemLocalTtsEngine(default_voice_id="zh-CN-XiaoxiaoNeural")
+    syn2 = await engine_cloud_voice.synthesize(
+        validation=val, output_format="wav", sample_rate_hz=16000
+    )
+    assert syn2.voice_id == "Tingting"
 
 
 async def test_mcp_speak_real_tts_single_synth_with_subtitle_and_auto_reply_tts(

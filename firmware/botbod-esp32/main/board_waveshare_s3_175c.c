@@ -311,6 +311,8 @@ static esp_codec_dev_handle_t s_spk_dev = NULL;
 static esp_codec_dev_handle_t s_mic_dev = NULL;
 static StaticSemaphore_t s_audio_mutex_buf;
 static SemaphoreHandle_t s_audio_mutex = NULL;
+static StaticSemaphore_t s_mic_mutex_buf;
+static SemaphoreHandle_t s_mic_mutex = NULL;
 static atomic_bool s_spk_opened = ATOMIC_VAR_INIT(false);
 static atomic_bool s_mic_opened = ATOMIC_VAR_INIT(false);
 static atomic_int s_brightness_pct = ATOMIC_VAR_INIT(80);
@@ -318,6 +320,7 @@ static atomic_bool s_display_asleep = ATOMIC_VAR_INIT(false);
 static atomic_int s_volume_pct = ATOMIC_VAR_INIT(75);
 static atomic_bool s_speaker_enabled = ATOMIC_VAR_INIT(true);
 static atomic_int s_mic_gain_db = ATOMIC_VAR_INIT(24);
+static atomic_bool s_mic_muted = ATOMIC_VAR_INIT(false);
 static atomic_int s_audio_level_milli = ATOMIC_VAR_INIT(0);
 static atomic_int_fast64_t s_audio_level_ts_ms = ATOMIC_VAR_INIT(0);
 static atomic_int_fast64_t s_last_spk_write_ms = ATOMIC_VAR_INIT(-100000);
@@ -442,6 +445,12 @@ esp_err_t botbod_board_init(void) {
     }
 
     /* 初始化音频编解码器（扬声器 + 麦克风），若硬件缺失降级继续运行 */
+    if (!s_audio_mutex) {
+        s_audio_mutex = xSemaphoreCreateMutexStatic(&s_audio_mutex_buf);
+    }
+    if (!s_mic_mutex) {
+        s_mic_mutex = xSemaphoreCreateMutexStatic(&s_mic_mutex_buf);
+    }
     s_spk_dev = bsp_audio_codec_speaker_init();
     s_mic_dev = bsp_audio_codec_microphone_init();
 
@@ -585,6 +594,21 @@ static void audio_ctl_unlock(void) {
     }
 }
 
+static void mic_ctl_lock(void) {
+    if (!s_mic_mutex) {
+        s_mic_mutex = xSemaphoreCreateMutexStatic(&s_mic_mutex_buf);
+    }
+    if (s_mic_mutex) {
+        xSemaphoreTake(s_mic_mutex, portMAX_DELAY);
+    }
+}
+
+static void mic_ctl_unlock(void) {
+    if (s_mic_mutex) {
+        xSemaphoreGive(s_mic_mutex);
+    }
+}
+
 esp_err_t botbod_board_audio_open(uint32_t sample_rate_hz) {
     esp_codec_dev_sample_info_t fs = {
         .bits_per_sample = 16,
@@ -604,7 +628,10 @@ esp_err_t botbod_board_audio_open(uint32_t sample_rate_hz) {
             res = ESP_FAIL;
         }
     }
-    if (s_mic_dev && !atomic_load(&s_mic_opened)) {
+    audio_ctl_unlock();
+
+    mic_ctl_lock();
+    if (s_mic_dev && !atomic_load(&s_mic_opened) && !atomic_load(&s_mic_muted)) {
         if (esp_codec_dev_open(s_mic_dev, &fs) == ESP_CODEC_DEV_OK) {
             atomic_store(&s_mic_opened, true);
             esp_codec_dev_set_in_gain(s_mic_dev, (float)atomic_load(&s_mic_gain_db));
@@ -613,11 +640,14 @@ esp_err_t botbod_board_audio_open(uint32_t sample_rate_hz) {
             res = ESP_FAIL;
         }
     }
-    audio_ctl_unlock();
+    mic_ctl_unlock();
     return res;
 }
 
 int botbod_board_audio_read(int16_t *pcm_out, size_t max_samples) {
+    if (atomic_load(&s_mic_muted)) {
+        return 0;
+    }
     if (!s_mic_dev || !pcm_out || max_samples == 0) {
         return -1;
     }
@@ -628,7 +658,19 @@ int botbod_board_audio_read(int16_t *pcm_out, size_t max_samples) {
         }
     }
     int bytes = (int)(max_samples * sizeof(int16_t));
-    if (esp_codec_dev_read(s_mic_dev, pcm_out, bytes) != ESP_CODEC_DEV_OK) {
+    int codec_ret = ESP_CODEC_DEV_WRONG_STATE;
+    mic_ctl_lock();
+    if (!atomic_load(&s_mic_muted) && s_mic_dev && atomic_load(&s_mic_opened)) {
+        codec_ret = esp_codec_dev_read(s_mic_dev, pcm_out, bytes);
+    } else {
+        mic_ctl_unlock();
+        return 0;
+    }
+    mic_ctl_unlock();
+    if (atomic_load(&s_mic_muted)) {
+        return 0;
+    }
+    if (codec_ret != ESP_CODEC_DEV_OK) {
         return -1;
     }
     update_audio_level(pcm_out, max_samples);
@@ -639,6 +681,9 @@ int botbod_board_audio_probe_ambient(int16_t *pcm_out, size_t max_samples,
                                      float *out_rms, float *out_peak) {
     if (out_rms) *out_rms = 0.0f;
     if (out_peak) *out_peak = 0.0f;
+    if (atomic_load(&s_mic_muted)) {
+        return 0;
+    }
     if (!s_mic_dev || !pcm_out || max_samples == 0) {
         return -1;
     }
@@ -649,7 +694,19 @@ int botbod_board_audio_probe_ambient(int16_t *pcm_out, size_t max_samples,
         }
     }
     int bytes = (int)(max_samples * sizeof(int16_t));
-    if (esp_codec_dev_read(s_mic_dev, pcm_out, bytes) != ESP_CODEC_DEV_OK) {
+    int codec_ret = ESP_CODEC_DEV_WRONG_STATE;
+    mic_ctl_lock();
+    if (!atomic_load(&s_mic_muted) && s_mic_dev && atomic_load(&s_mic_opened)) {
+        codec_ret = esp_codec_dev_read(s_mic_dev, pcm_out, bytes);
+    } else {
+        mic_ctl_unlock();
+        return 0;
+    }
+    mic_ctl_unlock();
+    if (atomic_load(&s_mic_muted)) {
+        return 0;
+    }
+    if (codec_ret != ESP_CODEC_DEV_OK) {
         return -1;
     }
     /* 去直流偏置后计算窗口 RMS 与瞬时尖峰，不改写全局对口型音量 */
@@ -689,10 +746,24 @@ int botbod_board_audio_write(const int16_t *pcm_in, size_t sample_count) {
         }
     }
     update_audio_level(pcm_in, sample_count);
-    atomic_store(&s_last_spk_write_ms, esp_timer_get_time() / 1000LL);
+    /* 仅当写入包含非静音有效音频时刷新扬声器发声时间戳，避免静音冲刷帧拉长防回声尾窗 */
+    bool has_audible = false;
+    for (size_t i = 0u; i < sample_count; ++i) {
+        if (pcm_in[i] != 0) {
+            has_audible = true;
+            break;
+        }
+    }
+    if (has_audible) {
+        atomic_store(&s_last_spk_write_ms, esp_timer_get_time() / 1000LL);
+    }
     int bytes = (int)(sample_count * sizeof(int16_t));
     if (esp_codec_dev_write(s_spk_dev, (void *)pcm_in, bytes) != ESP_CODEC_DEV_OK) {
         return -1;
+    }
+    if (has_audible) {
+        /* 写入完成后再刷新一次发声终点时刻，确保 280 ms 消散尾窗从最后一帧离开任务起算 */
+        atomic_store(&s_last_spk_write_ms, esp_timer_get_time() / 1000LL);
     }
     return (int)sample_count;
 }
@@ -779,14 +850,33 @@ void botbod_board_set_mic_gain(int gain_db) {
     if (gain_db > 36) gain_db = 36;
     atomic_store(&s_mic_gain_db, gain_db);
     if (s_mic_dev && atomic_load(&s_mic_opened)) {
-        audio_ctl_lock();
-        esp_codec_dev_set_in_gain(s_mic_dev, (float)gain_db);
-        audio_ctl_unlock();
+        mic_ctl_lock();
+        if (atomic_load(&s_mic_opened) && !atomic_load(&s_mic_muted)) {
+            esp_codec_dev_set_in_gain(s_mic_dev, (float)gain_db);
+        }
+        mic_ctl_unlock();
     }
 }
 
 int botbod_board_get_mic_gain(void) {
     return atomic_load(&s_mic_gain_db);
+}
+
+void botbod_board_set_mic_muted(bool muted) {
+    atomic_store(&s_mic_muted, muted);
+    if (muted && s_mic_dev) {
+        mic_ctl_lock();
+        if (atomic_load(&s_mic_opened)) {
+            /* 持独立麦克风互斥锁关闭编解码器输入通道，与 read/probe 严格互斥防止并发崩溃 */
+            (void)esp_codec_dev_close(s_mic_dev);
+            atomic_store(&s_mic_opened, false);
+        }
+        mic_ctl_unlock();
+    }
+}
+
+bool botbod_board_get_mic_muted(void) {
+    return atomic_load(&s_mic_muted);
 }
 
 float botbod_board_get_audio_level(void) {
@@ -797,10 +887,51 @@ float botbod_board_get_audio_level(void) {
     return (float)atomic_load(&s_audio_level_milli) / 1000.0f;
 }
 
+int64_t botbod_board_get_last_speaker_write_ms(void) {
+    return (int64_t)atomic_load(&s_last_spk_write_ms);
+}
+
 bool botbod_board_is_speaker_recent(int64_t window_ms) {
     if (window_ms <= 0) {
         return false;
     }
     int64_t age_ms = (esp_timer_get_time() / 1000LL) - atomic_load(&s_last_spk_write_ms);
     return (age_ms >= 0 && age_ms <= window_ms);
+}
+
+void botbod_board_clear_speaker_recent(void) {
+    atomic_store(&s_last_spk_write_ms, -100000LL);
+}
+
+int botbod_board_audio_drain_rx(int16_t *pcm_scratch, size_t max_samples) {
+    if (atomic_load(&s_mic_muted)) {
+        return 0;
+    }
+    if (!s_mic_dev || !pcm_scratch || max_samples == 0u) {
+        return -1;
+    }
+    if (!atomic_load(&s_mic_opened)) {
+        botbod_board_audio_open(16000u);
+        if (!atomic_load(&s_mic_opened)) {
+            return -1;
+        }
+    }
+    int bytes = (int)(max_samples * sizeof(int16_t));
+    int codec_ret = ESP_CODEC_DEV_WRONG_STATE;
+    mic_ctl_lock();
+    if (!atomic_load(&s_mic_muted) && s_mic_dev && atomic_load(&s_mic_opened)) {
+        codec_ret = esp_codec_dev_read(s_mic_dev, pcm_scratch, bytes);
+    } else {
+        mic_ctl_unlock();
+        return 0;
+    }
+    mic_ctl_unlock();
+    if (atomic_load(&s_mic_muted)) {
+        return 0;
+    }
+    if (codec_ret != ESP_CODEC_DEV_OK) {
+        return -1;
+    }
+    /* 仅排空 I2S RX DMA 缓冲中的扬声器回声，绝不改写全局对口型音量 */
+    return (int)max_samples;
 }

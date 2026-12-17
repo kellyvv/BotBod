@@ -3,7 +3,9 @@
 from botbod_hub.northbridge.discovery import (
     DiscoveredBotCandidate,
     discover_local_bots,
+    list_remote_assistants,
     sniff_bot_url,
+    validate_remote_catalog_url,
 )
 from botbod_hub.northbridge.drivers import (
     SUPPORTED_IM_PROVIDERS,
@@ -66,7 +68,9 @@ __all__ = [
     "instantiate_northbridge_adapter",
     "list_category_labels",
     "list_driver_metadata",
+    "list_remote_assistants",
     "render_template_string",
     "render_template_value",
     "sniff_bot_url",
+    "validate_remote_catalog_url",
 ]

@@ -56,6 +56,8 @@ _SENSOR_DEFAULT_UNITS: dict[str, str] = {
     "battery_pct": "%",
     "pressure": "hPa",
     "pressure_hpa": "hPa",
+    "imu_accel_z": "g",
+    "imu_flip_count": "count",
 }
 
 
@@ -103,9 +105,36 @@ def _list_accessible_devices(
     public_only: list[Any] = []
     for summary in all_summaries:
         rec = core.registry.get_device(summary.node_id)
-        if rec is not None and not rec.allowed_bots:
+        if rec is not None and not rec.allowed_bots and not rec.allowed_bots_restricted:
             public_only.append(summary)
     return public_only
+
+
+def _extract_reply_message_id(context: Any) -> str | None:
+    """从 MCP 请求元信息或 HTTP 请求头提取可选回复消息编号（不触碰冻结参数契约）。"""
+    if context is None:
+        return None
+    req_ctx = getattr(context, "request_context", None)
+    if req_ctx is None:
+        return None
+    meta = getattr(req_ctx, "meta", None)
+    if meta is not None:
+        for attr in ("reply_message_id", "message_id"):
+            val = (
+                meta.get(attr)
+                if isinstance(meta, Mapping)
+                else getattr(meta, attr, None)
+            )
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:128]
+    request = getattr(req_ctx, "request", None)
+    headers = getattr(request, "headers", None) if request is not None else None
+    if headers is not None:
+        for h_key in ("x-botbod-reply-message-id", "x-reply-message-id"):
+            val = headers.get(h_key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:128]
+    return None
 
 
 def _resolve_optional_node_id(
@@ -271,6 +300,102 @@ def _infer_sensor_unit(sensor_name: str) -> str:
     if "humid" in lowered or "batt" in lowered or "pct" in lowered:
         return "%"
     return ""
+
+
+def normalize_sensor_readings_payload(
+    res: Mapping[str, Any],
+    *,
+    node_id: str,
+    sensor_names: list[str] | None = None,
+) -> dict[str, Any]:
+    """统一规范化设备传感器载荷：兼容 readings/sensors 嵌套、严格剔除 settings 并按名过滤。"""
+    raw_captured = res.get("captured_at_ms")
+    if isinstance(raw_captured, int) and not isinstance(raw_captured, bool) and raw_captured >= 0:
+        captured_at_ms = raw_captured
+    else:
+        captured_at_ms = int(time.time() * 1000)
+
+    raw_readings = res.get("readings")
+    raw_sensors = res.get("sensors")
+    if isinstance(raw_readings, Mapping) and (raw_readings or not isinstance(raw_sensors, Mapping)):
+        source_readings: Mapping[str, Any] = raw_readings
+    elif isinstance(raw_sensors, Mapping):
+        source_readings = raw_sensors
+    else:
+        metadata_keys = {
+            "node_id",
+            "captured_at_ms",
+            "audit_entry_hash",
+            "ok",
+            "ts_ms",
+            "settings",
+            "sensors",
+            "readings",
+            "source",
+            "online",
+            "sensors_supported",
+            "last_seen_at_ms",
+        }
+        source_readings = {str(k): v for k, v in res.items() if str(k) not in metadata_keys}
+
+    requested_filter: list[str] | None = None
+    requested_set: set[str] | None = None
+    if sensor_names:
+        requested_filter = [str(name).strip() for name in sensor_names if str(name).strip()]
+        if requested_filter:
+            requested_set = set(requested_filter)
+
+    normalized_readings: dict[str, dict[str, Any]] = {}
+    unavailable_groups: set[str] = set()
+    for sensor_key, raw_val in source_readings.items():
+        key_str = str(sensor_key).strip()
+        if not key_str or key_str == "settings":
+            continue
+        if isinstance(raw_val, Mapping) and "value" in raw_val:
+            status_raw = str(raw_val.get("status", "ok")).strip().lower()
+            status = status_raw if status_raw in _ALLOWED_SENSOR_STATUSES else "ok"
+            if status == "unavailable":
+                unavailable_groups.add(key_str.lower())
+            if requested_set is not None and key_str not in requested_set:
+                continue
+            val = raw_val["value"]
+            if not isinstance(val, (bool, int, float, str)):
+                continue
+            unit = str(raw_val.get("unit", _infer_sensor_unit(key_str)))[:32]
+            normalized_readings[key_str] = {
+                "value": val,
+                "unit": unit,
+                "status": status,
+            }
+        elif isinstance(raw_val, (bool, int, float, str)):
+            if requested_set is not None and key_str not in requested_set:
+                continue
+            normalized_readings[key_str] = {
+                "value": raw_val,
+                "unit": _infer_sensor_unit(key_str),
+                "status": "ok",
+            }
+
+    # 若设备按分组上报不可用（如 IMU 离线返回 sensors.imu.status=="unavailable"），
+    # 为按子传感器名请求的条目（如 imu_accel_z）补齐 unavailable，避免返回空字典误导。
+    if requested_filter and unavailable_groups:
+        for req_key in requested_filter:
+            if req_key in normalized_readings or "_" not in req_key:
+                continue
+            group_prefix = req_key.split("_", 1)[0].lower()
+            if group_prefix in unavailable_groups:
+                normalized_readings[req_key] = {
+                    "value": False,
+                    "unit": _infer_sensor_unit(req_key)[:32],
+                    "status": "unavailable",
+                }
+
+    return {
+        "node_id": str(res.get("node_id") or node_id),
+        "captured_at_ms": captured_at_ms,
+        "readings": normalized_readings,
+        "audit_entry_hash": str(res["audit_entry_hash"]),
+    }
 
 
 def _record_input_rejection_audit(
@@ -443,7 +568,11 @@ def register_physical_tools(mcp_server: MCPServer, core: HubCore) -> None:
                 for item in devices_list:
                     nid = item.get("node_id") if isinstance(item, Mapping) else None
                     rec = core.registry.get_device(nid) if isinstance(nid, str) else None
-                    if rec is not None and not rec.allowed_bots:
+                    if (
+                        rec is not None
+                        and not rec.allowed_bots
+                        and not rec.allowed_bots_restricted
+                    ):
                         public_devices.append(item)
                 devices_list = public_devices
             # 契约修正：botbod_list_devices.outputSchema 禁止顶层 audit_entry_hash
@@ -467,13 +596,18 @@ def register_physical_tools(mcp_server: MCPServer, core: HubCore) -> None:
         alert/comfort）与 gesture（none/wave/celebrate/curious/stretch/bounce/pet/startle/
         ponder/blink）；留空时中枢会根据播报文本与紧急度自动推断贴合的表情动作。
         """
-        del context
         bot_id = _current_bot_id()
+        reply_msg_id = _extract_reply_message_id(context)
         resolved_node = _resolve_optional_node_id(core, node_id, bot_id)
 
         async def _exec() -> dict[str, Any]:
             matched_msg = (
-                core.voice_inbox.find_reply_target(bot_id=bot_id, node_id=resolved_node)
+                core.voice_inbox.find_reply_target(
+                    message_id=reply_msg_id,
+                    bot_id=bot_id,
+                    node_id=resolved_node,
+                    prefer_single_acked=True,
+                )
                 if bot_id
                 else None
             )
@@ -491,7 +625,10 @@ def register_physical_tools(mcp_server: MCPServer, core: HubCore) -> None:
             spoken_node = str(res["node_id"])
             if matched_msg is None and bot_id:
                 matched_msg = core.voice_inbox.find_reply_target(
-                    bot_id=bot_id, node_id=spoken_node
+                    message_id=reply_msg_id,
+                    bot_id=bot_id,
+                    node_id=spoken_node,
+                    prefer_single_acked=True,
                 )
             if matched_msg is not None:
                 # 先标记本轮已通过 mcp_speak 播报，防止后续 text_delta 触发二次自动朗读
@@ -663,51 +800,11 @@ def register_physical_tools(mcp_server: MCPServer, core: HubCore) -> None:
                 bot_id=bot_id,
                 sensor_names=sensor_names,
             )
-            raw_captured = res.get("captured_at_ms")
-            if (
-                isinstance(raw_captured, int)
-                and not isinstance(raw_captured, bool)
-                and raw_captured >= 0
-            ):
-                captured_at_ms = raw_captured
-            else:
-                captured_at_ms = int(time.time() * 1000)
-
-            raw_readings = res.get("readings")
-            if isinstance(raw_readings, Mapping):
-                source_readings: Mapping[str, Any] = raw_readings
-            else:
-                metadata_keys = {"node_id", "captured_at_ms", "audit_entry_hash", "ok", "ts_ms"}
-                source_readings = {
-                    str(k): v for k, v in res.items() if str(k) not in metadata_keys
-                }
-
-            normalized_readings: dict[str, dict[str, Any]] = {}
-            for sensor_key, raw_val in source_readings.items():
-                key_str = str(sensor_key)
-                if isinstance(raw_val, Mapping) and "value" in raw_val:
-                    val = raw_val["value"]
-                    unit = str(raw_val.get("unit", _infer_sensor_unit(key_str)))[:32]
-                    status_raw = str(raw_val.get("status", "ok")).strip().lower()
-                    status = status_raw if status_raw in _ALLOWED_SENSOR_STATUSES else "ok"
-                    normalized_readings[key_str] = {
-                        "value": val,
-                        "unit": unit,
-                        "status": status,
-                    }
-                elif isinstance(raw_val, (bool, int, float, str)):
-                    normalized_readings[key_str] = {
-                        "value": raw_val,
-                        "unit": _infer_sensor_unit(key_str),
-                        "status": "ok",
-                    }
-
-            return {
-                "node_id": str(res.get("node_id") or clean_node),
-                "captured_at_ms": captured_at_ms,
-                "readings": normalized_readings,
-                "audit_entry_hash": str(res["audit_entry_hash"]),
-            }
+            return normalize_sensor_readings_payload(
+                res,
+                node_id=clean_node,
+                sensor_names=sensor_names,
+            )
 
         return await _run_core_call("botbod_read_sensors", _exec, node_id=node_id)
 

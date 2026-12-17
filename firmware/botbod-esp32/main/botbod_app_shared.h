@@ -40,15 +40,47 @@ void botbod_net_request_wardrobe_effect(const char *effect_slug);
 void botbod_net_begin_voice_turn(void);
 void botbod_net_push_voice_pcm(const int16_t *pcm, size_t samples, bool eos);
 void botbod_net_end_voice_turn(void);
+void botbod_net_clear_voice_tx_queue(void);
+/* voice.session 全双工实时语音通话接口（短按进通话 + 播报期防回声门控 + 按键瞬时打断） */
+bool botbod_net_can_start_voice_session(void);
+bool botbod_net_is_voice_session_active(void);
+bool botbod_net_is_voice_session_open(void);
+bool botbod_net_is_voice_session_echo_gated(void);
+botbod_pwr_home_action_t botbod_net_decide_home_pwr_action(bool turn_talking, bool mic_muted);
+bool botbod_net_open_voice_session(void);
+bool botbod_net_barge_in_voice_session(const char *reason);
+void botbod_net_close_voice_session(const char *reason);
+bool botbod_net_voice_session_eval_uplink(bool *out_echo_gated);
+void botbod_net_voice_session_poll_timeout(void);
+bool botbod_net_handle_voice_serial_cmd(const char *line, char *reply_buf, size_t reply_cap);
 void botbod_net_clear_pairing_and_reconnect(void);
 void botbod_net_request_restart(void);
 void botbod_net_kick_activate(void);
 bool botbod_net_is_wifi_connected(void);
 bool botbod_net_is_ws_connected(void);
 bool botbod_net_is_voice_tx_busy(void);
+typedef struct {
+    bool playing;
+    bool rebuffering;
+    uint32_t generation;
+    uint32_t played_samples;
+    uint32_t buffer_ms;
+    uint32_t sample_rate_hz;
+    uint32_t underruns;
+    uint32_t prebuf_ms;
+    uint32_t rebuf_ms;
+    bool short_eos_immediate;
+    char message_id[64];
+} botbod_audio_playout_progress_t;
+
 bool botbod_net_is_audio_rx_playing(void);
 void botbod_net_stop_audio_playback(void);
+void botbod_net_stop_audio_with_receipt(bool by_user);
 uint32_t botbod_net_get_audio_rx_buffered_ms(void);
+uint32_t botbod_net_get_audio_prebuf_ms(void);
+bool botbod_net_get_playout_progress(botbod_audio_playout_progress_t *out);
+void botbod_net_send_proactive_notice_ack(const botbod_proactive_notice_t *notice,
+                                          const char *ack_text);
 bool botbod_net_is_provisioned(void);
 const char *botbod_net_get_node_id(void);
 const char *botbod_net_get_fw_version(void);
@@ -191,6 +223,11 @@ bool botbod_ui_menu_is_main_page(void);
 bool botbod_ui_menu_handle_back_button(void);
 void botbod_ui_menu_on_imu_flip(void);
 void botbod_ui_menu_goto_home_for_transform(void);
+void botbod_ui_menu_keep_reply_summary_on_stop(void);
+void botbod_ui_menu_set_proactive_notice(const botbod_proactive_notice_t *notice, bool wake_ui);
+bool botbod_ui_menu_get_proactive_notice(botbod_proactive_notice_t *out);
+uint32_t botbod_ui_menu_get_proactive_badge_count(void);
+void botbod_ui_menu_clear_proactive_badge(void);
 
 /* 界面仿真与自动化测试专用受控页面切换扩展接口（避免 sim_main 脆弱猜测内部控件树） */
 #define BOTBOD_UI_HAS_DEBUG_API 1
@@ -214,6 +251,12 @@ void botbod_app_apply_setting_sleep(int sec);
 void botbod_app_apply_setting_volume(int pct);
 void botbod_app_apply_setting_speaker(bool enabled);
 void botbod_app_apply_setting_mic_gain(int db);
+bool botbod_app_get_mic_muted(void);
+void botbod_app_set_mic_muted(bool muted);
+void botbod_app_apply_setting_mic_muted(bool muted);
+void botbod_app_get_mic_gate_counters(uint32_t *out_capture_frames,
+                                      uint32_t *out_ambient_probes,
+                                      uint32_t *out_uplink_frames);
 bool botbod_app_apply_setting_avatar(const char *pack_id);
 bool botbod_app_get_dnd(void);
 void botbod_app_set_dnd(bool enabled);

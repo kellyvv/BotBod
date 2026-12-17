@@ -42,7 +42,10 @@ export const STRINGS = Object.freeze({
     "token.label": "BotBod 设备令牌",
     "token.invalid": "设备令牌格式无效：须以 bbsdk_ 开头且总长 10–63 个安全字符，不能包含空格或换行。",
     "wifi.invalidSsid": "Wi-Fi 名称无效：长度须为 1–32 字节 UTF-8，且不能包含换行或控制字符。",
-    "wifi.invalidPassword": "Wi-Fi 密码无效：开放热点请留空，加密网络须为 8–63 个字符且不能包含换行或控制字符。",
+    "wifi.invalidPassword": "Wi-Fi 密码无效：开放热点请留空，加密网络须为 8–63 字节 UTF-8 且不能包含换行或控制字符。",
+    "wifi.ssidFailed": "设备拒绝了 Wi-Fi 名称配置（{answer}）。",
+    "wifi.passFailed": "设备拒绝了 Wi-Fi 密码配置（{answer}）。",
+    "wifi.connectFailed": "设备拒绝执行 Wi-Fi 连接指令（{answer}）。",
     "token.remember": "在此浏览器中记住配置与令牌",
     "token.forgetSaved": "忘记已保存凭据",
     "token.rememberNote": "默认关闭。勾选后，仅当凭据成功送达设备时才会明文保存在当前浏览器的本地存储中；任何可访问该浏览器配置文件的用户均可读取。取消勾选或点击“忘记已保存凭据”即可立即删除。",
@@ -68,6 +71,7 @@ export const STRINGS = Object.freeze({
     "install.done": "全部完成！设备已运行 {version} 并按 BotBod 配置重启生效。",
 
     "manifest.invalid": "烧录清单校验失败：{reason}",
+    "manifest.missing": "当前开发板（{board}）暂未提供可刷写固件清单，已禁止写入。",
     "manifest.nvsProtected": "已阻止烧录：清单包含单 0x0 合并全片镜像或与 NVS 保留分区 [0x9000, 0xf000) 重叠，继续烧录将擦除设备配对与 Wi-Fi 配置。",
 
     "stop.cancelled": "未写入任何内容，设备仍运行原版本 {version}。",
@@ -171,6 +175,8 @@ export const STRINGS = Object.freeze({
     "status.device.last": "最近执行指令",
 
     "flash.tooSmall": "当前固件需要 {needed} MB Flash，但所连接开发板仅有 {size} MB。请核对所选开发板型号；设备未作任何写入。",
+    "flash.unknownSize": "无法确认所连接开发板的 Flash 容量（当前固件要求至少 {needed} MB），已禁止写入以防损坏设备。",
+    "flash.chipMismatch": "所连接芯片型号（{detected}）与目标固件要求（{expected}）不匹配，已禁止写入。",
 
     "footer.boot.before": "未识别到开发板串口？部分开发板需按住 ",
     "footer.boot.after": " 键再插入 USB。",
@@ -215,7 +221,10 @@ export const STRINGS = Object.freeze({
     "token.label": "BotBod device token",
     "token.invalid": "Invalid device token: it must start with bbsdk_, be 10–63 safe characters long, and contain no spaces or line breaks.",
     "wifi.invalidSsid": "Invalid Wi-Fi SSID: must be 1–32 UTF-8 bytes without line breaks or control characters.",
-    "wifi.invalidPassword": "Invalid Wi-Fi password: leave blank for open networks, or use 8–63 characters without line breaks or control characters.",
+    "wifi.invalidPassword": "Invalid Wi-Fi password: leave blank for open networks, or use 8–63 UTF-8 bytes without line breaks or control characters.",
+    "wifi.ssidFailed": "The device rejected the Wi-Fi SSID ({answer}).",
+    "wifi.passFailed": "The device rejected the Wi-Fi password ({answer}).",
+    "wifi.connectFailed": "The device rejected the Wi-Fi connect command ({answer}).",
     "token.remember": "Remember hub URL and token in this browser",
     "token.forgetSaved": "Forget saved credentials",
     "token.rememberNote": "Off unless you tick it. When enabled, credentials are saved unencrypted in this browser's local storage once delivered to a device, so anyone using this browser profile can read them. Untick or press Forget saved credentials to delete them.",
@@ -241,6 +250,7 @@ export const STRINGS = Object.freeze({
     "install.done": "Done. The device runs {version} and restarts with your BotBod configuration.",
 
     "manifest.invalid": "Manifest validation failed: {reason}",
+    "manifest.missing": "No flashable firmware manifest is available for {board}; flashing is disabled.",
     "manifest.nvsProtected": "Flashing blocked: manifest uses a single 0x0 merged image or overlaps the protected NVS range [0x9000, 0xf000), which would wipe pairing and Wi-Fi settings.",
 
     "stop.cancelled": "Nothing was installed; your device still runs {version}.",
@@ -344,6 +354,8 @@ export const STRINGS = Object.freeze({
     "status.device.last": "Last command",
 
     "flash.tooSmall": "This build needs {needed} MB of flash, but this board has {size} MB. Check you picked the right board; nothing was changed on it.",
+    "flash.unknownSize": "Unable to verify this board's flash capacity (this build requires at least {needed} MB). Flashing is blocked to prevent damaging the device.",
+    "flash.chipMismatch": "Connected chip ({detected}) does not match the target build ({expected}); flashing is blocked.",
 
     "footer.boot.before": "Board not showing up? Some boards need you to hold ",
     "footer.boot.after": " while plugging in USB.",
@@ -388,7 +400,10 @@ export const STRINGS = Object.freeze({
     "token.label": "BotBod デバイストークン",
     "token.invalid": "有効なデバイストークンではありません。bbsdk_ で始まり、空白や改行を含まない10〜63文字の安全な文字列を指定してください。",
     "wifi.invalidSsid": "Wi-Fi 名が無効です。改行や制御文字を含まない 1〜32 バイトの UTF-8 文字列を指定してください。",
-    "wifi.invalidPassword": "Wi-Fi パスワードが無効です。オープンネットワークは空欄、暗号化ネットワークは改行や制御文字を含まない 8〜63 文字を指定してください。",
+    "wifi.invalidPassword": "Wi-Fi パスワードが無効です。オープンネットワークは空欄、暗号化ネットワークは改行や制御文字を含まない 8〜63 バイトの UTF-8 文字列を指定してください。",
+    "wifi.ssidFailed": "実機が Wi-Fi SSID の設定を拒否しました（{answer}）。",
+    "wifi.passFailed": "実機が Wi-Fi パスワードの設定を拒否しました（{answer}）。",
+    "wifi.connectFailed": "実機が Wi-Fi 接続コマンドを拒否しました（{answer}）。",
     "token.remember": "このブラウザーにハブURLとトークンを保存する",
     "token.forgetSaved": "保存した認証情報を削除",
     "token.rememberNote": "チェックを入れない限りオフです。オンにすると、実機に届いた時点でこのブラウザーのローカルストレージに暗号化せず保存されます。このプロファイルを使う全員が読み取れるため、削除する場合はチェックを外すか「保存した認証情報を削除」を押してください。",
@@ -414,6 +429,7 @@ export const STRINGS = Object.freeze({
     "install.done": "完了しました。実機は {version} で動作し、BotBod設定で再起動します。",
 
     "manifest.invalid": "マニフェスト検証に失敗しました：{reason}",
+    "manifest.missing": "このボード（{board}）向けの書き込み用マニフェストが見つからないため、書き込みは無効化されています。",
     "manifest.nvsProtected": "書き込みをブロックしました：単一の 0x0 統合イメージまたは保護対象 NVS 領域 [0x9000, 0xf000) との重複が検出されたため、ペアリングとWi-Fi設定保護のため中断しました。",
 
     "stop.cancelled": "何もインストールされていません。実機は引き続き {version} で動作しています。",
@@ -517,6 +533,8 @@ export const STRINGS = Object.freeze({
     "status.device.last": "直前のコマンド",
 
     "flash.tooSmall": "このビルドには {needed} MB のフラッシュが必要ですが、このボードには {size} MB しかありません。正しいボードを選択したか確認してください。",
+    "flash.unknownSize": "このボードのフラッシュ容量を確認できません（必要容量: {needed} MB）。保護のため書き込みを中止しました。",
+    "flash.chipMismatch": "接続されたチップ（{detected}）が対象ビルド（{expected}）と一致しないため、書き込みを中止しました。",
 
     "footer.boot.before": "ボードが表示されない場合は ",
     "footer.boot.after": " を押しながらUSBを接続してください。",

@@ -79,6 +79,9 @@ static void console_task(void *arg) {
                     if (!handled) {
                         handled = botbod_wardrobe_handle_serial_cmd(line_buf, reply_buf, sizeof(reply_buf));
                     }
+                    if (!handled) {
+                        handled = botbod_net_handle_voice_serial_cmd(line_buf, reply_buf, sizeof(reply_buf));
+                    }
                     if (!handled && strcmp(line_buf, ">talk_start") == 0) {
                         botbod_app_poke_activity();
                         botbod_app_set_talking_from_ui(true);

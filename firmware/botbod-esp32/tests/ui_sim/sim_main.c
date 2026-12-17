@@ -487,13 +487,36 @@ int botbod_board_get_mic_gain(void) {
     return s_mic_gain_db;
 }
 
+static bool s_mic_muted = false;
+
+void botbod_board_set_mic_muted(bool muted) {
+    s_mic_muted = muted;
+}
+
+bool botbod_board_get_mic_muted(void) {
+    return s_mic_muted;
+}
+
 float botbod_board_get_audio_level(void) {
     return s_audio_level;
+}
+
+int64_t botbod_board_get_last_speaker_write_ms(void) {
+    return -100000LL;
 }
 
 bool botbod_board_is_speaker_recent(int64_t window_ms) {
     (void)window_ms;
     return false;
+}
+
+void botbod_board_clear_speaker_recent(void) {
+}
+
+int botbod_board_audio_drain_rx(int16_t *pcm_scratch, size_t max_samples) {
+    (void)pcm_scratch;
+    (void)max_samples;
+    return 0;
 }
 
 /* ---------------- botbod_app_shared.h：串口控制台 ---------------- */
@@ -593,6 +616,101 @@ bool botbod_net_is_wifi_connected(void) {
 
 bool botbod_net_is_ws_connected(void) {
     return s_ws_connected;
+}
+
+bool botbod_net_is_voice_tx_busy(void) {
+    return s_talking;
+}
+
+bool botbod_net_can_start_voice_session(void) {
+    return false;
+}
+
+bool botbod_net_is_voice_session_active(void) {
+    return false;
+}
+
+bool botbod_net_is_voice_session_open(void) {
+    return false;
+}
+
+bool botbod_net_is_voice_session_echo_gated(void) {
+    return false;
+}
+
+botbod_pwr_home_action_t botbod_net_decide_home_pwr_action(bool turn_talking, bool mic_muted) {
+    (void)turn_talking;
+    (void)mic_muted;
+    return BOTBOD_PWR_ACT_NONE;
+}
+
+bool botbod_net_open_voice_session(void) {
+    return false;
+}
+
+bool botbod_net_barge_in_voice_session(const char *reason) {
+    (void)reason;
+    return false;
+}
+
+void botbod_net_close_voice_session(const char *reason) {
+    (void)reason;
+}
+
+bool botbod_net_voice_session_eval_uplink(bool *out_echo_gated) {
+    if (out_echo_gated) {
+        *out_echo_gated = false;
+    }
+    return false;
+}
+
+void botbod_net_voice_session_poll_timeout(void) {
+}
+
+bool botbod_net_handle_voice_serial_cmd(const char *line, char *reply_buf, size_t reply_cap) {
+    (void)line;
+    (void)reply_buf;
+    (void)reply_cap;
+    return false;
+}
+
+bool botbod_net_is_audio_rx_playing(void) {
+    return false;
+}
+
+void botbod_net_stop_audio_playback(void) {
+}
+
+void botbod_net_stop_audio_with_receipt(bool by_user) {
+    sim_stub_trace("停止下行音频播报 (by_user=%d)", by_user ? 1 : 0);
+}
+
+uint32_t botbod_net_get_audio_rx_buffered_ms(void) {
+    return 0u;
+}
+
+uint32_t botbod_net_get_audio_prebuf_ms(void) {
+    return BOTBOD_AUDIO_PREBUF_DEF_MS;
+}
+
+bool botbod_net_get_playout_progress(botbod_audio_playout_progress_t *out) {
+    if (!out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->sample_rate_hz = 16000u;
+    out->prebuf_ms = BOTBOD_AUDIO_PREBUF_DEF_MS;
+    out->rebuf_ms = BOTBOD_AUDIO_REBUF_DEF_MS;
+    out->short_eos_immediate = true;
+    return true;
+}
+
+void botbod_net_send_proactive_notice_ack(const botbod_proactive_notice_t *notice,
+                                          const char *ack_text) {
+    sim_stub_trace("主动通知用户已阅确认 (notice=%s, job=%s, ack=%s)",
+                   (notice && notice->notice_id[0]) ? notice->notice_id : "-",
+                   (notice && notice->job_id[0]) ? notice->job_id : "-",
+                   (ack_text && ack_text[0]) ? ack_text : "-");
 }
 
 bool botbod_net_is_provisioned(void) {
@@ -1116,6 +1234,31 @@ void botbod_app_apply_setting_mic_gain(int db) {
     botbod_board_set_mic_gain(db);
     botbod_net_nvs_set_int("bb_mic_gain", db);
     botbod_ui_menu_sync_settings();
+}
+
+bool botbod_app_get_mic_muted(void) {
+    return botbod_board_get_mic_muted();
+}
+
+void botbod_app_set_mic_muted(bool muted) {
+    botbod_board_set_mic_muted(muted);
+}
+
+void botbod_app_apply_setting_mic_muted(bool muted) {
+    botbod_app_set_mic_muted(muted);
+    botbod_net_nvs_set_int("bb_mic_mute", muted ? 1 : 0);
+    botbod_ui_menu_sync_settings();
+}
+
+void botbod_app_get_mic_gate_counters(uint32_t *out_capture_frames,
+                                      uint32_t *out_ambient_probes,
+                                      uint32_t *out_uplink_frames) {
+    if (out_capture_frames) *out_capture_frames = 0u;
+    if (out_ambient_probes) *out_ambient_probes = 0u;
+    if (out_uplink_frames) *out_uplink_frames = 0u;
+}
+
+void botbod_net_clear_voice_tx_queue(void) {
 }
 
 bool botbod_app_apply_setting_avatar(const char *pack_id) {

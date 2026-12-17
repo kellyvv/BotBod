@@ -110,6 +110,18 @@ class SessionMemoryStore:
                     )
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS remote_bot_sessions (
+                        node_id TEXT NOT NULL,
+                        bot_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        remote_session_id TEXT NOT NULL,
+                        updated_at_ms INTEGER NOT NULL,
+                        PRIMARY KEY (node_id, bot_id, session_id)
+                    )
+                    """
+                )
                 conn.execute("COMMIT;")
             except sqlite3.Error:
                 try:
@@ -310,6 +322,13 @@ class SessionMemoryStore:
                     """,
                     (node_id, bot_id, session_id),
                 )
+                conn.execute(
+                    """
+                    DELETE FROM remote_bot_sessions
+                    WHERE node_id = ? AND bot_id = ? AND session_id = ?
+                    """,
+                    (node_id, bot_id, session_id),
+                )
                 deleted = int(cur.rowcount or 0)
                 conn.execute("COMMIT;")
                 return deleted
@@ -376,6 +395,158 @@ class SessionMemoryStore:
     async def aset_active_bot(self, node_id: str, bot_id: str) -> None:
         """异步持久化设备激活 Bot。"""
         await asyncio.to_thread(self.set_active_bot, node_id, bot_id)
+
+    def get_remote_session_id(
+        self,
+        node_id: str,
+        bot_id: str,
+        session_id: str,
+    ) -> str | None:
+        """按 (node_id, bot_id, session_id) 隔离作用域读取已持久化的云端会话标识。"""
+        safe_node = sanitize_core_text(node_id).strip()
+        safe_bot = sanitize_core_text(bot_id).strip()
+        safe_sess = sanitize_core_text(session_id).strip()
+        if not safe_node or not safe_bot or not safe_sess:
+            return None
+        with self._lock:
+            conn, should_close = self._acquire_conn()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT remote_session_id
+                    FROM remote_bot_sessions
+                    WHERE node_id = ? AND bot_id = ? AND session_id = ?
+                    """,
+                    (safe_node, safe_bot, safe_sess),
+                ).fetchone()
+                if row is None:
+                    return None
+                val = str(row["remote_session_id"] or "").strip()
+                return val or None
+            finally:
+                if should_close:
+                    conn.close()
+
+    async def aget_remote_session_id(
+        self,
+        node_id: str,
+        bot_id: str,
+        session_id: str,
+    ) -> str | None:
+        """异步读取隔离作用域下的云端会话标识。"""
+        return await asyncio.to_thread(
+            self.get_remote_session_id,
+            node_id,
+            bot_id,
+            session_id,
+        )
+
+    def set_remote_session_id(
+        self,
+        node_id: str,
+        bot_id: str,
+        session_id: str,
+        remote_session_id: str,
+    ) -> None:
+        """原子持久化 (node_id, bot_id, session_id) 对应的云端会话标识（如 conversation_id）。"""
+        safe_node = sanitize_core_text(node_id).strip()
+        safe_bot = sanitize_core_text(bot_id).strip()
+        safe_sess = sanitize_core_text(session_id).strip()
+        safe_remote = sanitize_core_text(str(remote_session_id or "")).strip()
+        if not safe_node or not safe_bot or not safe_sess or not safe_remote:
+            return
+        ts = _now_ms()
+        with self._lock:
+            conn, should_close = self._acquire_conn()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                conn.execute(
+                    """
+                    INSERT INTO remote_bot_sessions (
+                        node_id, bot_id, session_id, remote_session_id, updated_at_ms
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(node_id, bot_id, session_id) DO UPDATE SET
+                        remote_session_id = excluded.remote_session_id,
+                        updated_at_ms = excluded.updated_at_ms
+                    """,
+                    (safe_node, safe_bot, safe_sess, safe_remote, ts),
+                )
+                conn.execute("COMMIT;")
+            except sqlite3.Error:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                if should_close:
+                    conn.close()
+
+    async def aset_remote_session_id(
+        self,
+        node_id: str,
+        bot_id: str,
+        session_id: str,
+        remote_session_id: str,
+    ) -> None:
+        """异步持久化云端会话标识。"""
+        await asyncio.to_thread(
+            self.set_remote_session_id,
+            node_id,
+            bot_id,
+            session_id,
+            remote_session_id,
+        )
+
+    def delete_remote_session_id(
+        self,
+        node_id: str,
+        bot_id: str,
+        session_id: str,
+    ) -> int:
+        """删除指定 (node_id, bot_id, session_id) 对应的失效云端会话标识。"""
+        safe_node = sanitize_core_text(node_id).strip()
+        safe_bot = sanitize_core_text(bot_id).strip()
+        safe_sess = sanitize_core_text(session_id).strip()
+        if not safe_node or not safe_bot or not safe_sess:
+            return 0
+        with self._lock:
+            conn, should_close = self._acquire_conn()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                cur = conn.execute(
+                    """
+                    DELETE FROM remote_bot_sessions
+                    WHERE node_id = ? AND bot_id = ? AND session_id = ?
+                    """,
+                    (safe_node, safe_bot, safe_sess),
+                )
+                deleted = int(cur.rowcount or 0)
+                conn.execute("COMMIT;")
+                return deleted
+            except sqlite3.Error:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                if should_close:
+                    conn.close()
+
+    async def adelete_remote_session_id(
+        self,
+        node_id: str,
+        bot_id: str,
+        session_id: str,
+    ) -> int:
+        """异步删除指定作用域的云端会话标识。"""
+        return await asyncio.to_thread(
+            self.delete_remote_session_id,
+            node_id,
+            bot_id,
+            session_id,
+        )
 
     def close(self) -> None:
         """释放内存连接（文件连接在每次事务后即时关闭）。"""

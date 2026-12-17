@@ -103,6 +103,83 @@ if [[ "${PACK_WEB}" -eq 1 ]]; then
             "${OUT_DIR}" \
             "BotBod Waveshare ESP32-S3-Touch-AMOLED-1.75C"
     fi
+
+    # 若当前刷机包目录已包含角色画廊清单（avatars/catalog.json），自动同步全部 20 份角色清单的固件分片大小与版本号并过 NVS 保护校验
+    if [[ -f "${OUT_DIR}/avatars/catalog.json" ]]; then
+        echo "[信息] 正在同步角色画廊刷机清单与固件分片大小: ${OUT_DIR}/avatars"
+        "${PY_BIN}" - "${REPO_ROOT}" "${OUT_DIR}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+repo_root = Path(sys.argv[1])
+out_dir = Path(sys.argv[2])
+sys.path.insert(0, str(repo_root / "web"))
+from make_manifest import validate_manifest_dict  # noqa: E402
+
+base_manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+fw_version = str(base_manifest["version"])
+min_flash_bytes = int(base_manifest["min_flash_bytes"])
+chip_family = str(base_manifest["builds"][0]["chipFamily"])
+fw_parts = list(base_manifest["builds"][0]["parts"])
+fw_size_bytes = sum(int(p["size"]) for p in fw_parts)
+fw_size_mb = round(fw_size_bytes / (1024.0 * 1024.0), 2)
+
+catalog_path = out_dir / "avatars" / "catalog.json"
+catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+nvs_range = catalog.get("nvs_range") or [0x11000, 0x1D000]
+nvs_ranges = [(int(nvs_range[0]), int(nvs_range[1]))]
+pt_offset = int(catalog.get("partition_table_offset") or 0x10000)
+
+catalog["firmware_version"] = fw_version
+catalog["fw_size_bytes"] = fw_size_bytes
+catalog["fw_size_mb"] = fw_size_mb
+catalog["min_flash_bytes"] = min_flash_bytes
+
+for role in catalog.get("avatars", []):
+    bbdv_name = str(role["bbdv_file"])
+    bbdv_size = (out_dir / bbdv_name).stat().st_size
+    media_offset = int(role.get("media_offset") or 0xC20000)
+    size_mb = round(bbdv_size / (1024.0 * 1024.0), 2)
+    est_sec = int(role.get("est_flash_sec") or max(10, int(round(size_mb / 0.148))))
+    role["est_full_flash_sec"] = max(est_sec + 5, int(round((size_mb + fw_size_mb) / 0.148)))
+
+    media_path = out_dir / role["media_manifest"]
+    if media_path.is_file():
+        mm = json.loads(media_path.read_text(encoding="utf-8"))
+        mm["version"] = fw_version
+        mm["min_flash_bytes"] = min_flash_bytes
+        validate_manifest_dict(
+            mm,
+            nvs_ranges=nvs_ranges,
+            part_sizes={f"../{bbdv_name}": bbdv_size},
+            partition_table_offset=pt_offset,
+        )
+        media_path.write_text(json.dumps(mm, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    full_path = out_dir / role["full_manifest"]
+    if full_path.is_file():
+        fm = json.loads(full_path.read_text(encoding="utf-8"))
+        fm["version"] = fw_version
+        fm["min_flash_bytes"] = min_flash_bytes
+        full_parts = [
+            {"path": f"../{p['path']}", "offset": int(p["offset"]), "size": int(p["size"])}
+            for p in fw_parts
+        ]
+        full_parts.append({"path": f"../{bbdv_name}", "offset": media_offset, "size": bbdv_size})
+        full_parts.sort(key=lambda item: int(item["offset"]))
+        fm["builds"] = [{"chipFamily": chip_family, "parts": full_parts}]
+        validate_manifest_dict(
+            fm,
+            nvs_ranges=nvs_ranges,
+            part_sizes={str(p["path"]): int(p["size"]) for p in full_parts},
+            partition_table_offset=pt_offset,
+        )
+        full_path.write_text(json.dumps(fm, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+catalog_path.write_text(json.dumps(catalog, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+PY
+    fi
 fi
 
 echo "[完成] BotBod 纯自主 ESP32-S3 固件构建成功！"

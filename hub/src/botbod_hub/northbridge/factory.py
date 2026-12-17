@@ -66,6 +66,7 @@ def instantiate_northbridge_adapter(
     inbox: HardwareVoiceInbox | None = None,
     registry: RecipeRegistry | None = None,
     has_active_listener: Callable[[str], bool] | None = None,
+    memory_store: Any | None = None,
 ) -> Any:
     """依据驱动标识与声明式配方实例化对应的北桥协议引擎。"""
     clean_driver = (driver or (recipe.driver if recipe else "")).strip().lower()
@@ -89,7 +90,12 @@ def instantiate_northbridge_adapter(
             clean_driver = recipe.driver
 
     if clean_driver == "http-declarative":
-        return HttpDeclarativeDriver(bot_id=bot_id, config=cfg, recipe=recipe)
+        return HttpDeclarativeDriver(
+            bot_id=bot_id,
+            config=cfg,
+            recipe=recipe,
+            memory_store=memory_store,
+        )
     if clean_driver == "a2a":
         return A2ADriver(bot_id=bot_id, config=cfg)
     if clean_driver == "acp-local":

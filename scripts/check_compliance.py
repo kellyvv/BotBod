@@ -31,6 +31,9 @@ EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
     }
 )
 
+# 仅在扫描根目录顶层排除被 .gitignore 忽略的运行时与本地暂存目录（绝不放过源码子树中的同名目录）
+ROOT_EXCLUDED_DIR_NAMES: frozenset[str] = frozenset({"var"})
+
 # 规则编号常量（R4 通过拼接避免自身标识符命中正则）
 _RULE_R1 = "R1-AVATAR"
 _RULE_R2 = "R2-WAKEWORD"
@@ -669,17 +672,21 @@ def _detect_utf16_candidates_with_fragments(
     slide_fragments: list[str] = []
     seen_slide_frags: set[str] = set()
     if b"\x00" in scan_bytes:
-        # 局部滑窗特征保底：按偏移分别去重收集，不与全文件评分集合互斥跳过，且无数量上限截断
+        # 局部滑窗特征保底：按偏移分别去重收集，不与全文件评分集合互斥跳过，且无数量上限截断；
+        # 对于 >256 KiB 且未通过全文件 UTF-16 评分的大体积纯二进制资产，仅保留滑窗片段视图，
+        # 避免将数十 MB 压缩媒体反复整文件盲解为乱码字符串导致合规扫描超时。
+        allow_full_slide_decode = has_bom or bool(scored) or len(raw) <= 256 * 1024
         for enc, slide_re in (
             ("utf-16-le", _UTF16LE_SLIDE_RE),
             ("utf-16-be", _UTF16BE_SLIDE_RE),
         ):
             by_offset = _find_utf16_slide_matches_by_offset(scan_bytes, slide_re, enc)
             for rel_offset in sorted(by_offset):
-                abs_pair = (enc, scan_base + rel_offset)
-                if abs_pair not in seen_pairs:
-                    candidates.append(abs_pair)
-                    seen_pairs.add(abs_pair)
+                if allow_full_slide_decode:
+                    abs_pair = (enc, scan_base + rel_offset)
+                    if abs_pair not in seen_pairs:
+                        candidates.append(abs_pair)
+                        seen_pairs.add(abs_pair)
                 for frag in by_offset[rel_offset]:
                     if frag not in seen_slide_frags:
                         seen_slide_frags.add(frag)
@@ -705,6 +712,19 @@ def _is_likely_text_with_nulls(raw: bytes, rel_path: Path | None) -> bool:
     if rel_path is not None and _is_known_text_path(rel_path):
         return True
 
+    # 超大非文本后缀文件先取首/中/尾三段快速判别，避免对数十 MB 压缩媒体做全量正则替换
+    if len(raw) > 131072:
+        seg = 16384
+        mid = (len(raw) // 2) - (seg // 2)
+        sample_raw = raw[:seg] + raw[mid : mid + seg] + raw[-seg:]
+        sample_stripped = sample_raw.replace(b"\x00", b"")
+        if not sample_stripped:
+            return False
+        sample_dec = sample_stripped.decode("utf-8", errors="replace")
+        sample_good = len(_BAD_TEXT_CHAR_RE.sub("", sample_dec))
+        if (sample_good / len(sample_dec)) < 0.70:
+            return False
+
     stripped = raw.replace(b"\x00", b"")
     if not stripped:
         return False
@@ -713,8 +733,66 @@ def _is_likely_text_with_nulls(raw: bytes, rel_path: Path | None) -> bool:
     return (good_chars / len(decoded)) >= 0.85
 
 
+_LARGE_FAST_SKIP_THRESHOLD_BYTES = 256 * 1024
+# C 级 bytes.find 极速必要特征表（ASCII + UTF-16LE/BE，均已小写化）
+_SUSPICIOUS_ASCII_NEEDLES: tuple[bytes, ...] = (
+    _AVATAR_BRAND.encode("ascii"),
+    _OLD_ANIM.encode("ascii"),
+    b"ava" + b"tar/",
+    b"muse",
+    b"private key",
+    _DEV_PEM_NAME.encode("ascii"),
+    _CODEC_BASE.encode("ascii"),
+    _TOKEN_PFX.encode("ascii"),
+    b"meta.ai",
+    b"metaaivm",
+)
+_SUSPICIOUS_UTF16_NEEDLES: tuple[bytes, ...] = tuple(
+    needle
+    for token in (
+        _AVATAR_BRAND,
+        _OLD_ANIM,
+        "ava" + "tar/",
+        "muse",
+        "private",
+        _DEV_PEM_NAME[:8],
+        _CODEC_BASE,
+        _TOKEN_PFX,
+        "meta.ai",
+        "metaaivm",
+    )
+    for needle in (
+        token.encode("utf-16-le"),
+        token.encode("utf-16-be"),
+    )
+)
+
+
+def _raw_contains_suspicious_needle(raw: bytes) -> bool:
+    """使用纯 C 级子串搜索快筛超大文件，严格覆盖 ASCII、UTF-16 及任意空字节穿插形式。"""
+    raw_lower = raw.lower()
+    if any(needle in raw_lower for needle in _SUSPICIOUS_ASCII_NEEDLES):
+        return True
+    if b"\x00" in raw_lower:
+        if any(needle in raw_lower for needle in _SUSPICIOUS_UTF16_NEEDLES):
+            return True
+        # 剥离全部空字节后再次做 C 级匹配，彻底杜绝奇偶错位或非均匀空字节穿插绕过快筛
+        stripped = raw_lower.replace(b"\x00", b"")
+        if any(needle in stripped for needle in _SUSPICIOUS_ASCII_NEEDLES):
+            return True
+    return False
+
+
 def _decode_text_views(raw: bytes, rel_path: Path | None = None) -> list[str]:
     """提取用于合规扫描的文本视图列表；纯二进制图像或模型文件返回空列表。"""
+    # 大体积文件（>256 KiB）先做一次 C 级原始字节必要特征快筛（含 ASCII + UTF-16LE/BE）：
+    # 若全文件原始字节均不含任何规则必要关键词特征，则不可能命中文本级违规，直接跳过昂贵解码。
+    if (
+        len(raw) > _LARGE_FAST_SKIP_THRESHOLD_BYTES
+        and not (rel_path is not None and _is_known_text_path(rel_path) and b"\x00" in raw)
+        and not _raw_contains_suspicious_needle(raw)
+    ):
+        return []
     has_bom, utf16_candidates, slide_fragments = _detect_utf16_candidates_with_fragments(raw)
     if not has_bom and b"\x00" not in raw:
         encoding = "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8"
@@ -816,8 +894,10 @@ def _scan_text_violations(
                 )
                 break
 
-    # R2 文本与配置检查
-    if _WW_ENABLE_RE.search(text) or (not is_md and _WW_DEFINE_NOVAL_RE.search(text)):
+    # R2 文本与配置检查（先以必要子串 O(n) 快筛，与正则语义 100% 严格等价）
+    if "muse_wakeword" in lowered and (
+        _WW_ENABLE_RE.search(text) or (not is_md and _WW_DEFINE_NOVAL_RE.search(text))
+    ):
         violations.append(
             ComplianceViolation(
                 rule_id=_RULE_R2,
@@ -830,7 +910,9 @@ def _scan_text_violations(
             )
         )
     if not is_md and (
-        _WW_PTE in lowered or _WW_JSON in lowered or _WW_PHRASE_RE.search(text)
+        _WW_PTE in lowered
+        or _WW_JSON in lowered
+        or (_WW_PHRASE in lowered and _WW_PHRASE_RE.search(text))
     ):
         violations.append(
             ComplianceViolation(
@@ -841,7 +923,7 @@ def _scan_text_violations(
         )
 
     # R3 多段 PEM 私钥原文与配置绑定检查
-    pem_matches = list(_PEM_PRIVATE_KEY_RE.finditer(text))
+    pem_matches = list(_PEM_PRIVATE_KEY_RE.finditer(text)) if "private key" in lowered else []
     if pem_matches:
         if is_md:
             violations.append(
@@ -878,7 +960,7 @@ def _scan_text_violations(
                 )
                 break
 
-    if _SIGNING_KEY_CONFIG_RE.search(text):
+    if _DEV_PEM_NAME in lowered and _SIGNING_KEY_CONFIG_RE.search(text):
         violations.append(
             ComplianceViolation(
                 rule_id=_RULE_R3,
@@ -889,7 +971,7 @@ def _scan_text_violations(
 
     # R4 文本标识符或文档构建指令检查
     if not is_md:
-        if _contains_forbidden_codec_identifier(
+        if _CODEC_BASE in lowered and _contains_forbidden_codec_identifier(
             text, allow_hex_escape=_supports_hex_byte_escape(rel_path)
         ):
             violations.append(
@@ -900,7 +982,7 @@ def _scan_text_violations(
                 )
             )
     else:
-        if _CODEC_MD_BUILD_RE.search(text):
+        if _CODEC_BASE in lowered and _CODEC_MD_BUILD_RE.search(text):
             violations.append(
                 ComplianceViolation(
                     rule_id=_RULE_R4,
@@ -910,7 +992,7 @@ def _scan_text_violations(
             )
 
     # R5 专有令牌与域名解绑检查
-    if _REAL_TOKEN_RE.search(text):
+    if _TOKEN_PFX in text and _REAL_TOKEN_RE.search(text):
         violations.append(
             ComplianceViolation(
                 rule_id=_RULE_R5,
@@ -921,7 +1003,7 @@ def _scan_text_violations(
     else:
         if not is_md:
             # 非隔离工程拦截前缀；含隔离目录在内的全部非 Markdown 源码均禁硬编码专有域名
-            if not in_meta_muse and _TOKEN_PFX_RE.search(text):
+            if not in_meta_muse and _TOKEN_PFX in text and _TOKEN_PFX_RE.search(text):
                 violations.append(
                     ComplianceViolation(
                         rule_id=_RULE_R5,
@@ -1423,6 +1505,12 @@ def run_compliance_scan(root: Path) -> ComplianceReport:
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
             if d in EXCLUDED_DIR_NAMES:
+                continue
+            if current_dir == resolved_root and d in ROOT_EXCLUDED_DIR_NAMES:
+                continue
+            # 排除固件工程下的构建产物目录（如 build_sf32lb52-* / build_test_*），绝不放过源码目录
+            rel_cur = current_dir.relative_to(resolved_root)
+            if rel_cur.parts and rel_cur.parts[0] == "firmware" and d.startswith("build_"):
                 continue
             dir_path = current_dir / d
             if dir_path.is_symlink():

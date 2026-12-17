@@ -3622,7 +3622,9 @@ static void avatar_worker_core0_task(void *arg) {
             uint32_t t_ms = (uint32_t)(esp_timer_get_time() / 1000LL);
             mood = botbod_app_get_mood();
             float level = botbod_board_get_audio_level();
-            bool talking = botbod_app_is_talking();
+            bool talking = botbod_app_is_talking() ||
+                           (botbod_net_is_voice_session_open() &&
+                            !botbod_net_is_voice_session_echo_gated());
 
             int off_y_q8 = 0;
             botbod_avatar_rect_t rects[2];
@@ -3723,7 +3725,9 @@ static void avatar_worker_core0_task(void *arg) {
         uint32_t t_ms = (uint32_t)(esp_timer_get_time() / 1000LL);
         mood = botbod_app_get_mood();
         float level = botbod_board_get_audio_level();
-        bool talking = botbod_app_is_talking();
+        bool talking = botbod_app_is_talking() ||
+                       (botbod_net_is_voice_session_open() &&
+                        !botbod_net_is_voice_session_echo_gated());
 
         int off_y_q8 = 0;
         botbod_avatar_rect_t rects[2];

@@ -33,6 +33,7 @@
 #define BOTBOD_NVS_KEY_AVATAR     "bb_avatar"
 #define BOTBOD_NVS_KEY_DND        "bb_dnd"
 #define BOTBOD_NVS_KEY_LANG       "bb_lang"
+#define BOTBOD_NVS_KEY_MIC_MUTE   "bb_mic_mute"
 #define BOTBOD_TOKEN_PREFIX       "bbsdk_"
 #define BOTBOD_TOKEN_PREFIX_LEN   6u
 
@@ -53,6 +54,7 @@ static int s_fb_mic_gain = 24;
 static char s_fb_avatar_pack[BOTBOD_AVATAR_PACK_MAX] = "starling-fluff";
 static bool s_fb_approval_preview = false;
 static bool s_fb_dnd = false;
+static bool s_fb_mic_muted = false;
 static char s_fb_lang[8] = "zh";
 
 #ifdef ESP_PLATFORM
@@ -584,6 +586,7 @@ bool botbod_serial_handle_line(const char *line, char *reply_buf,
         const char *apack = (ops && ops->on_avatar_pack_get) ? ops->on_avatar_pack_get() : s_fb_avatar_pack;
         const char *outfit_id = (ops && ops->on_outfit_id_get) ? ops->on_outfit_id_get() : "default";
         bool dnd = (ops && ops->on_dnd_get) ? ops->on_dnd_get() : s_fb_dnd;
+        bool mic_muted = (ops && ops->on_mic_mute_get) ? ops->on_mic_mute_get() : s_fb_mic_muted;
         const char *lang = (ops && ops->on_lang_get) ? ops->on_lang_get() : s_fb_lang;
         char hub[BOTBOD_HUB_URL_MAX] = "";
         if (ops && ops->nvs_get_str) {
@@ -595,7 +598,7 @@ bool botbod_serial_handle_line(const char *line, char *reply_buf,
                  "@status {\"node_id\":\"%s\",\"board\":\"%s\",\"protocol\":\"bbp_lite\","
                  "\"wifi\":%s,\"ws\":%s,\"provisioned\":%s,\"hub\":\"%s\","
                  "\"active_bot\":\"%s\",\"avatar_pack\":\"%s\",\"outfit_id\":\"%s\","
-                 "\"dnd\":%s,\"lang\":\"%s\","
+                 "\"dnd\":%s,\"mic_muted\":%s,\"lang\":\"%s\","
                  "\"device\":{\"brightness\":%d,\"sleep\":%d,\"volume\":%d,"
                  "\"speaker\":%s,\"mic_gain\":%d}}",
                  nid, bid,
@@ -607,6 +610,7 @@ bool botbod_serial_handle_line(const char *line, char *reply_buf,
                  apack ? apack : "starling-fluff",
                  (outfit_id && outfit_id[0]) ? outfit_id : "default",
                  dnd ? "true" : "false",
+                 mic_muted ? "true" : "false",
                  (lang && lang[0]) ? lang : "zh",
                  br, slp, vol, spk ? "true" : "false", mg);
         prov_unlock();
@@ -901,6 +905,24 @@ bool botbod_serial_handle_line(const char *line, char *reply_buf,
         return true;
     }
 
+    if (strncmp(cmd, "mic_mute=", 9) == 0) {
+        const char *raw = cmd + 9;
+        bool muted = false;
+        if (!parse_strict_bool(raw, &muted)) {
+            snprintf(reply_buf, reply_cap, "cmd mic_mute=%s -> error", raw);
+            prov_unlock();
+            return true;
+        }
+        s_fb_mic_muted = muted;
+        save_int_nvs(ops, BOTBOD_NVS_KEY_MIC_MUTE, muted ? 1 : 0);
+        if (ops && ops->on_mic_mute_set) {
+            ops->on_mic_mute_set(muted);
+        }
+        snprintf(reply_buf, reply_cap, "cmd mic_mute=%d -> ok", muted ? 1 : 0);
+        prov_unlock();
+        return true;
+    }
+
     /* 扩展持久化设置：夜间免打扰开关（dnd）与圆屏界面语言（lang=zh|en） */
     if (strncmp(cmd, "dnd=", 4) == 0) {
         const char *raw = cmd + 4;
@@ -1138,18 +1160,23 @@ botbod_activate_result_t botbod_activate_step(uint32_t *out_backoff_ms) {
             /* 自动发现并激活成功后将解析到的可达地址写入 NVS 供后续 WS 建连复用 */
             ops->nvs_set_str(BOTBOD_NVS_KEY_HUB_URL, hub_url);
         }
+        bool saved = true;
         if (ops->set_token_pair) {
-            ops->set_token_pair(access_tok, refresh_tok, expires_in);
+            saved = ops->set_token_pair(access_tok, refresh_tok, expires_in);
         }
         wipe_mem(access_tok, sizeof(access_tok));
         wipe_mem(refresh_tok, sizeof(refresh_tok));
-        s_backoff_idx = 0;
-        prov_unlock();
-        return BOTBOD_ACT_MINT_OK;
+        if (saved) {
+            s_backoff_idx = 0;
+            prov_unlock();
+            return BOTBOD_ACT_MINT_OK;
+        }
+        /* NVS 写入失败时回落指数退避，严禁 200ms 紧循环反复请求 /device_token/mint */
+        status = -1;
+    } else {
+        wipe_mem(access_tok, sizeof(access_tok));
+        wipe_mem(refresh_tok, sizeof(refresh_tok));
     }
-
-    wipe_mem(access_tok, sizeof(access_tok));
-    wipe_mem(refresh_tok, sizeof(refresh_tok));
 
     if (status == 401 || status == 403) {
         s_auth_stopped = true;
@@ -1269,4 +1296,267 @@ bool botbod_portal_apply_form_lang(const botbod_portal_form_t *form, bool is_en,
 bool botbod_portal_apply_form(const botbod_portal_form_t *form,
                               char *err_buf, size_t err_cap) {
     return botbod_portal_apply_form_lang(form, false, err_buf, err_cap);
+}
+
+/* ---------------- 令牌 HTTP 状态码解析与 WSS 断连/刷新退避纯 C 策略 ---------------- */
+static const uint32_t k_ws_backoff_ms[] = {2000u, 4000u, 8000u, 15000u, 30000u, 60000u};
+static const uint32_t k_refresh_backoff_ms[] = {15000u, 30000u, 60000u, 120000u, 300000u};
+
+static uint64_t sat_add_u64(uint64_t base, uint64_t delta) {
+    return (delta > UINT64_MAX - base) ? UINT64_MAX : (base + delta);
+}
+
+static uint64_t clamp_token_ttl_s(int64_t expires_in_s) {
+    const int64_t k_max_ttl_s = 86400LL * 365LL;
+    if (expires_in_s < 120LL) {
+        return 3600ULL;
+    }
+    if (expires_in_s > k_max_ttl_s) {
+        return (uint64_t)k_max_ttl_s;
+    }
+    return (uint64_t)expires_in_s;
+}
+
+static void pick_earlier_wait(uint64_t target_ms, uint64_t now_ms, uint32_t *io_wait) {
+    uint32_t rem = 50u;
+    if (target_ms > now_ms) {
+        uint64_t diff = target_ms - now_ms;
+        rem = (diff > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)diff;
+        if (rem < 50u) {
+            rem = 50u;
+        }
+    }
+    if (rem < *io_wait) {
+        *io_wait = rem;
+    }
+}
+
+int botbod_http_resolve_status(bool perform_ok, bool headers_complete, int raw_status) {
+    if (raw_status < 100 || raw_status > 599) {
+        return -1;
+    }
+    if (perform_ok) {
+        return raw_status;
+    }
+    /* ESP-IDF 对无 WWW-Authenticate 或 Bearer 挑战头的 401 会返回 ESP_ERR_NOT_SUPPORTED，
+     * 禁用内置认证重试时会返回 ESP_FAIL；只要响应头已完整接收，3xx/4xx/5xx 须保留真实状态码。
+     * 1xx/2xx 若 perform 失败表示正文未收全或协议中断，必须返回 -1 严防截断 JSON 误签。 */
+    if (headers_complete && raw_status >= 300) {
+        return raw_status;
+    }
+    return -1;
+}
+
+void botbod_net_retry_init(botbod_net_retry_t *st) {
+    if (!st) {
+        return;
+    }
+    memset(st, 0, sizeof(*st));
+}
+
+void botbod_net_retry_on_token_pair(botbod_net_retry_t *st, uint64_t now_ms, int64_t expires_in_s) {
+    if (!st) {
+        return;
+    }
+    memset(st, 0, sizeof(*st));
+    uint64_t ttl_s = clamp_token_ttl_s(expires_in_s);
+    st->token_expires_ms = sat_add_u64(now_ms, ttl_s * 1000ULL);
+}
+
+void botbod_net_retry_on_pairing_cleared(botbod_net_retry_t *st, bool keep_auth_stopped) {
+    if (!st) {
+        return;
+    }
+    memset(st, 0, sizeof(*st));
+    st->auth_stopped = keep_auth_stopped;
+}
+
+void botbod_net_retry_on_wifi_got_ip(botbod_net_retry_t *st) {
+    if (!st || st->auth_stopped) {
+        /* 已被云端明确 401/403 拒绝的凭据不因 Wi-Fi 闪断恢复而重新发起重连风暴 */
+        return;
+    }
+    st->ws_backoff_idx = 0u;
+    st->ws_next_ms = 0ULL;
+    st->refresh_backoff_idx = 0u;
+    st->refresh_next_ms = 0ULL;
+}
+
+void botbod_net_retry_on_ws_connected(botbod_net_retry_t *st) {
+    if (!st) {
+        return;
+    }
+    /* 不在此处清零 ws_backoff_idx，防止刚连上即被秒踢时退化为 2 秒紧循环；
+     * 仅当在线持续达到稳定阈值后在 on_ws_closed 中重置退避档位。 */
+    st->auth_stopped = false;
+    st->refresh_needed = false;
+    st->refresh_auth_rejected = false;
+    st->refresh_backoff_idx = 0u;
+    st->refresh_next_ms = 0ULL;
+    st->ws_next_ms = 0ULL;
+}
+
+void botbod_net_retry_on_ws_closed(botbod_net_retry_t *st,
+                                   uint64_t now_ms,
+                                   int http_status,
+                                   bool stable_session,
+                                   bool is_handshake_err,
+                                   int consec_errors) {
+    if (!st) {
+        return;
+    }
+    if (st->auth_stopped) {
+        return;
+    }
+    bool is_auth_reject = (http_status == 401 || http_status == 403);
+    if (!is_auth_reject && stable_session) {
+        st->ws_backoff_idx = 0u;
+    }
+    size_t n_ws = sizeof(k_ws_backoff_ms) / sizeof(k_ws_backoff_ms[0]);
+    uint32_t delay_ms = k_ws_backoff_ms[st->ws_backoff_idx < n_ws ? st->ws_backoff_idx : (n_ws - 1u)];
+    if ((size_t)st->ws_backoff_idx + 1u < n_ws) {
+        st->ws_backoff_idx++;
+    }
+    uint64_t next_ws = sat_add_u64(now_ms, delay_ms);
+    if (!(st->refresh_needed && st->refresh_auth_rejected && st->ws_next_ms > next_ws)) {
+        st->ws_next_ms = next_ws;
+    }
+
+    if (is_auth_reject) {
+        /* 仅标记需要刷新且严守已有 refresh_next_ms 冷却，绝不穿透冷却引发高频刷新风暴 */
+        st->refresh_needed = true;
+        st->refresh_auth_rejected = true;
+    } else if (is_handshake_err && consec_errors >= 2) {
+        st->refresh_needed = true;
+    }
+}
+
+bool botbod_net_retry_should_refresh(const botbod_net_retry_t *st,
+                                     uint64_t now_ms,
+                                     bool *out_forced,
+                                     bool *out_auth_rejected) {
+    if (out_forced) {
+        *out_forced = false;
+    }
+    if (out_auth_rejected) {
+        *out_auth_rejected = false;
+    }
+    if (!st || st->auth_stopped) {
+        return false;
+    }
+    if (now_ms < st->refresh_next_ms) {
+        return false;
+    }
+    if (st->refresh_needed) {
+        if (out_forced) {
+            *out_forced = true;
+        }
+        if (out_auth_rejected) {
+            *out_auth_rejected = st->refresh_auth_rejected;
+        }
+        return true;
+    }
+    if (st->token_expires_ms > 0ULL) {
+        uint64_t due = (st->token_expires_ms > 120000ULL) ? (st->token_expires_ms - 120000ULL) : 0ULL;
+        if (now_ms >= due) {
+            return true;
+        }
+    }
+    return false;
+}
+
+botbod_refresh_action_t botbod_net_retry_on_refresh_result(botbod_net_retry_t *st,
+                                                           uint64_t now_ms,
+                                                           int http_status,
+                                                           bool has_valid_pair,
+                                                           int64_t expires_in_s,
+                                                           bool missing_refresh_token,
+                                                           bool was_auth_rejected) {
+    if (!st) {
+        return BOTBOD_REFRESH_ACT_NONE;
+    }
+    st->refresh_needed = false;
+    st->refresh_auth_rejected = false;
+
+    if (missing_refresh_token) {
+        if (was_auth_rejected) {
+            st->auth_stopped = true;
+            return BOTBOD_REFRESH_ACT_CLEAR_AUTH;
+        }
+        st->refresh_next_ms = sat_add_u64(now_ms, 300000ULL);
+        return BOTBOD_REFRESH_ACT_RETRY_BACKOFF;
+    }
+    if (http_status == 200 && has_valid_pair) {
+        botbod_net_retry_on_token_pair(st, now_ms, expires_in_s);
+        return BOTBOD_REFRESH_ACT_UPDATED;
+    }
+    if (http_status == 401 || http_status == 403) {
+        st->auth_stopped = true;
+        return BOTBOD_REFRESH_ACT_CLEAR_AUTH;
+    }
+
+    size_t n_ref = sizeof(k_refresh_backoff_ms) / sizeof(k_refresh_backoff_ms[0]);
+    uint32_t delay_ms = k_refresh_backoff_ms[st->refresh_backoff_idx < n_ref ? st->refresh_backoff_idx : (n_ref - 1u)];
+    if ((size_t)st->refresh_backoff_idx + 1u < n_ref) {
+        st->refresh_backoff_idx++;
+    }
+    st->refresh_next_ms = sat_add_u64(now_ms, delay_ms);
+    if (was_auth_rejected) {
+        /* 已知访问令牌被 401/403 拒绝：冷却期间禁止拿旧令牌再撞 WSS，待冷却结束优先重试刷新 */
+        st->refresh_needed = true;
+        st->refresh_auth_rejected = true;
+        st->ws_next_ms = st->refresh_next_ms;
+    }
+    return BOTBOD_REFRESH_ACT_RETRY_BACKOFF;
+}
+
+bool botbod_net_retry_can_connect_ws(const botbod_net_retry_t *st, uint64_t now_ms) {
+    if (!st || st->auth_stopped) {
+        return false;
+    }
+    if (st->refresh_needed && st->refresh_auth_rejected) {
+        return false;
+    }
+    return now_ms >= st->ws_next_ms;
+}
+
+uint32_t botbod_net_retry_next_wait_ms(const botbod_net_retry_t *st,
+                                       uint64_t now_ms,
+                                       bool wifi_connected,
+                                       bool provisioned,
+                                       bool ws_running,
+                                       uint32_t activate_backoff_ms,
+                                       bool softap_active) {
+    uint32_t idle_cap = softap_active ? 3000u : 30000u;
+    if (!provisioned) {
+        if (activate_backoff_ms > 0u) {
+            uint32_t w = activate_backoff_ms < 50u ? 50u : activate_backoff_ms;
+            if (softap_active && w > 3000u) {
+                return 3000u;
+            }
+            return w > 60000u ? 60000u : w;
+        }
+        return idle_cap;
+    }
+    uint32_t wait = idle_cap;
+    if (!wifi_connected || !st || st->auth_stopped) {
+        return wait;
+    }
+    if (!ws_running) {
+        if (st->refresh_needed && st->refresh_auth_rejected) {
+            pick_earlier_wait(st->refresh_next_ms, now_ms, &wait);
+        } else {
+            pick_earlier_wait(st->ws_next_ms, now_ms, &wait);
+        }
+    }
+    if (st->refresh_needed) {
+        pick_earlier_wait(st->refresh_next_ms, now_ms, &wait);
+    } else if (st->token_expires_ms > 0ULL) {
+        uint64_t due = (st->token_expires_ms > 120000ULL) ? (st->token_expires_ms - 120000ULL) : 0ULL;
+        if (st->refresh_next_ms > due) {
+            due = st->refresh_next_ms;
+        }
+        pick_earlier_wait(due, now_ms, &wait);
+    }
+    return wait;
 }

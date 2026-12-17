@@ -99,7 +99,7 @@ test("加载器检测到单个 0x0 合并镜像时明确报错并禁用烧录", 
   assert.equal(manifestErr?.i18n?.key, "manifest.nvsProtected");
 });
 
-test("仅 HTTP 404 视作无清单，HTTP 200 语法损坏或非 404 错误均明确报错并禁用安装", async () => {
+test("HTTP 404 缺清单、HTTP 200 语法损坏及非 404 错误均明确报错并禁用安装", async () => {
   const select = { value: "board-a" };
   const boards = [{ board: "board-a" }];
   let manifestErr = "";
@@ -119,10 +119,13 @@ test("仅 HTTP 404 视作无清单，HTTP 200 语法损坏或非 404 错误均�
       fetchImpl,
     });
 
-  // 1. HTTP 404：视作无清单并保持可操作
-  await makeLoader(async () => ({ ok: false, status: 404 })).update();
-  assert.equal(disabled, false);
-  assert.equal(manifestErr, "");
+  // 1. HTTP 404：缺清单必须禁用烧录并提示缺包，绝不允许放行安装
+  const missingLoader = makeLoader(async () => ({ ok: false, status: 404 }));
+  await missingLoader.update();
+  assert.equal(disabled, true);
+  assert.equal(attr, null);
+  assert.equal(manifestErr?.i18n?.key, "manifest.missing");
+  assert.equal(missingLoader.boardStatus(), "missing");
 
   // 2. HTTP 200 但 JSON 语法损坏：明确报错并禁用安装
   await makeLoader(async () => ({

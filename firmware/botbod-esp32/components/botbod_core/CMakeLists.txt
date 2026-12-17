@@ -5,6 +5,7 @@ idf_component_register(
         "src/botbod_portal_core.c"
         "src/botbod_prov_core.c"
         "src/botbod_ui_core.c"
+        "src/botbod_voice_session.c"
         "src/botbod_ws_reasm.c"
     INCLUDE_DIRS
         "include"

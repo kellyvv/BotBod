@@ -387,3 +387,43 @@ test("buildStreamWsUrl 与 createConsoleStream 支持 lang 查询参数及无断
   assert.deepEqual(sockets[0].sent[1], { type: "set_lang", lang: "en" });
   stream.disconnect();
 });
+
+test("第二/三/四阶段演进接口自动携带 CSRF 与语言头并正确编码路径参数", async () => {
+  const calls = [];
+  const api = createConsoleApi({
+    baseUrl: "https://hub.botbod.invalid",
+    getCookie: () => "botbod_csrf=evo_csrf_99",
+    getLanguage: () => "zh-CN",
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return mockJsonResponse({ ok: true });
+    },
+  });
+
+  await api.getEvolutionOverview();
+  assert.equal(calls[0].url, "https://hub.botbod.invalid/api/console/evolution/overview");
+  assert.equal(calls[0].init.method, "GET");
+
+  await api.setPlayoutBuffer({ node_id: "screen-1", prebuf_ms: 120 });
+  assert.equal(calls[1].url, "https://hub.botbod.invalid/api/console/evolution/playout/buffer");
+  assert.equal(calls[1].init.method, "POST");
+  assert.equal(calls[1].init.headers[CSRF_HEADER_NAME], "evo_csrf_99");
+
+  await api.toggleRule("rule/1", "pause");
+  assert.equal(
+    calls[2].url,
+    "https://hub.botbod.invalid/api/console/evolution/rules/rule%2F1/toggle?action=pause",
+  );
+  assert.equal(calls[2].init.headers[CSRF_HEADER_NAME], "evo_csrf_99");
+
+  await api.queryJobFollowup({ query: "build 42", bot_id: "bot-b", node_id: "screen-1" });
+  assert.equal(
+    calls[3].url,
+    "https://hub.botbod.invalid/api/console/evolution/jobs/followup?query=build+42&bot_id=bot-b&node_id=screen-1",
+  );
+
+  await api.deleteLongMemory("mem_01");
+  assert.equal(calls[4].url, "https://hub.botbod.invalid/api/console/evolution/memories/mem_01");
+  assert.equal(calls[4].init.method, "DELETE");
+  assert.equal(calls[4].init.headers[CSRF_HEADER_NAME], "evo_csrf_99");
+});

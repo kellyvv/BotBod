@@ -52,7 +52,103 @@ BBP_EXTENSION_TYPES: tuple[str, ...] = (
     "device.error",
     "wardrobe.event",
     "avatar.cue",
+    "approval.revoke",
+    "approval.result",
+    "audio.played",
+    "audio.progress",
+    "audio.config",
+    "proactive.notice",
 )
+
+_APPROVAL_REVOKE_PAYLOAD_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["approval_id"],
+    "properties": {
+        "approval_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "reason": {"type": "string", "maxLength": 128},
+    },
+    "additionalProperties": True,
+}
+
+_APPROVAL_RESULT_PAYLOAD_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["approval_id", "decision"],
+    "properties": {
+        "approval_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "decision": {"type": "string", "minLength": 1, "maxLength": 32},
+        "accepted": {"type": "boolean"},
+    },
+    "additionalProperties": True,
+}
+
+_AUDIO_PLAYED_PAYLOAD_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["message_id"],
+    "properties": {
+        "message_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "generation": {"type": "integer", "minimum": 0},
+        "played_samples": {"type": "integer", "minimum": 0},
+        "buffer_ms": {"type": "integer", "minimum": 0},
+        "sample_rate_hz": {"type": "integer", "enum": [8000, 16000, 24000, 48000]},
+        "underruns": {"type": "integer", "minimum": 0},
+        "stopped_by_user": {"type": "boolean"},
+        "prebuf_ms": {"type": "integer", "minimum": 0},
+        "detail": {"type": "string", "maxLength": 128},
+    },
+    "additionalProperties": True,
+}
+
+_AUDIO_PROGRESS_PAYLOAD_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["message_id", "played_samples"],
+    "properties": {
+        "message_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "generation": {"type": "integer", "minimum": 0},
+        "played_samples": {"type": "integer", "minimum": 0},
+        "buffer_ms": {"type": "integer", "minimum": 0},
+        "sample_rate_hz": {"type": "integer", "enum": [8000, 16000, 24000, 48000]},
+        "underruns": {"type": "integer", "minimum": 0},
+        "state": {"type": "string", "enum": ["buffering", "playing", "rebuffering", "stopped"]},
+    },
+    "additionalProperties": True,
+}
+
+_AUDIO_CONFIG_PAYLOAD_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["prebuf_ms"],
+    "properties": {
+        "prebuf_ms": {"type": "integer", "enum": [120, 240, 560]},
+        "rebuf_ms": {"type": "integer", "minimum": 80, "maximum": 560},
+        "short_eos_immediate": {"type": "boolean"},
+        "generation": {"type": "integer", "minimum": 0},
+        "reason": {"type": "string", "maxLength": 128},
+    },
+    "additionalProperties": True,
+}
+
+_PROACTIVE_NOTICE_PAYLOAD_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["notice_id", "category", "title"],
+    "properties": {
+        "notice_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "job_id": {"type": "string", "maxLength": 128},
+        "command_id": {"type": "string", "maxLength": 128},
+        "generation": {"type": "integer", "minimum": 0},
+        "category": {
+            "type": "string",
+            "enum": ["reply", "proactive", "approval", "focus", "build"],
+        },
+        "urgency": {"type": "string", "enum": ["low", "normal", "high", "critical"]},
+        "title": {"type": "string", "minLength": 1, "maxLength": 128},
+        "summary": {"type": "string", "maxLength": 1024},
+        "silent_only": {"type": "boolean"},
+        "wake_screen": {"type": "boolean"},
+        "badge_count": {"type": "integer", "minimum": 0},
+        "source": {"type": "string", "maxLength": 128},
+        "reason": {"type": "string", "maxLength": 256},
+    },
+    "additionalProperties": True,
+}
 
 _AVATAR_CUE_PAYLOAD_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -142,6 +238,12 @@ def get_bbp_extension_validator() -> Draft202012Validator:
             },
             "$defs": {
                 "avatarCuePayload": dict(_AVATAR_CUE_PAYLOAD_SCHEMA),
+                "approvalRevokePayload": dict(_APPROVAL_REVOKE_PAYLOAD_SCHEMA),
+                "approvalResultPayload": dict(_APPROVAL_RESULT_PAYLOAD_SCHEMA),
+                "audioPlayedPayload": dict(_AUDIO_PLAYED_PAYLOAD_SCHEMA),
+                "audioProgressPayload": dict(_AUDIO_PROGRESS_PAYLOAD_SCHEMA),
+                "audioConfigPayload": dict(_AUDIO_CONFIG_PAYLOAD_SCHEMA),
+                "proactiveNoticePayload": dict(_PROACTIVE_NOTICE_PAYLOAD_SCHEMA),
             },
             "allOf": [
                 {
@@ -149,7 +251,43 @@ def get_bbp_extension_validator() -> Draft202012Validator:
                     "then": {
                         "properties": {"payload": {"$ref": "#/$defs/avatarCuePayload"}},
                     },
-                }
+                },
+                {
+                    "if": {"properties": {"type": {"const": "approval.revoke"}}},
+                    "then": {
+                        "properties": {"payload": {"$ref": "#/$defs/approvalRevokePayload"}},
+                    },
+                },
+                {
+                    "if": {"properties": {"type": {"const": "approval.result"}}},
+                    "then": {
+                        "properties": {"payload": {"$ref": "#/$defs/approvalResultPayload"}},
+                    },
+                },
+                {
+                    "if": {"properties": {"type": {"const": "audio.played"}}},
+                    "then": {
+                        "properties": {"payload": {"$ref": "#/$defs/audioPlayedPayload"}},
+                    },
+                },
+                {
+                    "if": {"properties": {"type": {"const": "audio.progress"}}},
+                    "then": {
+                        "properties": {"payload": {"$ref": "#/$defs/audioProgressPayload"}},
+                    },
+                },
+                {
+                    "if": {"properties": {"type": {"const": "audio.config"}}},
+                    "then": {
+                        "properties": {"payload": {"$ref": "#/$defs/audioConfigPayload"}},
+                    },
+                },
+                {
+                    "if": {"properties": {"type": {"const": "proactive.notice"}}},
+                    "then": {
+                        "properties": {"payload": {"$ref": "#/$defs/proactiveNoticePayload"}},
+                    },
+                },
             ],
             "additionalProperties": True,
         }
@@ -159,29 +297,40 @@ def get_bbp_extension_validator() -> Draft202012Validator:
     type_enum = schema_data.setdefault("properties", {}).setdefault("type", {}).setdefault(
         "enum", []
     )
-    if "avatar.cue" not in type_enum:
-        type_enum.append("avatar.cue")
+    for ext_type in BBP_EXTENSION_TYPES:
+        if ext_type not in type_enum:
+            type_enum.append(ext_type)
     defs = schema_data.setdefault("$defs", {})
-    if "avatarCuePayload" not in defs:
-        defs["avatarCuePayload"] = dict(_AVATAR_CUE_PAYLOAD_SCHEMA)
+    extra_defs = {
+        "avatarCuePayload": ("avatar.cue", _AVATAR_CUE_PAYLOAD_SCHEMA),
+        "approvalRevokePayload": ("approval.revoke", _APPROVAL_REVOKE_PAYLOAD_SCHEMA),
+        "approvalResultPayload": ("approval.result", _APPROVAL_RESULT_PAYLOAD_SCHEMA),
+        "audioPlayedPayload": ("audio.played", _AUDIO_PLAYED_PAYLOAD_SCHEMA),
+        "audioProgressPayload": ("audio.progress", _AUDIO_PROGRESS_PAYLOAD_SCHEMA),
+        "audioConfigPayload": ("audio.config", _AUDIO_CONFIG_PAYLOAD_SCHEMA),
+        "proactiveNoticePayload": ("proactive.notice", _PROACTIVE_NOTICE_PAYLOAD_SCHEMA),
+    }
     all_of = schema_data.setdefault("allOf", [])
-    has_avatar_cue_branch = any(
-        isinstance(branch, Mapping)
-        and isinstance(branch.get("if"), Mapping)
-        and isinstance(branch["if"].get("properties"), Mapping)
-        and isinstance(branch["if"]["properties"].get("type"), Mapping)
-        and branch["if"]["properties"]["type"].get("const") == "avatar.cue"
-        for branch in all_of
-    )
-    if not has_avatar_cue_branch:
-        all_of.append(
-            {
-                "if": {"properties": {"type": {"const": "avatar.cue"}}},
-                "then": {
-                    "properties": {"payload": {"$ref": "#/$defs/avatarCuePayload"}},
-                },
-            }
+    for def_name, (ext_msg_type, ext_schema) in extra_defs.items():
+        if def_name not in defs:
+            defs[def_name] = dict(ext_schema)
+        has_branch = any(
+            isinstance(branch, Mapping)
+            and isinstance(branch.get("if"), Mapping)
+            and isinstance(branch["if"].get("properties"), Mapping)
+            and isinstance(branch["if"]["properties"].get("type"), Mapping)
+            and branch["if"]["properties"]["type"].get("const") == ext_msg_type
+            for branch in all_of
         )
+        if not has_branch:
+            all_of.append(
+                {
+                    "if": {"properties": {"type": {"const": ext_msg_type}}},
+                    "then": {
+                        "properties": {"payload": {"$ref": f"#/$defs/{def_name}"}},
+                    },
+                }
+            )
     return Draft202012Validator(schema_data)
 
 

@@ -26,3 +26,12 @@ if(_botbod_lvgl_lib)
         "LV_MEM_POOL_ALLOC=botbod_lv_psram_alloc"
     )
 endif()
+
+# 仅针对托管组件 espressif__esp_websocket_client 在阻塞握手期间临时释放外层 client->lock，
+# 消除 FreeRTOS 优先级继承粘滞（prio=3 粘滞至 23 饿死核心 1 动画线程），不修改 managed_components/
+idf_component_get_property(_botbod_ws_lib espressif__esp_websocket_client COMPONENT_LIB)
+if(_botbod_ws_lib)
+    target_compile_options(${_botbod_ws_lib} PRIVATE
+        "SHELL:-include ${CMAKE_CURRENT_LIST_DIR}/main/botbod_ws_connect_guard.h"
+    )
+endif()

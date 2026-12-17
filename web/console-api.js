@@ -275,6 +275,11 @@ export function createConsoleApi({
         method: "POST",
         body: payload,
       }),
+    listRemoteAssistants: (payload) =>
+      request("/api/console/northbridge/remote-assistants", {
+        method: "POST",
+        body: payload,
+      }),
     getBots: () => request("/api/console/bots"),
     createBot: (payload) =>
       request("/api/console/bots", {
@@ -390,6 +395,164 @@ export function createConsoleApi({
       request("/api/console/diagnostics/run", {
         method: "POST",
         body: {},
+      }),
+
+    // 第二/三/四阶段演进接口：伙伴身份、实时播控、持续任务、规则引擎、长期记忆与多方协作
+    getEvolutionOverview: () => request("/api/console/evolution/overview"),
+    updateCompanionProfile: (payload) =>
+      request("/api/console/evolution/profile", {
+        method: "PUT",
+        body: payload,
+      }),
+    setPlayoutBuffer: (payload) =>
+      request("/api/console/evolution/playout/buffer", {
+        method: "POST",
+        body: payload,
+      }),
+    sendProactiveNotice: (payload) =>
+      request("/api/console/evolution/proactive/notice", {
+        method: "POST",
+        body: payload,
+      }),
+    getEvolutionJobs: (params = {}) => {
+      const qs = new URLSearchParams();
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null && String(v).trim() !== "") {
+          qs.set(k, String(v).trim());
+        }
+      }
+      const query = qs.toString();
+      return request(`/api/console/evolution/jobs${query ? `?${query}` : ""}`);
+    },
+    startFocusSession: (payload) =>
+      request("/api/console/evolution/jobs/focus", {
+        method: "POST",
+        body: payload,
+      }),
+    completeFocusSession: (sessionId, { cancelled = false } = {}) =>
+      request(
+        `/api/console/evolution/jobs/focus/${encodeURIComponent(sessionId)}/complete${
+          cancelled ? "?cancelled=true" : ""
+        }`,
+        {
+          method: "POST",
+          body: {},
+        },
+      ),
+    createBuildWatch: (payload) =>
+      request("/api/console/evolution/jobs/build-watch", {
+        method: "POST",
+        body: payload,
+      }),
+    ingestBuildEvent: (payload) =>
+      request("/api/console/evolution/jobs/build-event", {
+        method: "POST",
+        body: payload,
+      }),
+    ackJob: (jobId, payload = {}) =>
+      request(`/api/console/evolution/jobs/${encodeURIComponent(jobId)}/ack`, {
+        method: "POST",
+        body: payload,
+      }),
+    cancelJob: (jobId) =>
+      request(`/api/console/evolution/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        method: "POST",
+        body: {},
+      }),
+    handoffJob: (jobId, payload) =>
+      request(`/api/console/evolution/jobs/${encodeURIComponent(jobId)}/handoff`, {
+        method: "POST",
+        body: payload,
+      }),
+    queryJobFollowup: (params = {}) => {
+      const qs = new URLSearchParams();
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null && String(v).trim() !== "") {
+          qs.set(k, String(v).trim());
+        }
+      }
+      const query = qs.toString();
+      return request(`/api/console/evolution/jobs/followup${query ? `?${query}` : ""}`);
+    },
+    getEvolutionRules: () => request("/api/console/evolution/rules"),
+    compileRule: (payload) =>
+      request("/api/console/evolution/rules/compile", {
+        method: "POST",
+        body: payload,
+      }),
+    saveRule: (payload) =>
+      request("/api/console/evolution/rules", {
+        method: "POST",
+        body: payload,
+      }),
+    toggleRule: (ruleId, action) =>
+      request(
+        `/api/console/evolution/rules/${encodeURIComponent(ruleId)}/toggle?action=${encodeURIComponent(action)}`,
+        {
+          method: "POST",
+          body: {},
+        },
+      ),
+    deleteRule: (ruleId) =>
+      request(`/api/console/evolution/rules/${encodeURIComponent(ruleId)}`, {
+        method: "DELETE",
+      }),
+    classifyControlIntent: (payload) =>
+      request("/api/console/evolution/control-intent", {
+        method: "POST",
+        body: payload,
+      }),
+    getLongMemories: (params = {}) => {
+      const qs = new URLSearchParams();
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null && String(v).trim() !== "") {
+          qs.set(k, String(v).trim());
+        }
+      }
+      const query = qs.toString();
+      return request(`/api/console/evolution/memories${query ? `?${query}` : ""}`);
+    },
+    proposeLongMemory: (payload) =>
+      request("/api/console/evolution/memories", {
+        method: "POST",
+        body: payload,
+      }),
+    confirmLongMemory: (memoryId) =>
+      request(`/api/console/evolution/memories/${encodeURIComponent(memoryId)}/confirm`, {
+        method: "POST",
+        body: {},
+      }),
+    correctLongMemory: (memoryId, payload) =>
+      request(`/api/console/evolution/memories/${encodeURIComponent(memoryId)}`, {
+        method: "PUT",
+        body: payload,
+      }),
+    deleteLongMemory: (memoryId) =>
+      request(`/api/console/evolution/memories/${encodeURIComponent(memoryId)}`, {
+        method: "DELETE",
+      }),
+    exportLongMemories: () => request("/api/console/evolution/memories/export"),
+    getCollaborations: () => request("/api/console/evolution/collaborations"),
+    proposeCollaboration: (payload) =>
+      request("/api/console/evolution/collaborations", {
+        method: "POST",
+        body: payload,
+      }),
+    approveCollaboration: (collabId, payload) =>
+      request(`/api/console/evolution/collaborations/${encodeURIComponent(collabId)}/approve`, {
+        method: "POST",
+        body: payload,
+      }),
+    followupCollaboration: (collabId, payload) =>
+      request(`/api/console/evolution/collaborations/${encodeURIComponent(collabId)}/followup`, {
+        method: "POST",
+        body: payload,
+      }),
+    getDeviceGrants: () => request("/api/console/evolution/device-grants"),
+    updateDeviceGrant: (nodeId, payload) =>
+      request(`/api/console/evolution/device-grants/${encodeURIComponent(nodeId)}`, {
+        method: "PUT",
+        body: payload,
       }),
   };
 }

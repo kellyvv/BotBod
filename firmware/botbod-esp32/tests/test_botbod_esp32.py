@@ -1742,22 +1742,64 @@ def test_voice_toggle_deadlock_and_button_isr_guardrails() -> None:
 
 
 def test_downlink_audio_ring_and_speech_sync_guardrails() -> None:
-    """守卫下行 128KB PSRAM 异步防抖播报环形缓冲、语境指令解析与声画包络同步节拍器。"""
+    """守卫下行 384KB PSRAM 异步防抖播报环形缓冲、自适应预缓冲、
+    采样时钟遥测、语境指令与主动通知静默门控。
+    """
     net_src = (ESP32_DIR / "main" / "botbod_net_bbp.c").read_text(encoding="utf-8")
     avatar_src = (ESP32_DIR / "main" / "botbod_bbhd_jpeg.c").read_text(encoding="utf-8")
+    app_src = (ESP32_DIR / "main" / "app_main.c").read_text(encoding="utf-8")
+    menu_src = (ESP32_DIR / "main" / "botbod_ui_menu.c").read_text(encoding="utf-8")
 
     # 1. 下行音频不得在 WebSocket 回调里直写 I2S 阻塞收网，
-    # 必须经 384KB(12秒) 环形缓冲 + 560ms 公网抗抖预缓冲 + bb_audio_play 任务
-    assert "BOTBOD_AUDIO_RX_RING_SAMPLES    196608u" in net_src
-    assert "BOTBOD_AUDIO_RX_PREBUF_SAMPLES  8960u" in net_src
+    # 必须经 384KB(12秒) 环形缓冲 + 120/240/560ms 动态自适应预缓冲
+    # （默认 240ms/180ms）+ bb_audio_play 任务
+    assert "BOTBOD_AUDIO_RX_RING_SAMPLES         196608u" in net_src
+    assert "s_arx_prebuf_ms = ATOMIC_VAR_INIT(BOTBOD_AUDIO_PREBUF_DEF_MS)" in net_src
+    assert "s_arx_rebuf_ms = ATOMIC_VAR_INIT(BOTBOD_AUDIO_REBUF_DEF_MS)" in net_src
+    assert "s_arx_short_eos_immediate = ATOMIC_VAR_INIT(true)" in net_src
     assert "WIFI_ALL_CHANNEL_SCAN" in net_src and "WIFI_CONNECT_AP_BY_SIGNAL" in net_src
     assert "audio_play_task" in net_src and '"bb_audio_play"' in net_src
     assert "audio_rx_enqueue_pcm(" in net_src
     assert "botbod_net_stop_audio_playback(" in net_src
+    assert "botbod_net_stop_audio_with_receipt(" in net_src
+    assert "botbod_net_get_playout_progress(" in net_src
     assert "try_handle_avatar_cue_frame(" in net_src
+    assert "try_handle_audio_config_frame(" in net_src
+    assert "try_handle_proactive_notice_frame(" in net_src
+    assert "send_audio_progress_event(" in net_src
+    assert "audio_telem_enqueue_progress(" in net_src
+    assert "audio_telem_enqueue_played(" in net_src
+    assert "audio_telem_drain_once(" in net_src
+    assert "s_hub_supports_audio_telemetry" in net_src
+    assert "botbod_audio_select_default_profile(" in net_src
+    assert "botbod_audio_escalate_on_underrun(" in net_src
+    assert 'strncmp(ref_id, "aprg-", 5) == 0' in net_src
+    # 实时放音线程 audio_play_task 内严禁任何同步 WebSocket 发包，杜绝跨洋阻塞饿死 I2S
+    play_start = net_src.index("static void audio_play_task(void *arg)")
+    play_end = net_src.index("void botbod_net_push_voice_pcm(", play_start)
+    play_body = net_src[play_start:play_end]
+    assert "send_audio_progress_event(" not in play_body
+    assert "send_audio_played_receipt(" not in play_body
+    assert "ws_tx_commit_text(" not in play_body
+    assert "send_proactive_notice_ui_state(" in net_src
+    assert '"audio.config"' in net_src
+    assert '"audio.progress"' in net_src
+    assert '"audio.played"' in net_src
+    assert '"proactive.notice"' in net_src
+    assert '"stopped_by_user"' in net_src
+    assert '"prebuf_ms"' in net_src
+    assert '"sample_rate_hz"' in net_src
     assert "!botbod_net_is_audio_rx_playing()" in net_src
 
-    # 2. 3D 渲染与活体导演必须真正消费音量包络、语境起手指令与播报期总线礼让
+    # 2. 播报态按 PWR 停声键须本地清队回报 stopped_by_user 且保留回复摘要（不偷开录音）
+    assert "else if (!talking && botbod_net_is_audio_rx_playing())" in app_src
+    assert "botbod_net_stop_audio_with_receipt(true);" in app_src
+    assert "botbod_ui_menu_keep_reply_summary_on_stop();" in app_src
+    assert "botbod_ui_menu_set_proactive_notice(" in menu_src
+    assert "botbod_ui_menu_get_proactive_notice(" in menu_src
+    assert "botbod_ui_menu_get_proactive_badge_count(" in menu_src
+
+    # 3. 3D 渲染与活体导演必须真正消费音量包络、语境起手指令与播报期总线礼让
     assert "botbod_avatar_on_speech_cue(" in avatar_src
     assert "botbod_speak_pacer_next_tick(" in avatar_src
     assert "botbod_board_get_audio_level()" in avatar_src
@@ -2003,5 +2045,1244 @@ int main(void) {
     assert '"botbod_i18n.c"' in font_src
 
 
+def test_stage2_adaptive_audio_and_proactive_notice_host(tmp_path: Path) -> None:
+    """ASan/UBSan 实盘验证第二阶段自适应下行预缓冲（120/240/560ms）、
+    短句 EOS 立即起播与主动消息夜间不亮屏策略。
+    """
+    ui_core_c = ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_ui_core.c"
+    assert ui_core_c.is_file()
+
+    harness_c = tmp_path / "test_stage2_host.c"
+    harness_c.write_text(
+        r"""
+#include "botbod_core.h"
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+int main(void) {
+    /* 1. 默认档位 240 ms 预缓冲 / 180 ms 再蓄水 / 短句 EOS 立即起播 */
+    botbod_audio_prebuf_cfg_t cfg = {
+        .prebuf_ms = BOTBOD_AUDIO_PREBUF_DEF_MS,
+        .rebuf_ms = BOTBOD_AUDIO_REBUF_DEF_MS,
+        .short_eos_immediate = true,
+        .generation = 0u,
+    };
+    assert(cfg.prebuf_ms == 240u && cfg.rebuf_ms == 180u);
+
+    /* 未达 240ms(3840 样本)且无 EOS、未超时 -> 继续蓄水 */
+    assert(!botbod_audio_should_start_playout(3200u, false, false, 100ULL, 16000u, &cfg));
+    /* 达 240ms(3840 样本) -> 起播 */
+    assert(botbod_audio_should_start_playout(3840u, false, false, 100ULL, 16000u, &cfg));
+    /* 短句收到 EOS（仅 320 样本 = 20ms）-> 立即起播 */
+    assert(botbod_audio_should_start_playout(320u, false, true, 20ULL, 16000u, &cfg));
+    /* 超时 750ms 兜底放行 */
+    assert(botbod_audio_should_start_playout(320u, false, false, 750ULL, 16000u, &cfg));
+    /* 空缓冲即使 EOS 也绝不起播 */
+    assert(!botbod_audio_should_start_playout(0u, false, true, 900ULL, 16000u, &cfg));
+
+    /* 再蓄水态按 180ms(2880 样本) 判断 */
+    assert(!botbod_audio_should_start_playout(2560u, true, false, 100ULL, 16000u, &cfg));
+    assert(botbod_audio_should_start_playout(2880u, true, false, 100ULL, 16000u, &cfg));
+
+    /* 2. audio.config 120 / 240 / 560 ms 动态切档、rebuf 裁剪与关闭短句 EOS */
+    botbod_audio_normalize_config(120u, false, 0u, true, true, true, 5u, &cfg);
+    assert(
+        cfg.prebuf_ms == 120u && cfg.rebuf_ms == 100u &&
+        cfg.short_eos_immediate && cfg.generation == 5u
+    );
+    assert(botbod_audio_should_start_playout(1920u, false, false, 50ULL, 16000u, &cfg));
+    assert(!botbod_audio_should_start_playout(1600u, false, false, 50ULL, 16000u, &cfg));
+
+    botbod_audio_normalize_config(560u, true, 999u, true, false, true, 7u, &cfg);
+    assert(
+        cfg.prebuf_ms == 560u && cfg.rebuf_ms == 560u &&
+        !cfg.short_eos_immediate && cfg.generation == 7u
+    );
+    /* short_eos_immediate=false 时短句 EOS 不再提前起播，需等满 560ms(8960 样本) 或超时兜底 */
+    assert(!botbod_audio_should_start_playout(640u, false, true, 100ULL, 16000u, &cfg));
+    assert(botbod_audio_should_start_playout(8960u, false, false, 100ULL, 16000u, &cfg));
+
+    /* 非法低值 rebuf 裁剪至 80 ms，非标准 prebuf 归入最近合法三档 */
+    botbod_audio_normalize_config(200u, true, 20u, false, true, false, 0u, &cfg);
+    assert(cfg.prebuf_ms == 240u && cfg.rebuf_ms == 80u && cfg.generation == 7u);
+
+    /* 2b. 公网/局域网默认档位识别与本地连续欠载原地自升档 */
+    assert(botbod_audio_is_wan_ws_url("wss://botbod.example.com/ws/bbp-lite/v1"));
+    assert(botbod_audio_is_wan_ws_url("WSS://172.32.0.1:443/ws/bbp-lite/v1"));
+    assert(botbod_audio_is_wan_ws_url("wss://172.15.0.1/ws"));
+    assert(!botbod_audio_is_wan_ws_url("ws://botbod.example.com/ws/bbp-lite/v1"));
+    assert(!botbod_audio_is_wan_ws_url("ws://192.168.3.22:8080/ws/bbp-lite/v1"));
+    assert(!botbod_audio_is_wan_ws_url("wss://192.168.3.22:8443/ws/bbp-lite/v1"));
+    assert(!botbod_audio_is_wan_ws_url("wss://10.0.0.8/ws"));
+    assert(!botbod_audio_is_wan_ws_url("wss://172.16.1.2/ws"));
+    assert(!botbod_audio_is_wan_ws_url("wss://172.31.255.1/ws"));
+    assert(!botbod_audio_is_wan_ws_url("wss://127.0.0.1:8443/ws"));
+    assert(!botbod_audio_is_wan_ws_url("wss://localhost:8443/ws"));
+    assert(!botbod_audio_is_wan_ws_url("wss://[::1]:8443/ws"));
+    assert(!botbod_audio_is_wan_ws_url("wss://botbod.local:8443/ws"));
+
+    botbod_audio_prebuf_cfg_t prof = {0};
+    botbod_audio_select_default_profile("wss://botbod.example.com/ws/bbp-lite/v1", &prof);
+    assert(prof.prebuf_ms == 560u && prof.rebuf_ms == 320u && prof.short_eos_immediate);
+    botbod_audio_select_default_profile("ws://192.168.3.22:8080/ws/bbp-lite/v1", &prof);
+    assert(prof.prebuf_ms == 240u && prof.rebuf_ms == 180u && prof.short_eos_immediate);
+
+    prof.prebuf_ms = 120u;
+    prof.rebuf_ms = 100u;
+    assert(botbod_audio_escalate_on_underrun(&prof));
+    assert(prof.prebuf_ms == 240u && prof.rebuf_ms == 180u);
+    assert(botbod_audio_escalate_on_underrun(&prof));
+    assert(prof.prebuf_ms == 560u && prof.rebuf_ms == 320u);
+    assert(botbod_audio_escalate_on_underrun(&prof));
+    assert(prof.prebuf_ms == 560u && prof.rebuf_ms == 420u);
+    assert(botbod_audio_escalate_on_underrun(&prof));
+    assert(prof.prebuf_ms == 560u && prof.rebuf_ms == 560u);
+    assert(!botbod_audio_escalate_on_underrun(&prof));
+
+    /* 3. proactive.notice 静默播报门控与夜间免打扰不亮屏硬校验 */
+    botbod_proactive_notice_t n;
+    botbod_proactive_policy_t p;
+    memset(&n, 0, sizeof(n));
+    strcpy(n.notice_id, "ntc-night-1");
+    strcpy(n.category, "proactive");
+    strcpy(n.urgency, "normal");
+    strcpy(n.title, "夜间构建完成");
+    strcpy(n.summary, "全部测试通过");
+    n.silent_only = true;
+    n.wake_screen = false;
+    n.badge_count = 2u;
+
+    /* 休眠 + wake_screen=false + silent_only=true -> 绝不发声、绝不亮屏、ui_state="idle" */
+    botbod_proactive_eval_policy(&n, false, true, &p);
+    assert(!p.allow_audio);
+    assert(!p.allow_wake_screen);
+    assert(p.record_badge);
+    assert(strcmp(p.ui_state, "idle") == 0);
+
+    /* 亮屏 + silent_only=true -> 绝不发声、不调用唤醒、ui_state="shown" */
+    botbod_proactive_eval_policy(&n, false, false, &p);
+    assert(!p.allow_audio);
+    assert(!p.allow_wake_screen);
+    assert(strcmp(p.ui_state, "shown") == 0);
+
+    /* 本地 DND 开启 + silent_only=false + wake_screen=true + normal 级别 -> 绝不发声且夜间不亮屏 */
+    n.silent_only = false;
+    n.wake_screen = true;
+    botbod_proactive_eval_policy(&n, true, true, &p);
+    assert(!p.allow_audio);
+    assert(!p.allow_wake_screen);
+    assert(strcmp(p.ui_state, "idle") == 0);
+
+    /* 本地非 DND + silent_only=false + wake_screen=true + 休眠 -> 允许亮屏、ui_state="shown" */
+    botbod_proactive_eval_policy(&n, false, true, &p);
+    assert(p.allow_audio);
+    assert(p.allow_wake_screen);
+    assert(strcmp(p.ui_state, "shown") == 0);
+
+    /* 紧急告警 critical 在本地 DND 下：
+     * 若 wake_screen=false 仍绝不亮屏；wake_screen=true 时允许亮屏但仍禁声 */
+    strcpy(n.urgency, "critical");
+    n.wake_screen = false;
+    botbod_proactive_eval_policy(&n, true, true, &p);
+    assert(!p.allow_audio);
+    assert(!p.allow_wake_screen);
+    n.wake_screen = true;
+    botbod_proactive_eval_policy(&n, true, true, &p);
+    assert(!p.allow_audio);
+    assert(p.allow_wake_screen);
+    assert(strcmp(p.ui_state, "shown") == 0);
+
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    exe = tmp_path / "test_stage2_host"
+    cmd = [
+        "cc",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fsanitize=address,undefined",
+        f"-I{ESP32_DIR / 'components' / 'botbod_core' / 'include'}",
+        str(ui_core_c),
+        str(harness_c),
+        "-lpthread",
+        "-o",
+        str(exe),
+    ]
+    comp = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, f"编译第二阶段主机测试失败:\n{comp.stdout}\n{comp.stderr}"
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+    assert run.returncode == 0, f"运行第二阶段主机测试失败:\n{run.stdout}\n{run.stderr}"
+
+    # 校验 proactive.notice 处理函数中严禁绕过 policy.allow_wake_screen
+    # 直接调用 botbod_app_poke_activity
+    net_src = (ESP32_DIR / "main" / "botbod_net_bbp.c").read_text(encoding="utf-8")
+    pn_start = net_src.index("try_handle_proactive_notice_frame(")
+    pn_end = net_src.index("static void handle_ws_text_frame(", pn_start)
+    pn_block = net_src[pn_start:pn_end]
+    assert pn_block.count("botbod_app_poke_activity();") == 1
+    assert "if (policy.allow_wake_screen)" in pn_block
+    assert "botbod_board_is_display_asleep()" in pn_block
+    assert "botbod_app_get_dnd()" in pn_block
 
 
+def test_p0_p1_audio_stop_gate_subtitle_clock_mic_lock_and_notice_ack(tmp_path: Path) -> None:
+    """ASan/UBSan 实测停声屏蔽门控与采样时钟字幕翻页，
+    并校验麦克风互斥锁、turn.cancel 与待阅已阅确认接线。
+    """
+    ui_core_c = ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_ui_core.c"
+    harness_c = tmp_path / "test_p0_p1_fw_host.c"
+    harness_c.write_text(
+        r"""
+#include "botbod_core.h"
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+int main(void) {
+    /* 1. 停声屏蔽门控：用户按停声后，在途旧帧及旧流尾帧一律丢弃，绝不复播 */
+    botbod_audio_rx_gate_t gate;
+    botbod_audio_rx_gate_reset(&gate);
+    assert(botbod_audio_rx_gate_allow_frame(&gate, 1u, false, 1000ULL));
+
+    botbod_audio_rx_gate_on_user_stop(&gate, 1u, 2000ULL);
+    assert(!botbod_audio_rx_gate_allow_frame(&gate, 1u, false, 2020ULL));
+    assert(!botbod_audio_rx_gate_allow_frame(&gate, 1u, false, 2080ULL));
+    /* 旧流尾帧本身也被拒绝，但记录 saw_eos_after_stop */
+    assert(!botbod_audio_rx_gate_allow_frame(&gate, 1u, true, 2120ULL));
+    /* 旧流尾帧之后的下一帧新流自动解除屏蔽放行 */
+    assert(botbod_audio_rx_gate_allow_frame(&gate, 1u, false, 2200ULL));
+
+    /* 2. 再次按停声，若中枢下发新代次 audio.config（gen=2 > stopped_gen=1）立刻解除屏蔽 */
+    botbod_audio_rx_gate_on_user_stop(&gate, 1u, 3000ULL);
+    assert(!botbod_audio_rx_gate_allow_frame(&gate, 1u, false, 3050ULL));
+    botbod_audio_rx_gate_on_new_stream(&gate, 2u);
+    assert(botbod_audio_rx_gate_allow_frame(&gate, 2u, false, 3060ULL));
+
+    /* 3. 再次按停声，旧代次（1 <= 2）不能误解封 */
+    botbod_audio_rx_gate_on_user_stop(&gate, 2u, 4000ULL);
+    botbod_audio_rx_gate_on_new_stream(&gate, 1u);
+    assert(!botbod_audio_rx_gate_allow_frame(&gate, 2u, false, 4100ULL));
+    /* 超 2500ms 安全窗口兜底放行，防永久静音 */
+    assert(botbod_audio_rx_gate_allow_frame(&gate, 2u, false, 6600ULL));
+
+    /* 3b. 同回合滞后 turn.delta / turn.ack 绝不允许解锁停声门控，新回合或新代次立即解锁 */
+    botbod_audio_rx_gate_on_user_stop_id(&gate, 3u, "turn-old-99", 7000ULL);
+    assert(botbod_audio_rx_gate_is_stopped_stream(&gate, "turn-old-99"));
+    assert(!botbod_audio_rx_gate_is_stopped_stream(&gate, "turn-new-100"));
+    /* 同一被停声回合滞后包（gen=0 或 gen<=3）必须被拒绝且保持门控锁定 */
+    assert(!botbod_audio_rx_gate_on_new_stream_id(&gate, 0u, "turn-old-99"));
+    assert(!botbod_audio_rx_gate_on_new_stream_id(&gate, 3u, "turn-old-99"));
+    assert(!botbod_audio_rx_gate_allow_frame(&gate, 3u, false, 7050ULL));
+    /* 全新回合 turn-new-100（gen=0）立即解锁并清除旧回合记录 */
+    assert(botbod_audio_rx_gate_on_new_stream_id(&gate, 0u, "turn-new-100"));
+    assert(!botbod_audio_rx_gate_is_stopped_stream(&gate, "turn-old-99"));
+    assert(botbod_audio_rx_gate_allow_frame(&gate, 3u, false, 7060ULL));
+    /* 中枢交接/语音停声屏障（gen=4）拦截同代次旧帧，直到严格更大代次 gen=5 解锁 */
+    botbod_audio_rx_gate_on_user_stop_id(&gate, 4u, "tts-handoff", 8000ULL);
+    assert(!botbod_audio_rx_gate_on_new_stream_id(&gate, 4u, "tts-handoff"));
+    assert(!botbod_audio_rx_gate_allow_frame(&gate, 4u, false, 8040ULL));
+    assert(botbod_audio_rx_gate_on_new_stream_id(&gate, 5u, "tts-next"));
+    assert(botbod_audio_rx_gate_allow_frame(&gate, 5u, false, 8050ULL));
+
+    /* 4. 硬件采样时钟驱动多页字幕单调翻页 */
+    const uint32_t durs[3] = {2000u, 2500u, 3000u};
+    /* 16000 Hz 下 16000 样本 = 1000 ms -> 第 0 页 */
+    assert(botbod_subtitle_page_for_playout(16000u, 16000u, durs, 3u, 0u) == 0u);
+    /* 32000 样本 = 2000 ms -> 推进到第 1 页 */
+    assert(botbod_subtitle_page_for_playout(32000u, 16000u, durs, 3u, 0u) == 1u);
+    /* 72000 样本 = 4500 ms -> 推进到第 2 页 */
+    assert(botbod_subtitle_page_for_playout(72000u, 16000u, durs, 3u, 1u) == 2u);
+    /* 即使样本回调抖动也不会向回翻页 */
+    assert(botbod_subtitle_page_for_playout(1000u, 16000u, durs, 3u, 2u) == 2u);
+
+    /* 5. proactive_notice 结构体支持 job_id 与 command_id 透传字段 */
+    botbod_proactive_notice_t pn;
+    memset(&pn, 0, sizeof(pn));
+    strcpy(pn.notice_id, "ntc-1");
+    strcpy(pn.job_id, "job-42");
+    strcpy(pn.command_id, "cmd-99");
+    assert(strcmp(pn.job_id, "job-42") == 0);
+    assert(strcmp(pn.command_id, "cmd-99") == 0);
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    exe = tmp_path / "test_p0_p1_fw_host"
+    cmd = [
+        "cc",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fsanitize=address,undefined",
+        f"-I{ESP32_DIR / 'components' / 'botbod_core' / 'include'}",
+        str(ui_core_c),
+        str(harness_c),
+        "-lpthread",
+        "-o",
+        str(exe),
+    ]
+    comp = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, f"编译 P0/P1 固件主机测试失败:\n{comp.stdout}\n{comp.stderr}"
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+    assert run.returncode == 0, f"运行 P0/P1 固件主机测试失败:\n{run.stdout}\n{run.stderr}"
+
+    # 校验微雪板级独立麦克风互斥锁、合法错误码与环境音二次检查（P1-1）
+    board_src = (ESP32_DIR / "main" / "board_waveshare_s3_175c.c").read_text(encoding="utf-8")
+    assert "ESP_CODEC_DEV_DRV_NOT_PERMITTED" not in board_src
+    assert "ESP_CODEC_DEV_WRONG_STATE" in board_src
+    assert "static SemaphoreHandle_t s_mic_mutex = NULL;" in board_src
+    read_blk = board_src[
+        board_src.index("int botbod_board_audio_read(") : board_src.index(
+            "int botbod_board_audio_probe_ambient("
+        )
+    ]
+    probe_blk = board_src[
+        board_src.index("int botbod_board_audio_probe_ambient(") : board_src.index(
+            "int botbod_board_audio_write("
+        )
+    ]
+    mute_blk = board_src[board_src.index("void botbod_board_set_mic_muted(") :]
+    assert "mic_ctl_lock();" in read_blk and "mic_ctl_unlock();" in read_blk
+    assert "mic_ctl_lock();" in probe_blk and "mic_ctl_unlock();" in probe_blk
+    assert "mic_ctl_lock();" in mute_blk and "esp_codec_dev_close(s_mic_dev);" in mute_blk
+
+    app_src = (ESP32_DIR / "main" / "app_main.c").read_text(encoding="utf-8")
+    probe_call_idx = app_src.index("botbod_board_audio_probe_ambient(")
+    assert (
+        "if (n > 0 && !botbod_app_get_mic_muted())"
+        in app_src[probe_call_idx : probe_call_idx + 240]
+    )
+
+    # 校验停声发 turn.cancel + 停声门控（含同回合滞后包与交接/语音停声）
+    # + audio_played_ack + device.speak 诚实回执 + 主动通知已阅回传
+    net_src = (ESP32_DIR / "main" / "botbod_net_bbp.c").read_text(encoding="utf-8")
+    assert '"audio_played_ack"' in net_src
+    assert "botbod_audio_rx_gate_on_user_stop_id(" in net_src
+    assert "botbod_audio_rx_gate_on_new_stream_id(" in net_src
+    assert "botbod_audio_rx_gate_is_stopped_stream(" in net_src
+    assert "botbod_audio_rx_gate_allow_frame(" in net_src
+    assert 'strcmp(reason, "voice_stop_playout") == 0' in net_src
+    assert 'send_turn_cancel_for_id(msg_id, "user_interrupt");' in net_src
+    assert r'\"subtitle_shown\":true,\"audio_played\":false' in net_src
+    assert "void botbod_net_send_proactive_notice_ack(" in net_src
+    assert 'cJSON_AddStringToObject(pl, "state", "interacted");' in net_src
+    assert 'cJSON_AddStringToObject(pl, "selected_action_id", "proactive_ack");' in net_src
+
+    menu_src = (ESP32_DIR / "main" / "botbod_ui_menu.c").read_text(encoding="utf-8")
+    assert "botbod_net_get_playout_progress(&play_prog)" in menu_src
+    assert "botbod_subtitle_page_for_playout(" in menu_src
+    assert "botbod_net_send_proactive_notice_ack(" in menu_src
+
+
+def test_voice_session_realtime_call_echo_gate_and_barge_in_host(tmp_path: Path) -> None:
+    """ASan/UBSan 穷举验证 voice.session 实时语音通话状态机、播报期防回声门控、
+    按键/云端双向瞬时打断、旧云端兼容降级，以及与真实 Hub 网关 Schema/Translator 端到端契约。
+    """
+    import asyncio
+    import sys
+
+    ui_core_c = ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_ui_core.c"
+    vs_core_c = ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_voice_session.c"
+    assert ui_core_c.is_file() and vs_core_c.is_file()
+
+    harness_c = tmp_path / "test_voice_session_host.c"
+    harness_c.write_text(
+        r"""
+#include "botbod_core.h"
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    /* 1. bot.list realtime_voice 能力同步与切换校验 */
+    botbod_ui_core_reset();
+    assert(!botbod_ui_active_bot_supports_realtime_voice());
+
+    botbod_ui_bot_entry_t bots[2];
+    memset(bots, 0, sizeof(bots));
+    strcpy(bots[0].id, "grok-bot");
+    strcpy(bots[0].display_name, "xAI Grok Bot");
+    bots[0].realtime_voice = false;
+    strcpy(bots[1].id, "coze");
+    strcpy(bots[1].display_name, "字节扣子");
+    bots[1].realtime_voice = true;
+
+    assert(botbod_ui_update_bots(bots, 2u, "grok-bot"));
+    assert(!botbod_ui_active_bot_supports_realtime_voice());
+    assert(!botbod_ui_get_bot_realtime_voice("grok-bot"));
+    assert(botbod_ui_get_bot_realtime_voice("coze"));
+
+    assert(botbod_ui_set_active_bot("coze", NULL));
+    assert(botbod_ui_active_bot_supports_realtime_voice());
+
+    char next_id[BOTBOD_BOT_ID_MAX + 1] = "";
+    assert(botbod_ui_cycle_next_bot(next_id, sizeof(next_id)));
+    assert(strcmp(next_id, "grok-bot") == 0);
+    assert(!botbod_ui_active_bot_supports_realtime_voice());
+
+    /* 2. 主页短按 PWR 按键动作仲裁真值表 */
+    botbod_voice_session_sm_t sm;
+    botbod_vs_reset(&sm, true);
+
+    /* 空闲 + 关麦 -> 拦截 */
+    assert(botbod_vs_decide_home_pwr_action(&sm, false, false, true, true, true)
+           == BOTBOD_PWR_ACT_NONE);
+    /* 空闲 + 在线 + realtime_voice=true -> 短按直接进 voice.session 实时通话 */
+    assert(botbod_vs_decide_home_pwr_action(&sm, false, false, true, true, false)
+           == BOTBOD_PWR_ACT_OPEN_VOICE_SESSION);
+    /* 空闲 + 在线 + realtime_voice=false（旧云端/非实时智能体）-> 保持单回合对话 */
+    assert(botbod_vs_decide_home_pwr_action(&sm, false, false, true, false, false)
+           == BOTBOD_PWR_ACT_START_TURN);
+    /* 空闲 + 离线 + realtime_voice=true -> 保持离线试音单回合 */
+    assert(botbod_vs_decide_home_pwr_action(&sm, false, false, false, true, false)
+           == BOTBOD_PWR_ACT_START_TURN);
+    /* 空闲 + 单回合播报中 -> 保持停声留摘要 */
+    assert(botbod_vs_decide_home_pwr_action(&sm, false, true, true, true, false)
+           == BOTBOD_PWR_ACT_STOP_TURN_PLAYOUT);
+    /* 单回合录音中 -> 结束并提交单回合 */
+    assert(botbod_vs_decide_home_pwr_action(&sm, true, false, true, true, false)
+           == BOTBOD_PWR_ACT_END_TURN);
+
+    /* 3. 开启 voice.session：OPENING 阶段严禁偷发上行音频，支持取消与伪造 sid 拒收 */
+    char sid[BOTBOD_VS_SESSION_ID_MAX] = "";
+    assert(botbod_vs_begin_open(&sm, "coze", 1000ULL, sid, sizeof(sid)));
+    assert(sm.state == BOTBOD_VS_OPENING && strcmp(sid, "vs-1") == 0);
+    assert(botbod_vs_decide_home_pwr_action(&sm, false, false, true, true, false)
+           == BOTBOD_PWR_ACT_CLOSE_VOICE_SESSION);
+    /* 握手未完成绝不放行上行音频，同时拦截旧单回合/旧会话残留滞后下行音频帧 */
+    assert(!botbod_vs_eval_uplink_echo_gate(&sm, false, -100000LL, true, 80, 1020ULL));
+    assert(sm.uplink_sent_frames == 0u);
+    assert(!botbod_vs_allow_downlink_audio(&sm, 1030ULL));
+    assert(sm.rx_dropped_barge_frames == 1u);
+    /* 错误 session_id 的 opened 必须忽略 */
+    bool was_ack = false;
+    assert(!botbod_vs_on_opened(&sm, "vs-wrong", NULL, 16000u, 20u, 1050ULL, &was_ack));
+    assert(sm.state == BOTBOD_VS_OPENING);
+
+    /* 收到正确 opened -> 进入 ACTIVE 实时聆听 */
+    assert(botbod_vs_on_opened(&sm, sid, NULL, 16000u, 20u, 1100ULL, &was_ack));
+    assert(sm.state == BOTBOD_VS_ACTIVE && !was_ack);
+    /* ACTIVE + 安静聆听 -> 放行上行，短按 PWR 挂断 */
+    assert(botbod_vs_eval_uplink_echo_gate(&sm, false, -100000LL, true, 100, 1120ULL));
+    assert(sm.uplink_sent_frames == 1u && !sm.echo_gated_now);
+    assert(botbod_vs_decide_home_pwr_action(&sm, false, false, true, true, false)
+           == BOTBOD_PWR_ACT_CLOSE_VOICE_SESSION);
+
+    /* 4. 播报期防回声门控 + 精确 280 ms 消散尾窗（严防旧版 speaker_recent 滚雪球双倍成 560 ms） */
+    botbod_vs_note_downlink_audio_rx(&sm, 2000ULL);
+    assert(sm.echo_gated_now);
+    /* AI 播报期间（队列有待播样本 + 持续写 I2S）严格拦截上行，零回声偷跑 */
+    assert(!botbod_vs_eval_uplink_echo_gate(&sm, true, 2020LL, true, 100, 2040ULL));
+    assert(!botbod_vs_eval_uplink_echo_gate(&sm, true, 2480LL, true, 100, 2500ULL));
+    assert(sm.echo_gated_now && sm.echo_gated_frames == 2u && sm.uplink_sent_frames == 1u);
+    /* 播报态短按 PWR 仲裁必须是按键瞬时打断，而非挂断 */
+    assert(botbod_vs_decide_home_pwr_action(&sm, false, true, true, true, false)
+           == BOTBOD_PWR_ACT_BARGE_IN_VOICE_SESSION);
+
+    /* 最后一帧有声音频于 t=2500 写完 I2S 后队列排空：
+     * 在 2520..2779 期间反复轮询绝不滚雪球推后截止时间 */
+    assert(!botbod_vs_eval_uplink_echo_gate(&sm, false, 2500LL, true, 100, 2520ULL));
+    assert(!botbod_vs_eval_uplink_echo_gate(&sm, false, 2500LL, true, 100, 2660ULL));
+    assert(!botbod_vs_eval_uplink_echo_gate(&sm, false, 2500LL, true, 100, 2779ULL));
+    assert(sm.echo_gated_now && sm.echo_gated_frames == 5u);
+    /* t=2780 ms（精确 2500 + 280）尾窗期满 -> 瞬间恢复放行上行，绝不拖延到 560 ms */
+    assert(botbod_vs_eval_uplink_echo_gate(&sm, false, 2500LL, true, 100, 2780ULL));
+    assert(!sm.echo_gated_now && sm.uplink_sent_frames == 2u);
+
+    /* 扬声器物理静音（关闭或音量=0）时无声学回声，直接放行上行 */
+    assert(botbod_vs_eval_uplink_echo_gate(&sm, true, 3000LL, false, 100, 3000ULL));
+    assert(botbod_vs_eval_uplink_echo_gate(&sm, true, 3020LL, true, 0, 3020ULL));
+    assert(!sm.echo_gated_now && sm.uplink_sent_frames == 4u);
+
+    /* 5. 按键瞬时打断：下行旧帧 TCP 屏障 + 极短 80 ms 上行余音窗 + 快速 ACK/残留旧 I2S 帧抗反推 */
+    assert(!botbod_vs_eval_uplink_echo_gate(&sm, true, 4000LL, true, 100, 4000ULL));
+    char b_sid[BOTBOD_VS_SESSION_ID_MAX] = "";
+    assert(botbod_vs_trigger_local_barge_in(&sm, 4100ULL, b_sid, sizeof(b_sid)));
+    assert(strcmp(b_sid, sid) == 0 && sm.awaiting_barge_ack && sm.barge_in_count == 1u);
+
+    /* 在途旧回复音频帧全部被下行屏障精准拦截 */
+    uint32_t drop_before_barge = sm.rx_dropped_barge_frames;
+    assert(!botbod_vs_allow_downlink_audio(&sm, 4120ULL));
+    assert(!botbod_vs_allow_downlink_audio(&sm, 4150ULL));
+    assert(sm.rx_dropped_barge_frames == drop_before_barge + 2u);
+
+    /* 模拟局域网极快 RTT（15 ms 即收到 barge_in_acknowledged），
+     * 叠加 I2S 阻塞旧帧于 t=4105 写入时间戳：
+     * 绝不得因为 awaiting_barge_ack 提前清空而把 80 ms 余音窗拉回 280/560 ms！ */
+    assert(botbod_vs_on_opened(&sm, sid, "barge_in_acknowledged", 0u, 0u, 4115ULL, &was_ack));
+    assert(was_ack && !sm.awaiting_barge_ack);
+    assert(!botbod_vs_eval_uplink_echo_gate(&sm, false, 4105LL, true, 100, 4120ULL));
+    assert(!botbod_vs_eval_uplink_echo_gate(&sm, false, 4105LL, true, 100, 4179ULL));
+    assert(botbod_vs_eval_uplink_echo_gate(&sm, false, 4105LL, true, 100, 4180ULL));
+    assert(!sm.echo_gated_now);
+
+    /* 下行屏障已撤除：新回复到达后立即放行并重新激活 280 ms 正常防回声门控 */
+    assert(botbod_vs_allow_downlink_audio(&sm, 4500ULL));
+    botbod_vs_note_downlink_audio_rx(&sm, 4500ULL);
+    assert(sm.echo_gated_now && sm.downlink_was_active);
+    assert(!botbod_vs_eval_uplink_echo_gate(&sm, false, 4500LL, true, 100, 4779ULL));
+    assert(botbod_vs_eval_uplink_echo_gate(&sm, false, 4500LL, true, 100, 4780ULL));
+
+    /* 若异常网关不回 barge_in_acknowledged -> 满 1200 ms 兜底自动撤除防永久静音，
+     * 同时 80 ms 余音窗仍放行用户抢话 */
+    assert(botbod_vs_trigger_local_barge_in(&sm, 5000ULL, b_sid, sizeof(b_sid)));
+    assert(!botbod_vs_eval_uplink_echo_gate(&sm, false, 5005LL, true, 100, 5079ULL));
+    assert(botbod_vs_eval_uplink_echo_gate(&sm, false, 5005LL, true, 100, 5080ULL));
+    assert(!sm.echo_gated_now && sm.awaiting_barge_ack);
+    assert(!botbod_vs_allow_downlink_audio(&sm, 6199ULL));
+    assert(botbod_vs_allow_downlink_audio(&sm, 6200ULL));
+    assert(!sm.awaiting_barge_ack);
+
+    /* 若异常网关不回 ACK 且无下行音频到达，上行门控满 1200 ms 也必须自动释放屏障并恢复门控 */
+    assert(botbod_vs_trigger_local_barge_in(&sm, 6300ULL, b_sid, sizeof(b_sid)));
+    assert(sm.awaiting_barge_ack);
+    assert(botbod_vs_eval_uplink_echo_gate(&sm, false, -100000LL, true, 100, 7499ULL));
+    assert(sm.awaiting_barge_ack);
+    assert(botbod_vs_eval_uplink_echo_gate(&sm, false, -100000LL, true, 100, 7500ULL));
+    assert(!sm.awaiting_barge_ack);
+    /* 释放后一旦有队列音频立即恢复 280 ms 正常防回声门控 */
+    assert(!botbod_vs_eval_uplink_echo_gate(&sm, true, 7520LL, true, 100, 7520ULL));
+    assert(sm.echo_gated_now);
+
+    /* 6. 云端 VAD 打断代次去重、立即置位 echo_gated_now 与 80 ms 余音窗（抗残留旧 I2S 帧反推） */
+    assert(botbod_vs_on_upstream_barge_in(&sm, sid, 3u, 8000ULL));
+    assert(sm.upstream_barge_count == 1u && sm.last_generation_id == 3u && sm.echo_gated_now);
+    /* 重复或倒退代次必须去重忽略 */
+    assert(!botbod_vs_on_upstream_barge_in(&sm, sid, 3u, 8010ULL));
+    assert(!botbod_vs_on_upstream_barge_in(&sm, sid, 2u, 8020ULL));
+    assert(sm.upstream_barge_count == 1u);
+    /* 云端打断后即使旧帧于 8005 写完 I2S，也仅需 80 ms 余音窗即可恢复上行 */
+    assert(!botbod_vs_eval_uplink_echo_gate(&sm, false, 8005LL, true, 100, 8079ULL));
+    assert(botbod_vs_eval_uplink_echo_gate(&sm, false, 8005LL, true, 100, 8080ULL));
+
+    /* 7. 超时保护（5s 握手超时与 30 分钟会话上限）与旧云端协议拒收自动回退 */
+    bool was_open_to = false;
+    assert(!botbod_vs_check_timeout(&sm, 8080ULL, &was_open_to));
+    assert(botbod_vs_check_timeout(&sm, 1100ULL + BOTBOD_VS_MAX_DURATION_MS, &was_open_to));
+    assert(!was_open_to);
+
+    char closed_sid[BOTBOD_VS_SESSION_ID_MAX] = "";
+    assert(botbod_vs_close(&sm, closed_sid, sizeof(closed_sid)));
+    assert(strcmp(closed_sid, "vs-1") == 0 && sm.state == BOTBOD_VS_IDLE);
+    assert(!botbod_vs_close(&sm, closed_sid, sizeof(closed_sid)));
+
+    assert(botbod_vs_begin_open(&sm, "coze", 10000ULL, sid, sizeof(sid)));
+    assert(strcmp(sid, "vs-2") == 0);
+    assert(!botbod_vs_check_timeout(&sm, 14999ULL, &was_open_to));
+    assert(botbod_vs_check_timeout(&sm, 15000ULL, &was_open_to) && was_open_to);
+
+    /* 旧云端拒收 voice.session 协议后置位 hub_rejected，下次短按自动回退单回合 */
+    assert(botbod_vs_on_remote_closed_or_error(&sm, sid, true, true));
+    assert(sm.state == BOTBOD_VS_IDLE && sm.hub_rejected);
+    assert(!botbod_vs_can_start(&sm, true, true));
+    assert(botbod_vs_decide_home_pwr_action(&sm, false, false, true, true, false)
+           == BOTBOD_PWR_ACT_START_TURN);
+
+    /* 重连清 hub_rejected 后恢复支持实时通话 */
+    botbod_vs_reset(&sm, true);
+    assert(!sm.hub_rejected && botbod_vs_can_start(&sm, true, true));
+
+    printf("PASS: voice.session C11 state machine & echo gate tests\n");
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    exe = tmp_path / "test_voice_session_host"
+    cmd = [
+        "cc",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fsanitize=address,undefined",
+        f"-I{ESP32_DIR / 'components' / 'botbod_core' / 'include'}",
+        str(ui_core_c),
+        str(vs_core_c),
+        str(harness_c),
+        "-lpthread",
+        "-o",
+        str(exe),
+    ]
+    comp = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, f"编译 voice.session 主机测试失败:\n{comp.stdout}\n{comp.stderr}"
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+    assert run.returncode == 0, f"运行 voice.session 主机测试失败:\n{run.stdout}\n{run.stderr}"
+    assert "PASS: voice.session C11 state machine & echo gate tests" in run.stdout
+
+    # 8. 固件全链路源码接线门控
+    net_src = (ESP32_DIR / "main" / "botbod_net_bbp.c").read_text(encoding="utf-8")
+    assert '"voice_session"' in net_src
+    assert '"realtime_voice"' in net_src
+    assert "try_handle_voice_session_frame(" in net_src
+    assert "botbod_vs_allow_downlink_audio(" in net_src
+    assert "botbod_vs_eval_uplink_echo_gate(" in net_src
+    assert "botbod_vs_trigger_local_barge_in(" in net_src
+    assert "botbod_net_handle_voice_serial_cmd(" in net_src
+    assert "BOTBOD_VOICE_TX_LIVE_BATCH" in net_src
+    assert "botbod_board_get_last_speaker_write_ms(" in net_src
+    assert "s_arx_has_audio" in net_src
+    assert "vs_short_ready" in net_src
+    assert "!botbod_app_get_dnd() || botbod_app_get_mood() == 4u || vs_active_now" in net_src
+    assert "remote_bot_switch" in net_src
+    assert 'strcmp(code, "UNSUPPORTED_PRIMITIVE") == 0' in net_src
+    assert "if (proto_unsup)" in net_src
+    assert "!botbod_net_is_audio_rx_playing() && !botbod_net_is_voice_session_active()" in net_src
+    open_blk = net_src[
+        net_src.index("bool botbod_net_open_voice_session(") : net_src.index(
+            "bool botbod_net_barge_in_voice_session("
+        )
+    ]
+    assert "stop_audio_playback_for_voice_session(false)" not in open_blk
+    assert "botbod_board_clear_speaker_recent();" in open_blk
+    decide_start = net_src.index("botbod_pwr_home_action_t botbod_net_decide_home_pwr_action(")
+    decide_end = net_src.index("bool botbod_net_open_voice_session(")
+    decide_blk = net_src[decide_start:decide_end]
+    assert "rx_playing && (rx_has_audio || s_vs_sm.echo_gated_now)" in decide_blk
+
+    app_src = (ESP32_DIR / "main" / "app_main.c").read_text(encoding="utf-8")
+    assert "botbod_net_decide_home_pwr_action(" in app_src
+    assert "BOTBOD_PWR_ACT_OPEN_VOICE_SESSION" in app_src
+    assert "BOTBOD_PWR_ACT_BARGE_IN_VOICE_SESSION" in app_src
+    assert "BOTBOD_PWR_ACT_CLOSE_VOICE_SESSION" in app_src
+    assert "botbod_net_voice_session_eval_uplink(" in app_src
+    assert "botbod_board_audio_drain_rx(" in app_src
+    assert "vs_off_home_since_ms" in app_src
+
+    board_src = (ESP32_DIR / "main" / "board_waveshare_s3_175c.c").read_text(encoding="utf-8")
+    drain_blk = board_src[board_src.index("int botbod_board_audio_drain_rx(") :]
+    assert "mic_ctl_lock();" in drain_blk and "mic_ctl_unlock();" in drain_blk
+    assert "update_audio_level(" not in drain_blk, "防回声排空绝不得污染播报对口型音量"
+    assert "void botbod_board_clear_speaker_recent(" in board_src
+    assert "int64_t botbod_board_get_last_speaker_write_ms(" in board_src
+
+    console_src = (ESP32_DIR / "main" / "botbod_serial_console.c").read_text(encoding="utf-8")
+    assert "botbod_net_handle_voice_serial_cmd(" in console_src
+
+    menu_src = (ESP32_DIR / "main" / "botbod_ui_menu.c").read_text(encoding="utf-8")
+    assert "botbod_net_is_voice_session_active()" in menu_src
+    assert "botbod_net_is_voice_session_echo_gated()" in menu_src
+
+    avatar_src = (ESP32_DIR / "main" / "botbod_bbhd_jpeg.c").read_text(encoding="utf-8")
+    assert "botbod_net_is_voice_session_open()" in avatar_src
+    assert "botbod_net_is_voice_session_echo_gated()" in avatar_src
+
+    # 9. 端到端契约验证：固件生成的 voice.session 报文 + 40ms PCM 帧与本仓真实网关 100% 互通
+    hub_src = str(REPO_ROOT / "hub" / "src")
+    sdk_src = str(REPO_ROOT / "adapters" / "_sdk" / "src")
+    for p in (hub_src, sdk_src):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+    from botbod_adapter_sdk import (
+        BotAdapter,
+        CancelAck,
+        CancelFinalState,
+        DispatchAck,
+        DispatchTaskStatus,
+        HealthState,
+        HealthStatus,
+        VoiceCodec,
+        VoiceStreamHandle,
+    )
+    from botbod_hub.config import HubConfig
+    from botbod_hub.core.hub_core import HubCore
+    from botbod_hub.core.models import AdapterCapabilities, AdapterManifest
+    from botbod_hub.gateways.bbp_lite.models import get_bbp_extension_validator
+    from botbod_hub.gateways.bbp_lite.translator import BbpLiteTranslator
+    from botbod_hub.media.bbp_audio import encode_bbp_audio_frame
+
+    validator = get_bbp_extension_validator()
+    fw_open_msg = {
+        "version": "1.0",
+        "type": "voice.session",
+        "id": "vso-2",
+        "ts": 1000,
+        "seq": 2,
+        "payload": {
+            "session_id": "vs-1",
+            "action": "open",
+            "bot_id": "coze-rt",
+            "codec": "pcm16le",
+            "sample_rate": 16000,
+            "frame_ms": 20,
+        },
+    }
+    fw_barge_msg = {
+        "version": "1.0",
+        "type": "voice.session",
+        "id": "vsb-3",
+        "ts": 1200,
+        "seq": 3,
+        "payload": {
+            "session_id": "vs-1",
+            "action": "barge_in",
+            "reason": "button_barge_in",
+        },
+    }
+    fw_close_msg = {
+        "version": "1.0",
+        "type": "voice.session",
+        "id": "vsc-4",
+        "ts": 1400,
+        "seq": 4,
+        "payload": {
+            "session_id": "vs-1",
+            "action": "close",
+            "reason": "user_hangup",
+        },
+    }
+    for env_msg in (fw_open_msg, fw_barge_msg, fw_close_msg):
+        errs = list(validator.iter_errors(env_msg))
+        assert not errs, f"固件 voice.session 信封未通过 Schema 校验: {errs}"
+
+    class _StubHandle(VoiceStreamHandle):
+        def __init__(self, sid: str) -> None:
+            super().__init__(
+                stream_id=sid,
+                session_id=sid,
+                active=True,
+                codec=VoiceCodec.PCM16LE,
+                sample_rate=16000,
+            )
+            self._rx_chunks: list[bytes] = []
+            self._interrupted = 0
+            self._closed = False
+
+        async def send_audio(self, data: bytes) -> None:
+            self._rx_chunks.append(data)
+
+        async def interrupt(self) -> None:
+            self._interrupted += 1
+
+        async def close(self) -> None:
+            self._closed = True
+
+    class _StubAdapter(BotAdapter):
+        def __init__(self) -> None:
+            self.handle: _StubHandle | None = None
+
+        async def health_check(self) -> HealthStatus:
+            return HealthStatus(healthy=True, status=HealthState.OK, latency_ms=1.0, detail="ok")
+
+        async def dispatch_turn(self, _turn_ctx):
+            return DispatchAck(
+                accepted=True,
+                task_id="t-1",
+                status=DispatchTaskStatus.RUNNING,
+                accepted_at_ms=1000,
+            )
+
+        async def cancel_task(self, task_id: str) -> CancelAck:
+            return CancelAck(
+                task_id=task_id,
+                cancelled=True,
+                final_state=CancelFinalState.CANCELLED,
+            )
+
+        async def submit_approval(self, _approval_id: str, _decision):
+            raise NotImplementedError
+
+        async def subscribe_events(self, _sink) -> None:
+            return None
+
+        async def open_voice_stream(self, session):
+            assert session.codec == VoiceCodec.PCM16LE
+            self.handle = _StubHandle(session.session_id)
+            return self.handle
+
+        async def close(self) -> None:
+            return None
+
+    async def _run_e2e() -> None:
+        cfg = HubConfig(
+            db_path=tmp_path / "e2e_hub.sqlite3",
+            audit_ledger_path=tmp_path / "e2e_audit.jsonl",
+            plugins_dir=tmp_path / "e2e_empty",
+        )
+        core = HubCore(cfg)
+        await core.startup()
+        try:
+            adapter = _StubAdapter()
+            core.router.register_adapter(
+                "coze-rt",
+                adapter,
+                manifest=AdapterManifest(
+                    schema_version="1.0",
+                    id="coze-rt",
+                    display_name="Coze Realtime",
+                    version="0.1.0",
+                    maturity="native",
+                    compatible_hub=">=0.1.0,<0.2.0",
+                    capabilities=AdapterCapabilities(
+                        async_task=True,
+                        realtime_voice=True,
+                        outbound_mcp=False,
+                        approval_native=False,
+                    ),
+                ),
+                make_default=True,
+            )
+            sent_json: list[dict[str, object]] = []
+            seq_box = [0]
+
+            def next_seq() -> int:
+                seq_box[0] += 1
+                return seq_box[0]
+
+            async def send_json(obj: dict[str, object]) -> None:
+                sent_json.append(obj)
+
+            async def send_bytes(_raw: bytes) -> None:
+                return None
+
+            async def on_reg(_nid: str) -> None:
+                return None
+
+            tr = BbpLiteTranslator(
+                core=core,
+                auth_device_id="bb-175c-test",
+                send_json=send_json,
+                send_bytes=send_bytes,
+                next_seq=next_seq,
+                on_registered=on_reg,
+            )
+            await tr.handle_inbound_envelope(
+                {
+                    "version": "1.0",
+                    "type": "device.manifest",
+                    "id": "mf-1",
+                    "ts": 900,
+                    "seq": 1,
+                    "payload": {
+                        "node_id": "bb-175c-test",
+                        "model_id": "botbod-waveshare-s3-175c",
+                        "display_name": "微雪 1.75C 实机",
+                        "firmware_version": "0.3.2",
+                        "audio": {"codecs": ["pcm16le"], "sample_rates": [16000], "frame_ms": 20},
+                        "capabilities": {
+                            "buttons": True,
+                            "sensors": True,
+                            "camera": False,
+                            "offline_queue": False,
+                            "approval_ack": True,
+                            "audio_played_ack": True,
+                            "voice_session": True,
+                        },
+                    },
+                }
+            )
+            await tr.handle_inbound_envelope(fw_open_msg)
+            assert sent_json[-1]["type"] == "voice.session"
+            assert sent_json[-1]["payload"]["action"] == "opened"
+            # 模拟固件 2 帧合包（40ms = 1280 B @ 16kHz PCM16LE）上行二进制帧
+            frame_40ms = encode_bbp_audio_frame(
+                b"\x10\x00" * 640,
+                codec="pcm16le",
+                sample_rate_hz=16000,
+                channels=1,
+                frame_ms=40,
+                seq=0,
+                timestamp_ms=0,
+            )
+            await tr.handle_inbound_binary(frame_40ms)
+            assert adapter.handle is not None
+            assert len(adapter.handle._rx_chunks) == 1
+            assert len(adapter.handle._rx_chunks[0]) == 1280
+
+            await tr.handle_inbound_envelope(fw_barge_msg)
+            assert sent_json[-1]["type"] == "voice.session"
+            assert sent_json[-1]["payload"]["action"] == "opened"
+            assert sent_json[-1]["payload"]["reason"] == "barge_in_acknowledged"
+            assert adapter.handle._interrupted == 1
+
+            await tr.handle_inbound_envelope(fw_close_msg)
+            assert sent_json[-1]["type"] == "voice.session"
+            assert sent_json[-1]["payload"]["action"] == "closed"
+            assert adapter.handle._closed is True
+        finally:
+            await core.shutdown()
+
+    asyncio.run(_run_e2e())
+
+
+def test_http_401_status_and_ws_retry_backoff_host(tmp_path: Path) -> None:
+    """ASan/UBSan 验证 HTTP 401/403 不吞没、WSS 退避与刷新冷却策略，及防抢核守卫。"""
+    import re
+
+    prov_c = ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_prov_core.c"
+    ui_core_c = ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_ui_core.c"
+    mdns_c = ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_mdns_core.c"
+    portal_c = ESP32_DIR / "components" / "botbod_core" / "src" / "botbod_portal_core.c"
+    assert prov_c.is_file() and ui_core_c.is_file()
+
+    harness_c = tmp_path / "test_net_retry_host.c"
+    harness_c.write_text(
+        r"""
+#include "botbod_core.h"
+#include <assert.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+int main(void) {
+    /* 1. HTTP 状态码解析：无 WWW-Authenticate/Bearer 挑战头的 401/403 不可吞成 -1 */
+    assert(botbod_http_resolve_status(true, true, 200) == 200);
+    assert(botbod_http_resolve_status(true, false, 200) == 200);
+    assert(botbod_http_resolve_status(false, true, 401) == 401);
+    assert(botbod_http_resolve_status(false, true, 403) == 403);
+    assert(botbod_http_resolve_status(false, true, 302) == 302);
+    assert(botbod_http_resolve_status(false, true, 503) == 503);
+    assert(botbod_http_resolve_status(false, true, 599) == 599);
+    /* 2xx 若 perform 失败（如正文截断）必须返回 -1，严防误签残缺 JSON */
+    assert(botbod_http_resolve_status(false, true, 200) == -1);
+    assert(botbod_http_resolve_status(false, true, 204) == -1);
+    assert(botbod_http_resolve_status(false, true, 101) == -1);
+    /* 响应头未完整接收或越界/连接失败一律返回 -1 */
+    assert(botbod_http_resolve_status(false, false, 401) == -1);
+    assert(botbod_http_resolve_status(false, false, -1) == -1);
+    assert(botbod_http_resolve_status(false, true, 0) == -1);
+    assert(botbod_http_resolve_status(true, true, 99) == -1);
+    assert(botbod_http_resolve_status(true, true, 600) == -1);
+
+    /* 2. NULL 指针安全 */
+    bool forced = true, auth_rej = true;
+    botbod_net_retry_init(NULL);
+    botbod_net_retry_on_token_pair(NULL, 0, 3600);
+    botbod_net_retry_on_pairing_cleared(NULL, true);
+    botbod_net_retry_on_wifi_got_ip(NULL);
+    botbod_net_retry_on_ws_connected(NULL);
+    botbod_net_retry_on_ws_closed(NULL, 0, 401, false, false, 1);
+    assert(!botbod_net_retry_should_refresh(NULL, 0, &forced, &auth_rej));
+    assert(!forced && !auth_rej);
+    assert(botbod_net_retry_on_refresh_result(NULL, 0, 401, false, 0, false, true) ==
+           BOTBOD_REFRESH_ACT_NONE);
+    assert(!botbod_net_retry_can_connect_ws(NULL, 0));
+
+    /* 3. WSS 401 -> 立即刷新 -> 401 明确失效 -> 清空并停手 */
+    botbod_net_retry_t st;
+    botbod_net_retry_on_token_pair(&st, 1000ULL, 3600);
+    assert(st.token_expires_ms == 3601000ULL);
+    assert(botbod_net_retry_can_connect_ws(&st, 1000ULL));
+    assert(!botbod_net_retry_should_refresh(&st, 1000ULL, &forced, &auth_rej));
+
+    botbod_net_retry_on_ws_closed(&st, 2000ULL, 401, false, false, 1);
+    assert(!botbod_net_retry_can_connect_ws(&st, 2000ULL));
+    assert(!botbod_net_retry_can_connect_ws(&st, 100000ULL));
+    assert(botbod_net_retry_should_refresh(&st, 2000ULL, &forced, &auth_rej));
+    assert(forced && auth_rej);
+
+    botbod_refresh_action_t act =
+        botbod_net_retry_on_refresh_result(&st, 2500ULL, 401, false, 0, false, true);
+    assert(act == BOTBOD_REFRESH_ACT_CLEAR_AUTH);
+    assert(st.auth_stopped);
+    assert(!botbod_net_retry_can_connect_ws(&st, 9999999ULL));
+    assert(!botbod_net_retry_should_refresh(&st, 9999999ULL, &forced, &auth_rej));
+
+    /* Wi-Fi 闪断恢复绝不解除已明确的 auth_stopped */
+    botbod_net_retry_on_wifi_got_ip(&st);
+    assert(st.auth_stopped);
+    assert(!botbod_net_retry_can_connect_ws(&st, 9999999ULL));
+
+    /* 4. WSS 401 -> 刷新遇 503 瞬时故障 -> 指数退避且 forced 无法穿透冷却，期间禁连 WSS */
+    botbod_net_retry_on_token_pair(&st, 1000ULL, 3600);
+    botbod_net_retry_on_ws_closed(&st, 5000ULL, 401, false, false, 1);
+    const uint64_t expected_ref_delays[] = {
+        15000ULL, 30000ULL, 60000ULL, 120000ULL, 300000ULL, 300000ULL,
+    };
+    uint64_t now = 5000ULL;
+    for (size_t i = 0; i < 6; ++i) {
+        assert(botbod_net_retry_should_refresh(&st, now, &forced, &auth_rej));
+        assert(forced && auth_rej);
+        act = botbod_net_retry_on_refresh_result(&st, now, 503, false, 0, false, true);
+        assert(act == BOTBOD_REFRESH_ACT_RETRY_BACKOFF);
+        assert(!st.auth_stopped);
+        /* 冷却期间即便再次收到 401 也不得穿透冷却或放行 WSS */
+        botbod_net_retry_on_ws_closed(&st, now + 1000ULL, 401, false, false, (int)(i + 2));
+        uint64_t before_due = now + expected_ref_delays[i] - 1ULL;
+        assert(!botbod_net_retry_should_refresh(&st, before_due, &forced, &auth_rej));
+        assert(!botbod_net_retry_can_connect_ws(&st, before_due));
+        now += expected_ref_delays[i];
+    }
+    /* Wi-Fi 重连后（非 auth_stopped）允许立即重试刷新 */
+    botbod_net_retry_on_wifi_got_ip(&st);
+    assert(botbod_net_retry_should_refresh(&st, now - 100000ULL, &forced, &auth_rej));
+    /* 刷新返回 200 但缺双令牌视为异常退避，不放行 WSS */
+    act = botbod_net_retry_on_refresh_result(&st, now, 200, false, 3600, false, true);
+    assert(act == BOTBOD_REFRESH_ACT_RETRY_BACKOFF);
+    assert(!botbod_net_retry_can_connect_ws(&st, now + 1000ULL));
+    /* 刷新成功 200 后立即重置并允许重连 */
+    act = botbod_net_retry_on_refresh_result(&st, now + 15000ULL, 200, true, 1800, false, true);
+    assert(act == BOTBOD_REFRESH_ACT_UPDATED);
+    assert(botbod_net_retry_can_connect_ws(&st, now + 15000ULL));
+    assert(st.refresh_backoff_idx == 0u);
+    assert(st.ws_backoff_idx == 0u);
+
+    /* 5. 缺少 refresh_token：401 触发应清空停手；例行到期前刷新不误删有效 access_token */
+    botbod_net_retry_on_token_pair(&st, 0ULL, 200);
+    assert(!botbod_net_retry_should_refresh(&st, 79999ULL, &forced, &auth_rej));
+    assert(botbod_net_retry_should_refresh(&st, 80000ULL, &forced, &auth_rej));
+    assert(!forced && !auth_rej);
+    act = botbod_net_retry_on_refresh_result(&st, 80000ULL, -1, false, 0, true, false);
+    assert(act == BOTBOD_REFRESH_ACT_RETRY_BACKOFF);
+    assert(!st.auth_stopped);
+    assert(botbod_net_retry_can_connect_ws(&st, 80000ULL));
+    assert(!botbod_net_retry_should_refresh(&st, 80000ULL + 299999ULL, &forced, &auth_rej));
+
+    botbod_net_retry_on_token_pair(&st, 0ULL, 3600);
+    act = botbod_net_retry_on_refresh_result(&st, 1000ULL, -1, false, 0, true, true);
+    assert(act == BOTBOD_REFRESH_ACT_CLEAR_AUTH);
+    assert(st.auth_stopped);
+
+    /* 6. 普通断网指数退避（2/4/8/15/30/60s 封顶）与闪断/稳定会话区分 */
+    botbod_net_retry_on_token_pair(&st, 0ULL, 3600);
+    const uint64_t expected_ws_delays[] = {
+        2000ULL, 4000ULL, 8000ULL, 15000ULL, 30000ULL, 60000ULL, 60000ULL,
+    };
+    now = 10000ULL;
+    for (size_t i = 0; i < 7; ++i) {
+        /* 模拟连上后 1 秒内秒踢（stable_session=false）：退避必须继续攀升 */
+        botbod_net_retry_on_ws_connected(&st);
+        botbod_net_retry_on_ws_closed(&st, now, 0, false, false, 1);
+        assert(!botbod_net_retry_can_connect_ws(&st, now + expected_ws_delays[i] - 1ULL));
+        assert(botbod_net_retry_can_connect_ws(&st, now + expected_ws_delays[i]));
+        now += expected_ws_delays[i];
+    }
+    /* 稳定在线 >= 10s 后断开：退避重置为 2000ms */
+    botbod_net_retry_on_ws_connected(&st);
+    botbod_net_retry_on_ws_closed(&st, now, 0, true, false, 0);
+    assert(!botbod_net_retry_can_connect_ws(&st, now + 1999ULL));
+    assert(botbod_net_retry_can_connect_ws(&st, now + 2000ULL));
+    /* Wi-Fi 断线重连后立即重置退避 */
+    botbod_net_retry_on_ws_closed(&st, now + 2000ULL, 0, false, false, 1);
+    assert(!botbod_net_retry_can_connect_ws(&st, now + 2000ULL + 100ULL));
+    botbod_net_retry_on_wifi_got_ip(&st);
+    assert(botbod_net_retry_can_connect_ws(&st, now + 2000ULL + 100ULL));
+
+    /* 7. TTL 极值钳位与 next_wait_ms 调度窗口 */
+    botbod_net_retry_on_token_pair(&st, 100ULL, 10);
+    assert(st.token_expires_ms == 100ULL + 3600000ULL);
+    botbod_net_retry_on_token_pair(&st, 100ULL, INT64_MAX);
+    assert(st.token_expires_ms == 100ULL + 86400ULL * 365ULL * 1000ULL);
+    botbod_net_retry_on_token_pair(&st, UINT64_MAX - 500ULL, 3600);
+    assert(st.token_expires_ms == UINT64_MAX);
+
+    botbod_net_retry_init(&st);
+    /* 未配网空闲：SoftAP 关 30s、开 3s；激活退避 60s 不截断 */
+    assert(botbod_net_retry_next_wait_ms(&st, 0ULL, true, false, false, 0u, false) == 30000u);
+    assert(botbod_net_retry_next_wait_ms(&st, 0ULL, true, false, false, 0u, true) == 3000u);
+    assert(botbod_net_retry_next_wait_ms(&st, 0ULL, true, false, false, 60000u, false) == 60000u);
+    assert(botbod_net_retry_next_wait_ms(&st, 0ULL, true, false, false, 60000u, true) == 3000u);
+    assert(botbod_net_retry_next_wait_ms(&st, 0ULL, true, false, false, 5u, false) == 50u);
+    /* 已配网断 Wi-Fi 或鉴权停手：安静 30s */
+    st.auth_stopped = true;
+    assert(botbod_net_retry_next_wait_ms(&st, 0ULL, true, true, false, 0u, false) == 30000u);
+    st.auth_stopped = false;
+    assert(botbod_net_retry_next_wait_ms(&st, 0ULL, false, true, false, 0u, false) == 30000u);
+    /* 已配网等待 WS 退避 4s */
+    botbod_net_retry_on_token_pair(&st, 0ULL, 3600);
+    st.ws_next_ms = 4000ULL;
+    assert(botbod_net_retry_next_wait_ms(&st, 1000ULL, true, true, false, 0u, false) == 3000u);
+    assert(botbod_net_retry_next_wait_ms(&st, 1000ULL, true, true, true, 0u, false) == 30000u);
+
+    /* 7B. 401 刷新 503 冷却期间，迟到的 DISCONNECTED(http=0 或 401) 不得将 ws_next_ms 往回调小 */
+    botbod_net_retry_on_token_pair(&st, 1000ULL, 3600);
+    botbod_net_retry_on_ws_closed(&st, 2000ULL, 401, false, false, 1);
+    act = botbod_net_retry_on_refresh_result(&st, 2500ULL, 503, false, 0, false, true);
+    assert(act == BOTBOD_REFRESH_ACT_RETRY_BACKOFF);
+    assert(st.ws_next_ms == 17500ULL);
+    botbod_net_retry_on_ws_closed(&st, 3000ULL, 0, false, false, 1);
+    assert(st.ws_next_ms == 17500ULL);
+    assert(!botbod_net_retry_can_connect_ws(&st, 17499ULL));
+    botbod_net_retry_on_ws_closed(&st, 3500ULL, 401, false, false, 2);
+    assert(st.ws_next_ms == 17500ULL);
+
+    puts("PASS: http 401 status and ws retry backoff host tests");
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "test_net_retry_host"
+    subprocess.run(
+        [
+            "cc",
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            f"-I{ESP32_DIR / 'components' / 'botbod_core' / 'include'}",
+            str(harness_c),
+            str(prov_c),
+            str(ui_core_c),
+            str(mdns_c),
+            str(portal_c),
+            "-o",
+            str(exe),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    proc = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+    assert "PASS: http 401 status and ws retry backoff host tests" in proc.stdout
+
+    # 8. 源码接线与防抢核优先级守卫
+    net_src = (ESP32_DIR / "main" / "botbod_net_bbp.c").read_text(encoding="utf-8")
+    assert "botbod_http_resolve_status(" in net_src, "令牌请求须保留完整响应头的 401/403 等状态码"
+    assert ".max_authorization_retries = -1" in net_src, "Bearer 端点须禁用内置认证自动重试"
+    assert "HTTP_EVENT_ON_HEADERS_COMPLETE" in net_src
+    assert ".disable_auto_reconnect = true" in net_src, (
+        "WSS 须禁用底层 5 秒盲目重连改由退避状态机托管"
+    )
+    assert "botbod_net_retry_on_ws_closed(" in net_src
+    assert "botbod_net_retry_can_connect_ws(" in net_src
+    assert "botbod_net_retry_on_refresh_result(" in net_src
+    assert "s_ws_task_handle" in net_src, "动态调整优先级须仅限 websocket_task 自身防止误降发送线程"
+
+    m_net = re.search(r"#define\s+BOTBOD_NET_BBP_TASK_PRIO\s+(\d+)", net_src)
+    m_hs = re.search(r"#define\s+BOTBOD_WS_HANDSHAKE_TASK_PRIO\s+(\d+)", net_src)
+    m_act = re.search(r"#define\s+BOTBOD_WS_ACTIVE_TASK_PRIO\s+(\d+)", net_src)
+    assert m_net and m_hs and m_act
+    assert int(m_net.group(1)) < 4, "bb_net_bbp 优先级必须低于 bb_avatar(4) 防 TLS 握手抢核"
+    assert int(m_hs.group(1)) < 4, "WSS 握手期优先级必须低于 bb_avatar(4) 防 TLS 握手抢核"
+    assert int(m_act.group(1)) >= 6, "WSS 建连后须恢复高优先级保障全双工语音收发"
+
+    # 9. 连接握手防优先级继承粘滞、统计盲区修复与并发安全守卫
+    guard_h = (ESP32_DIR / "main" / "botbod_ws_connect_guard.h").read_text(encoding="utf-8")
+    assert "xSemaphoreGiveRecursive(lock)" in guard_h
+    assert "xSemaphoreTakeRecursive(lock, portMAX_DELAY)" in guard_h
+    assert "botbod_ws_connect_unlocked((client)->lock" in guard_h
+    cmake_src = (ESP32_DIR / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert "espressif__esp_websocket_client" in cmake_src
+    assert "botbod_ws_connect_guard.h" in cmake_src
+    comp_yml = (ESP32_DIR / "main" / "idf_component.yml").read_text(encoding="utf-8")
+    assert 'espressif/esp_websocket_client: "1.2.3"' in comp_yml
+
+    disp_src = (ESP32_DIR / "main" / "botbod_disp.c").read_text(encoding="utf-8")
+    assert "dt < 2000000LL" not in disp_src, "显示帧间隔统计不得静默丢弃 >=2 秒冻结尖峰"
+    assert "dt < 30000000LL" in disp_src
+
+    assert "s_ws_lifecycle_mutex" in net_src, "WSS 启停生命周期须互斥串行防止 start/destroy 竞态"
+    assert "s_token_epoch" in net_src, "令牌刷新须校验凭据代次防止过期响应覆盖新配网"
+    assert "s_ws_disconnected_ms" in net_src, "稳定会话时长须以真实断开时刻计算"
+    assert "WEBSOCKET_ERROR_TYPE_TCP_TRANSPORT" in net_src, (
+        "仅在 TCP_TRANSPORT 错误时读取 errno/tls"
+    )
+    assert "net_wipe_mem(" in net_src, "栈上敏感令牌缓冲离开作用域前须显式擦除"
+    assert net_src.count("botbod_net_retry_on_ws_closed(") >= 4, (
+        "URL 非法、init 失败、start 失败与正常断连均须记入退避防止 50ms 紧循环"
+    )
+    assert "if (ok1 && !ok2)" in net_src and "nvs_erase_key_impl(BOTBOD_NVS_ACCESS_TOK)" in net_src
+    assert 'if (!botbod_net_nvs_get_str("bb_active_bot"' in net_src
+
+    # 10. botbod_activate_step 在 set_token_pair 写 NVS 失败时必须退避而非 200ms 紧循环
+    act_c = tmp_path / "test_activate_save_fail.c"
+    act_c.write_text(
+        r"""
+#include "botbod_core.h"
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static bool s_fail_save = true;
+static bool stub_get(const char *k, char *out, size_t cap) {
+    if (strcmp(k, "bb_hub_url") == 0) {
+        snprintf(out, cap, "https://hub.example.com");
+        return true;
+    }
+    if (strcmp(k, "bb_sdk_tok") == 0) {
+        snprintf(out, cap, "bbsdk_0123456789abcdef0123456789abcdef");
+        return true;
+    }
+    out[0] = '\0';
+    return false;
+}
+static bool stub_prov(void) { return false; }
+static bool stub_wifi(void) { return true; }
+static const char *stub_nid(void) { return "bb-175c-test02"; }
+static bool stub_save(const char *a, const char *r, int64_t e) {
+    (void)a; (void)r; (void)e;
+    return !s_fail_save;
+}
+static int stub_mint(const char *h, const char *s, const char *d,
+                     char *oa, size_t ac, char *or_, size_t rc, int64_t *oe) {
+    (void)h; (void)s; (void)d;
+    snprintf(oa, ac, "bbdt_acc_ok_12345678");
+    snprintf(or_, rc, "bbrt_ref_ok_12345678");
+    *oe = 3600;
+    return 200;
+}
+int main(void) {
+    botbod_prov_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.nvs_get_str = stub_get;
+    ops.is_provisioned = stub_prov;
+    ops.wifi_is_connected = stub_wifi;
+    ops.node_id = stub_nid;
+    ops.set_token_pair = stub_save;
+    ops.mint_device_token = stub_mint;
+    botbod_prov_early_init();
+    botbod_prov_reset_state();
+    botbod_prov_set_ops(&ops);
+
+    uint32_t bo = 0u;
+    assert(botbod_activate_step(&bo) == BOTBOD_ACT_RETRY_BACKOFF);
+    assert(bo == 2000u);
+    assert(botbod_activate_step(&bo) == BOTBOD_ACT_RETRY_BACKOFF);
+    assert(bo == 4000u);
+    s_fail_save = false;
+    assert(botbod_activate_step(&bo) == BOTBOD_ACT_MINT_OK);
+    puts("PASS: activate set_token_pair failure backoff");
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    act_exe = tmp_path / "test_activate_save_fail"
+    subprocess.run(
+        [
+            "cc",
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            f"-I{ESP32_DIR / 'components' / 'botbod_core' / 'include'}",
+            str(act_c),
+            str(prov_c),
+            str(ui_core_c),
+            str(mdns_c),
+            str(portal_c),
+            "-o",
+            str(act_exe),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    act_proc = subprocess.run([str(act_exe)], check=True, capture_output=True, text=True)
+    assert "PASS: activate set_token_pair failure backoff" in act_proc.stdout

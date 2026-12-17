@@ -123,6 +123,7 @@ class _PendingTurnBuffer:
     modality: str
     codec: str
     sample_rate_hz: int
+    explicit_bot_id: str | None = None
     offline_queued: bool = False
     queued_at_ms: int | None = None
     offline_replay: bool = False
@@ -296,7 +297,7 @@ class _LiveVoiceSessionBridge:
             intr_pb = getattr(core.media, "interrupt_playback", None)
             if callable(intr_pb):
                 with contextlib.suppress(Exception):
-                    res = intr_pb()
+                    res = intr_pb(session_id=self.session_id)
                     if hasattr(res, "__await__"):
                         await res
 
@@ -384,6 +385,10 @@ class BbpLiteTranslator:
         self._suppress_idle_timeout_count: int = 0
         self._last_synced_turn_status: dict[str, tuple[str, str]] = {}
         self._approval_expiries_ms: dict[str, int] = {}
+        self._supports_approval_result_ack: bool = False
+        self._supports_audio_config_sync: bool = False
+        self._locally_decided_approvals: set[str] = set()
+        self._locally_timed_out_approvals: set[str] = set()
         self._pending_auth_window_events: deque[HubEvent] = deque()
         self._max_pending_auth_window_events: int = 128
         self._flushing_auth_window: bool = False
@@ -394,6 +399,15 @@ class BbpLiteTranslator:
         self._pending_mp3_mime: str = "audio/mpeg"
         self._pending_mp3_cue: dict[str, Any] | None = None
         self._pending_mp3_is_stub: bool = False
+        self._pending_mp3_turn_id: str | None = None
+        self._pending_mp3_message_id: str | None = None
+        self._pending_mp3_text: str = ""
+        self._downlink_audio_gen: int = 0
+        self._last_sent_audio_config_gen: int = 0
+        self._last_sent_audio_config_mid: str = ""
+        self._turn_text_cache: dict[str, str] = {}
+        self._turn_audio_started: set[str] = set()
+        self._turn_audio_eos_sent: set[str] = set()
         self._avatar_cue_sent_keys: deque[str] = deque()
         self._avatar_cue_sent_set: set[str] = set()
         self._active_voice_sessions: dict[str, _LiveVoiceSessionBridge] = {}
@@ -405,6 +419,9 @@ class BbpLiteTranslator:
         self._pending_mp3_mime = "audio/mpeg"
         self._pending_mp3_cue = None
         self._pending_mp3_is_stub = False
+        self._pending_mp3_turn_id = None
+        self._pending_mp3_message_id = None
+        self._pending_mp3_text = ""
 
     def _forget_avatar_cue_key(self, stream_key: str | None) -> None:
         if not stream_key or stream_key not in self._avatar_cue_sent_set:
@@ -443,7 +460,12 @@ class BbpLiteTranslator:
         stream_key = self._pending_mp3_key
         pending_cue = self._pending_mp3_cue
         is_stub = self._pending_mp3_is_stub
+        pending_turn_id = self._pending_mp3_turn_id
+        pending_msg_id = self._pending_mp3_message_id
+        pending_text = self._pending_mp3_text
         self._clear_pending_mp3()
+        if pending_turn_id and pending_turn_id in self._cancelled_turns:
+            return
         cue_key = stream_key if stream_key and stream_key != "_" else None
         await self._emit_avatar_cue_once(pending_cue, stream_key=cue_key)
         await self._emit_downlink_tts_frames(
@@ -451,6 +473,10 @@ class BbpLiteTranslator:
             mime_type=mime_type,
             is_final=is_final,
             is_stub=is_stub,
+            turn_id=pending_turn_id,
+            message_id=pending_msg_id,
+            spoken_text=pending_text,
+            gen_guard=self._downlink_audio_gen,
         )
         if is_final:
             self._forget_avatar_cue_key(cue_key)
@@ -558,6 +584,10 @@ class BbpLiteTranslator:
             await self._handle_device_error(payload, ref_id=ref_id)
         elif msg_type == "wardrobe.event":
             await self._handle_wardrobe_event(payload, ref_id=ref_id)
+        elif msg_type == "audio.played":
+            await self._handle_audio_played(payload)
+        elif msg_type == "audio.progress":
+            await self._handle_audio_progress(payload)
         else:
             await self._send_error(
                 "UNSUPPORTED_PRIMITIVE",
@@ -688,7 +718,11 @@ class BbpLiteTranslator:
 
         try:
             reg_input = DeviceRegistrationInput.from_bbp_manifest(envelope)
-            record = await self._core.register_device(reg_input, protocol=DeviceProtocol.BBP_LITE)
+            record = await self._core.register_device(
+                reg_input,
+                protocol=DeviceProtocol.BBP_LITE,
+                defer_online_hooks=True,
+            )
         except RegistryError as exc:
             await self._send_error("INVALID_MANIFEST", exc.message, ref_id=ref_id)
             return
@@ -716,6 +750,17 @@ class BbpLiteTranslator:
             set_lang_fn = getattr(self._core, "set_node_lang", None)
             if callable(set_lang_fn):
                 set_lang_fn(record.node_id, self._device_lang)
+        caps_obj = payload.get("capabilities")
+        self._supports_approval_result_ack = bool(
+            isinstance(caps_obj, Mapping) and caps_obj.get("approval_ack") is True
+        )
+        self._supports_audio_config_sync = bool(
+            isinstance(caps_obj, Mapping)
+            and (
+                caps_obj.get("audio_played_ack") is True
+                or caps_obj.get("playout_receipt") is True
+            )
+        )
         if reg_input.audio is not None:
             if reg_input.audio.codecs:
                 first_codec = str(reg_input.audio.codecs[0]).lower()
@@ -730,6 +775,9 @@ class BbpLiteTranslator:
 
         await self._on_registered(record.node_id)
         await self._flush_auth_window_events()
+        on_ready = getattr(self._core, "on_device_channel_ready", None)
+        if callable(on_ready):
+            await on_ready(record.node_id)
 
     async def _handle_turn_start(self, payload: Mapping[str, Any], *, ref_id: str | None) -> None:
         assert self.node_id is not None
@@ -782,9 +830,15 @@ class BbpLiteTranslator:
             await self._send_error(str(exc.code), exc.message, ref_id=ref_id, turn_id=turn_id)
             return
 
+        explicit_bot_clean = (
+            str(explicit_bot).strip()
+            if isinstance(explicit_bot, str) and explicit_bot.strip()
+            else None
+        )
         self._active_turns[turn_id] = _PendingTurnBuffer(
             turn_id=turn_id,
             bot_id=resolved_bot,
+            explicit_bot_id=explicit_bot_clean,
             modality=modality,
             codec=codec,
             sample_rate_hz=sample_rate,
@@ -793,6 +847,14 @@ class BbpLiteTranslator:
         )
         self._current_turn_id = turn_id
         self._last_turn_id = turn_id
+        voice_tracer = getattr(self._core, "voice_tracer", None)
+        if voice_tracer is not None and hasattr(voice_tracer, "start_trace"):
+            voice_tracer.start_trace(
+                node_id=self.node_id,
+                bot_id=resolved_bot,
+                turn_id=turn_id,
+                lang=self._device_lang,
+            )
 
         # 当系统暂无已加载外部 Bot 时使用合法 botId 占位满足 Schema 枚举校验
         ack_bot_id = resolved_bot if len(resolved_bot) >= 3 else "system-bot"
@@ -956,6 +1018,15 @@ class BbpLiteTranslator:
             return
 
         merged_text = "\n".join(turn_buf.text_parts).strip() or None
+        voice_tracer = getattr(self._core, "voice_tracer", None)
+        if voice_tracer is not None and hasattr(voice_tracer, "mark_stage"):
+            voice_tracer.mark_stage(
+                turn_id,
+                "capture_end",
+                node_id=self.node_id,
+                bot_id=turn_buf.bot_id,
+                audio_bytes=turn_buf.audio_total_bytes,
+            )
         try:
             wav_bytes, target_sr = await self._decode_and_pack_audio(turn_buf)
         except MediaPipelineError as exc:
@@ -1014,7 +1085,7 @@ class BbpLiteTranslator:
         req = TurnRequest(
             turn_id=turn_id,
             node_id=self.node_id,
-            bot_id=turn_buf.bot_id,
+            bot_id=turn_buf.explicit_bot_id,
             modality=modality,
             text=merged_text,
             audio_bytes=wav_bytes,
@@ -1069,7 +1140,18 @@ class BbpLiteTranslator:
         turn_id = str(payload["turn_id"])
         reason = str(payload["reason"])
         self._cancelled_turns.add(turn_id)
+        self._downlink_audio_gen += 1
+        self._turn_audio_started.discard(turn_id)
+        self._turn_audio_eos_sent.discard(turn_id)
         self._clear_pending_mp3()
+        voice_tracer = getattr(self._core, "voice_tracer", None)
+        if voice_tracer is not None and hasattr(voice_tracer, "mark_stage"):
+            voice_tracer.mark_stage(
+                turn_id,
+                "interrupt_requested",
+                node_id=self.node_id,
+                reason=reason,
+            )
         turn_buf = self._active_turns.pop(turn_id, None)
         if self._current_turn_id == turn_id:
             self._current_turn_id = None
@@ -1163,7 +1245,8 @@ class BbpLiteTranslator:
                         await res
                 except Exception:  # noqa: BLE001
                     pass
-        # P1：将终端上报的 ui.state 回投中枢 EventBus，供 HubCore 完成互动卡片到 origin_widget 闭环
+        # P1：将终端上报的 ui.state 完整字段回投中枢 EventBus，
+        # 供 HubCore 完成互动卡片与主动通知回执闭环
         event_bus = getattr(self._core, "event_bus", None)
         if event_bus is not None:
             ui_payload: dict[str, Any] = {
@@ -1173,6 +1256,19 @@ class BbpLiteTranslator:
                 "state": payload.get("state"),
                 "selected_action_id": payload.get("selected_action_id"),
             }
+            for passthrough_key in (
+                "notice_id",
+                "job_id",
+                "command_id",
+                "generation",
+                "badge_count",
+                "silent_only",
+                "screen_woken",
+                "ack_text",
+                "detail",
+            ):
+                if passthrough_key in payload and payload.get(passthrough_key) is not None:
+                    ui_payload[passthrough_key] = payload.get(passthrough_key)
             ui_ev = HubEvent(
                 event_type="ui_state",
                 node_id=self.node_id,
@@ -1212,6 +1308,9 @@ class BbpLiteTranslator:
             )
             if has_pending:
                 self._suppress_idle_timeout_count += 1
+            if len(self._locally_timed_out_approvals) > 256:
+                self._locally_timed_out_approvals.clear()
+            self._locally_timed_out_approvals.add(approval_id)
             try:
                 await self._core.submit_approval_decision(
                     approval_id=approval_id,
@@ -1224,6 +1323,7 @@ class BbpLiteTranslator:
                     channel="bbp_lite",
                 )
             except CoreError:
+                self._locally_timed_out_approvals.discard(approval_id)
                 if has_pending and self._suppress_idle_timeout_count > 0:
                     self._suppress_idle_timeout_count -= 1
             await self._send_error(
@@ -1234,6 +1334,9 @@ class BbpLiteTranslator:
             )
             return
 
+        if len(self._locally_decided_approvals) > 256:
+            self._locally_decided_approvals.clear()
+        self._locally_decided_approvals.add(approval_id)
         try:
             await self._core.submit_approval_decision(
                 approval_id=approval_id,
@@ -1248,6 +1351,7 @@ class BbpLiteTranslator:
                 selected_option_label=str(selected_label) if selected_label is not None else None,
             )
         except CoreError as exc:
+            self._locally_decided_approvals.discard(approval_id)
             if exc.code == CoreErrorCode.INVALID_STATE_TRANSITION:
                 err_code = "APPROVAL_NOT_FOUND"
             else:
@@ -1394,12 +1498,22 @@ class BbpLiteTranslator:
             turn_id = self._resolve_event_turn_id(event)
             if turn_id in self._cancelled_turns:
                 return
+            delta_text = str(payload.get("text") or "")
+            if delta_text:
+                if payload.get("final") is True:
+                    self._turn_text_cache[turn_id] = delta_text
+                else:
+                    self._turn_text_cache[turn_id] = (
+                        f"{self._turn_text_cache.get(turn_id, '')}{delta_text}"
+                    )[-4096:]
+                if len(self._turn_text_cache) > 128:
+                    self._turn_text_cache.pop(next(iter(self._turn_text_cache)))
             await self._send_json(
                 build_bbp_envelope(
                     "turn.delta",
                     {
                         "turn_id": turn_id,
-                        "text_delta": str(payload.get("text") or ""),
+                        "text_delta": delta_text,
                         "final_chunk": bool(payload.get("final", False)),
                     },
                     seq=self._next_seq(),
@@ -1409,12 +1523,52 @@ class BbpLiteTranslator:
 
         if ev_type == "task_done":
             turn_id = self._resolve_event_turn_id(event)
-            if turn_id in self._done_emitted_turns:
+            if turn_id in self._done_emitted_turns or turn_id in self._cancelled_turns:
+                self._clear_pending_mp3()
+                self._turn_audio_started.discard(turn_id)
+                self._turn_audio_eos_sent.discard(turn_id)
                 return
             if self._pending_mp3_buf and turn_id not in self._cancelled_turns:
                 await self._flush_pending_mp3(is_final=True)
             else:
                 self._clear_pending_mp3()
+            # 整句在流式切句阶段已发过音频（final=False）而尾句为空时，
+            # 仅在流仍有效且未被按停时补发唯一一帧结束标志
+            audio_keys = [k for k in (turn_id, event.task_id) if k]
+            had_audio = any(k in self._turn_audio_started for k in audio_keys)
+            had_eos = any(k in self._turn_audio_eos_sent for k in audio_keys)
+            playout_clock = getattr(self._core, "playout_clock", None)
+            stream_still_active = True
+            if playout_clock is not None and self.node_id:
+                node_snap = playout_clock.get_node_snapshot(self.node_id)
+                if node_snap is not None and (
+                    not node_snap.get("active") or node_snap.get("stopped_by_user")
+                ):
+                    stream_still_active = False
+            if (
+                had_audio
+                and not had_eos
+                and stream_still_active
+                and turn_id not in self._cancelled_turns
+            ):
+                eos_frame = encode_bbp_audio_frame(
+                    b"",
+                    codec=self._preferred_codec,
+                    sample_rate_hz=self._preferred_rate_hz,
+                    channels=1,
+                    frame_ms=self._preferred_frame_ms,
+                    seq=self._audio_out_seq,
+                    timestamp_ms=self._audio_out_ts_ms,
+                    end_of_stream=True,
+                    offline_replay=False,
+                )
+                self._audio_out_seq += 1
+                await self._send_bytes(eos_frame)
+                for k in audio_keys:
+                    self._turn_audio_eos_sent.add(k)
+            for k in audio_keys:
+                self._turn_audio_started.discard(k)
+                self._turn_audio_eos_sent.discard(k)
             raw_final = str(payload.get("final_state") or "completed").lower()
             finish_reason = "cancelled" if raw_final == "cancelled" else "completed"
             done_payload: dict[str, Any] = {
@@ -1551,6 +1705,101 @@ class BbpLiteTranslator:
             )
             return
 
+        if ev_type in {"approval_resolved", "approval_revoked"}:
+            approval_id = str(payload.get("approval_id") or "").strip()
+            if not approval_id:
+                return
+            self._approval_expiries_ms.pop(approval_id, None)
+            was_local_timeout = approval_id in self._locally_timed_out_approvals
+            self._locally_timed_out_approvals.discard(approval_id)
+            was_local_decision = approval_id in self._locally_decided_approvals
+            self._locally_decided_approvals.discard(approval_id)
+            decision_val = str(payload.get("decision") or "").strip().lower()
+            is_revoked = (
+                ev_type == "approval_revoked"
+                or bool(payload.get("revoked", False))
+                or decision_val in {"timeout", "cancelled"}
+            )
+            if is_revoked:
+                # 客户端自行上报过期且已收到 APPROVAL_TIMEOUT 报错时，
+                # 未声明 approval_ack 的旧端不重复推撤回帧
+                if was_local_timeout and not self._supports_approval_result_ack:
+                    return
+                await self._send_json(
+                    build_bbp_envelope(
+                        "approval.revoke",
+                        {
+                            "approval_id": approval_id,
+                            "reason": decision_val or "revoked",
+                        },
+                        seq=self._next_seq(),
+                    )
+                )
+            else:
+                # 本连接自行裁决时，仅向声明 capabilities.approval_ack=true 的终端回推确认帧；
+                # 若系控制台或外部渠道代为裁决，则始终推送以清理本机挂起卡片。
+                if was_local_decision and not self._supports_approval_result_ack:
+                    return
+                await self._send_json(
+                    build_bbp_envelope(
+                        "approval.result",
+                        {
+                            "approval_id": approval_id,
+                            "decision": decision_val or "deny",
+                            "accepted": True,
+                        },
+                        seq=self._next_seq(),
+                    )
+                )
+            return
+
+        if ev_type == "audio_config":
+            cfg_gen = max(0, int(payload.get("generation") or self._downlink_audio_gen))
+            cfg_reason = str(payload.get("reason") or "")[:128]
+            if cfg_reason in {"handoff_stop_origin", "voice_stop_playout"}:
+                # 跨端交接停原端或语音指令停声：同步递增网关下行代次并清空挂起 MP3，阻止原端残流续发
+                self._downlink_audio_gen = max(self._downlink_audio_gen + 1, cfg_gen)
+                self._clear_pending_mp3()
+            cfg_payload: dict[str, Any] = {
+                "prebuf_ms": int(payload.get("prebuf_ms") or 240),
+                "rebuf_ms": int(payload.get("rebuf_ms") or 180),
+                "short_eos_immediate": bool(payload.get("short_eos_immediate", True)),
+                "generation": cfg_gen,
+            }
+            if payload.get("message_id"):
+                cfg_payload["message_id"] = str(payload["message_id"])[:128]
+            if cfg_reason:
+                cfg_payload["reason"] = cfg_reason
+            self._supports_audio_config_sync = True
+            self._last_sent_audio_config_gen = cfg_gen
+            if cfg_payload.get("message_id"):
+                self._last_sent_audio_config_mid = str(cfg_payload["message_id"])
+            await self._send_json(
+                build_bbp_envelope("audio.config", cfg_payload, seq=self._next_seq())
+            )
+            return
+
+        if ev_type == "proactive_notice":
+            notice_payload: dict[str, Any] = {
+                "notice_id": str(payload.get("notice_id") or f"ntc-{self._next_seq()}")[:128],
+                "category": str(payload.get("category") or "proactive"),
+                "title": str(payload.get("title") or "通知")[:128],
+                "summary": str(payload.get("summary") or "")[:1024],
+                "urgency": str(payload.get("urgency") or "normal"),
+                "silent_only": bool(payload.get("silent_only", False)),
+                "wake_screen": bool(payload.get("wake_screen", True)),
+                "badge_count": max(0, int(payload.get("badge_count") or 0)),
+            }
+            for opt_key in ("job_id", "command_id", "source", "reason"):
+                if payload.get(opt_key):
+                    notice_payload[opt_key] = str(payload[opt_key])[:256]
+            if payload.get("generation") is not None:
+                notice_payload["generation"] = max(0, int(payload["generation"]))
+            await self._send_json(
+                build_bbp_envelope("proactive.notice", notice_payload, seq=self._next_seq())
+            )
+            return
+
         if ev_type == "device_invoke":
             cmd = str(payload.get("command") or "")
             timeout_ms = int(payload.get("timeout_ms") or 5000)
@@ -1572,6 +1821,10 @@ class BbpLiteTranslator:
             if norm_state == TerminalState.IDLE.value:
                 if detail == "device_registered":
                     return
+                safe_bot_idle = str(event.bot_id or "system-bot").strip().lower()
+                if len(safe_bot_idle) < 3:
+                    safe_bot_idle = f"{safe_bot_idle or 'hub'}-bot"
+                self._last_synced_turn_status.pop(f"companion-{safe_bot_idle}"[:64], None)
                 if event.turn_id and event.turn_id in self._suppress_idle_turn_ids:
                     self._suppress_idle_turn_ids.discard(event.turn_id)
                     return
@@ -1587,15 +1840,21 @@ class BbpLiteTranslator:
                 )
                 return
 
-            # P1：将活跃回合内非空闲 agent_status 复用冻结原语 turn.ack 同步给端侧
+            # P1：将活跃回合内非空闲 agent_status 复用冻结原语 turn.ack 同步给端侧；
+            # 对适配器主动上报的伴随监听态（非本机内部录音启动事件）同样通过 turn.ack 合法枚举同步。
             if norm_state in {
+                TerminalState.LISTENING.value,
                 TerminalState.THINKING.value,
                 TerminalState.RESPONDING.value,
                 TerminalState.SPEAKING.value,
             }:
                 internal_dup_details = {
                     "begin_turn",
+                    "turn_start",
                     "turn_started",
+                    "offline_queued_turn_start",
+                    "voice_alias_rerouted",
+                    "listening",
                     "dispatch_turn",
                     "dispatched_to_adapter",
                     "adapter_text_delta",
@@ -1605,11 +1864,18 @@ class BbpLiteTranslator:
                 }
                 if detail in internal_dup_details:
                     return
+                if norm_state == TerminalState.LISTENING.value and not detail:
+                    return
                 active_tid: str | None = None
                 if event.turn_id:
                     active_tid = event.turn_id
                 elif event.task_id and event.task_id in self._task_to_turn:
                     active_tid = self._task_to_turn[event.task_id]
+                safe_bot = str(event.bot_id or "system-bot").strip().lower()
+                if len(safe_bot) < 3:
+                    safe_bot = f"{safe_bot or 'hub'}-bot"
+                if norm_state == TerminalState.LISTENING.value and not active_tid:
+                    active_tid = f"companion-{safe_bot}"[:64]
                 if (
                     not active_tid
                     or active_tid in self._done_emitted_turns
@@ -1623,9 +1889,6 @@ class BbpLiteTranslator:
                 if len(self._last_synced_turn_status) > 256:
                     self._last_synced_turn_status.pop(next(iter(self._last_synced_turn_status)))
 
-                safe_bot = str(event.bot_id or "system-bot").strip().lower()
-                if len(safe_bot) < 3:
-                    safe_bot = f"{safe_bot or 'hub'}-bot"
                 task_id_val = str(event.task_id or f"status-{active_tid}")[:128]
                 ack_payload: dict[str, Any] = {
                     "turn_id": active_tid[:64],
@@ -1642,8 +1905,9 @@ class BbpLiteTranslator:
             return
 
         if ev_type == "bot_switched":
-            # 控制台或外部路由切角后主动推送 bot.switch(result) 同步硬件 NVS，避免重连回弹
-            if str(payload.get("reason") or "") == "bbp_lite_switch":
+            # 控制台或持久语音切角后主动推送 bot.switch(result) 同步硬件 NVS，避免重连回弹；
+            # 单轮点名切流（voice_alias）仅影响当次回合，不覆写硬件持久化默认 Bot。
+            if str(payload.get("reason") or "") in {"bbp_lite_switch", "voice_alias"}:
                 return
             active_bot = str(payload.get("active_bot_id") or "").strip()
             if not active_bot:
@@ -1662,6 +1926,14 @@ class BbpLiteTranslator:
             return
 
         if ev_type == "tts_audio":
+            resolved_turn = (
+                event.turn_id
+                or (self._task_to_turn.get(event.task_id) if event.task_id else None)
+                or event.task_id
+            )
+            if resolved_turn and resolved_turn in self._cancelled_turns:
+                self._clear_pending_mp3()
+                return
             stream_key = (
                 str(
                     payload.get("message_id")
@@ -1673,6 +1945,7 @@ class BbpLiteTranslator:
                 or None
             )
             if payload.get("interrupted") is True:
+                self._downlink_audio_gen += 1
                 self._clear_pending_mp3()
                 self._forget_avatar_cue_key(stream_key)
                 if not payload.get("chunk_b64"):
@@ -1689,8 +1962,12 @@ class BbpLiteTranslator:
 
             # 当由 mcp_speak 直接发声且附带文本时，同步将字幕下发至屏幕展示
             spoken_text = str(payload.get("text") or "").strip()
+            msg_id_raw = str(payload.get("message_id") or "").strip()
+            effective_spoken_text = spoken_text or (
+                self._turn_text_cache.get(resolved_turn, "") if resolved_turn else ""
+            )
             if spoken_text and payload.get("source") == "mcp_speak":
-                msg_id = str(payload.get("message_id") or f"spk-{uuid.uuid4().hex[:8]}")[:48]
+                msg_id = (msg_id_raw or f"spk-{uuid.uuid4().hex[:8]}")[:48]
                 await self._send_json(
                     build_bbp_envelope(
                         "turn.delta",
@@ -1710,6 +1987,7 @@ class BbpLiteTranslator:
                 urgency=str(payload.get("urgency") or "normal"),
             )
             is_stub = _is_stub_tts_payload(payload)
+            gen_snapshot = self._downlink_audio_gen
 
             mime_type = str(payload.get("mime_type") or "audio/mpeg").lower()
             is_final = bool(payload.get("final", False))
@@ -1722,6 +2000,10 @@ class BbpLiteTranslator:
                     if len(self._pending_mp3_buf) + len(raw_audio) <= max_mp3_bytes:
                         self._pending_mp3_key = mp3_key
                         self._pending_mp3_mime = mime_type
+                        self._pending_mp3_turn_id = resolved_turn
+                        self._pending_mp3_message_id = msg_id_raw or self._pending_mp3_message_id
+                        if effective_spoken_text and not self._pending_mp3_text:
+                            self._pending_mp3_text = effective_spoken_text
                         if self._pending_mp3_cue is None and cue_dict is not None:
                             self._pending_mp3_cue = cue_dict
                         self._pending_mp3_is_stub = self._pending_mp3_is_stub or is_stub
@@ -1731,6 +2013,8 @@ class BbpLiteTranslator:
                     return
                 effective_cue = cue_dict
                 effective_is_stub = is_stub
+                effective_msg_id = msg_id_raw or self._pending_mp3_message_id
+                merged_spoken_text = effective_spoken_text or self._pending_mp3_text
                 if self._pending_mp3_buf and self._pending_mp3_key == mp3_key:
                     max_mp3_bytes = 8 * 1024 * 1024
                     if len(self._pending_mp3_buf) + len(raw_audio) <= max_mp3_bytes:
@@ -1740,24 +2024,52 @@ class BbpLiteTranslator:
                     effective_is_stub = self._pending_mp3_is_stub or is_stub
                     self._clear_pending_mp3()
                 await self._emit_avatar_cue_once(effective_cue, stream_key=stream_key)
-                await self._emit_downlink_tts_frames(
+                sent_ok = await self._emit_downlink_tts_frames(
                     raw_audio,
                     mime_type=mime_type,
                     is_final=is_final,
                     is_stub=effective_is_stub,
+                    turn_id=resolved_turn,
+                    message_id=effective_msg_id,
+                    spoken_text=merged_spoken_text,
+                    gen_guard=gen_snapshot,
                 )
                 self._forget_avatar_cue_key(stream_key)
+                if sent_ok and msg_id_raw and payload.get("source") == "mcp_speak":
+                    confirm_fn = getattr(self._core, "confirm_delivery_receipt", None)
+                    if callable(confirm_fn):
+                        with contextlib.suppress(Exception):
+                            await confirm_fn(
+                                msg_id_raw,
+                                node_id=self.node_id,
+                                stage="dispatched",
+                                detail="bbp_lite_frames_sent",
+                            )
                 return
 
             await self._emit_avatar_cue_once(cue_dict, stream_key=stream_key)
-            await self._emit_downlink_tts_frames(
+            sent_ok = await self._emit_downlink_tts_frames(
                 raw_audio,
                 mime_type=mime_type,
                 is_final=is_final,
                 is_stub=is_stub,
+                turn_id=resolved_turn,
+                message_id=msg_id_raw or None,
+                spoken_text=effective_spoken_text,
+                gen_guard=gen_snapshot,
             )
             if is_final:
                 self._forget_avatar_cue_key(stream_key)
+            if sent_ok and msg_id_raw and payload.get("source") == "mcp_speak":
+                confirm_fn = getattr(self._core, "confirm_delivery_receipt", None)
+                if callable(confirm_fn):
+                    with contextlib.suppress(Exception):
+                        await confirm_fn(
+                            msg_id_raw,
+                            node_id=self.node_id,
+                            stage="dispatched",
+                            detail="bbp_lite_frames_sent",
+                        )
 
     async def _emit_downlink_tts_frames(
         self,
@@ -1766,8 +2078,19 @@ class BbpLiteTranslator:
         mime_type: str,
         is_final: bool,
         is_stub: bool = False,
-    ) -> None:
-        """将 TTS 音频转换为设备受支持格式，并按 60 ms 标准 PCM 帧与柔性节拍分片发送。"""
+        turn_id: str | None = None,
+        message_id: str | None = None,
+        spoken_text: str = "",
+        gen_guard: int | None = None,
+    ) -> bool:
+        """将 TTS 音频转换为设备受支持格式，并按 60 ms 标准 PCM 帧与柔性节拍分片发送。
+
+        返回值：True 表示本段全部帧完整发出；False 表示因取消/停声/代次切换/空帧被中止。
+        """
+        if turn_id and turn_id in self._cancelled_turns:
+            return False
+        if gen_guard is not None and gen_guard != self._downlink_audio_gen:
+            return False
         codec: Literal["opus", "lc3", "pcm16le"] = "pcm16le"
         sample_rate_hz: Literal[8000, 16000, 24000, 48000] = self._preferred_rate_hz
         channels: Literal[1, 2] = 1
@@ -1836,7 +2159,7 @@ class BbpLiteTranslator:
 
         total = len(frame_bytes)
         if total == 0:
-            return
+            return False
         total_chunks = (total + step - 1) // step
 
         # 流式柔性节拍：前 6 片（约 360 ms）零等待灌满硬件预缓冲，后续按节拍平稳推流防爆 TCP 窗口
@@ -1852,11 +2175,95 @@ class BbpLiteTranslator:
             total_duration_ms = (total * 1000.0) / bytes_per_sec if bytes_per_sec > 0 else 0.0
             enable_pacing = total_duration_ms > _DOWNLINK_MIN_PACED_DURATION_MS
 
+        playout_clock = getattr(self._core, "playout_clock", None)
+        voice_tracer = getattr(self._core, "voice_tracer", None)
+        buffer_advisor = getattr(self._core, "buffer_advisor", None)
+        # 优先使用与 delivery_tracker 一致的 message_id，其次 turn_id，最后兜底带 node_id 的流标识
+        clean_msg_id = str(message_id or "").strip()
+        stream_mid = (
+            clean_msg_id
+            or str(turn_id or "").strip()
+            or f"downlink-{self.node_id or 'anon'}-{self._downlink_audio_gen}"
+        )
+        clean_spoken = str(spoken_text or "").strip()
+        active_playout_gen = 0
+        pending_sync_text = ""
+        if playout_clock is not None and self.node_id:
+            existing_snap = playout_clock.get_message_snapshot(stream_mid)
+            if (
+                existing_snap is not None
+                and existing_snap.get("active")
+                and existing_snap.get("node_id") == self.node_id
+            ):
+                active_playout_gen = int(existing_snap["generation"])
+                if clean_spoken:
+                    pending_sync_text = clean_spoken
+            else:
+                opened = playout_clock.open_stream(
+                    node_id=self.node_id,
+                    message_id=stream_mid,
+                    turn_id=str(turn_id or ""),
+                    full_text=clean_spoken,
+                    sample_rate_hz=sample_rate_hz,
+                )
+                active_playout_gen = opened.generation
+            # 对支持播放回执或曾下发过非零代次的终端，
+            # 在开启新代次或切换流标识时主动下发 audio.config 同步代次与 message_id
+            if (
+                self._supports_audio_config_sync
+                and active_playout_gen > 0
+                and (
+                    active_playout_gen != self._last_sent_audio_config_gen
+                    or stream_mid != self._last_sent_audio_config_mid
+                )
+            ):
+                tier = (
+                    buffer_advisor.get_tier(self.node_id)
+                    if buffer_advisor is not None
+                    else None
+                )
+                sync_cfg: dict[str, Any] = {
+                    "prebuf_ms": int(tier.prebuf_ms) if tier is not None else 240,
+                    "rebuf_ms": int(tier.rebuf_ms) if tier is not None else 180,
+                    "short_eos_immediate": (
+                        bool(tier.short_eos_immediate) if tier is not None else True
+                    ),
+                    "generation": active_playout_gen,
+                    "message_id": stream_mid[:128],
+                    "reason": "stream_sync",
+                }
+                self._last_sent_audio_config_gen = active_playout_gen
+                self._last_sent_audio_config_mid = stream_mid
+                await self._send_json(
+                    build_bbp_envelope("audio.config", sync_cfg, seq=self._next_seq())
+                )
+
         for chunk_idx, offset in enumerate(range(0, total, step)):
+            if turn_id and turn_id in self._cancelled_turns:
+                return False
+            if gen_guard is not None and gen_guard != self._downlink_audio_gen:
+                return False
             if enable_pacing and chunk_idx >= _DOWNLINK_PREBUFFER_CHUNKS:
                 await asyncio.sleep(pace_s)
+                if turn_id and turn_id in self._cancelled_turns:
+                    return False
+                if gen_guard is not None and gen_guard != self._downlink_audio_gen:
+                    return False
             piece = frame_bytes[offset : offset + step]
-            last_piece = (offset + step >= total) and is_final
+            already_eos = bool(turn_id and turn_id in self._turn_audio_eos_sent)
+            last_piece = (offset + step >= total) and is_final and not already_eos
+            if playout_clock is not None and self.node_id and active_playout_gen > 0:
+                piece_samples = (len(piece) // (2 * channels)) if codec == "pcm16le" else 0
+                allowed = playout_clock.record_sent_samples(
+                    node_id=self.node_id,
+                    message_id=stream_mid,
+                    generation=active_playout_gen,
+                    samples=piece_samples,
+                    eos=last_piece,
+                    sync_text=pending_sync_text if chunk_idx == 0 else "",
+                )
+                if not allowed:
+                    return False
             encoded = encode_bbp_audio_frame(
                 piece,
                 codec=codec,
@@ -1870,7 +2277,123 @@ class BbpLiteTranslator:
             )
             self._audio_out_seq += 1
             self._audio_out_ts_ms += frame_ms_out
+            trace_key = str(turn_id or stream_mid or "").strip()
+            if chunk_idx == 0 and voice_tracer is not None and trace_key:
+                voice_tracer.mark_stage(
+                    trace_key,
+                    "gateway_first_frame",
+                    node_id=self.node_id or "",
+                    sample_rate_hz=sample_rate_hz,
+                )
+            if turn_id:
+                self._turn_audio_started.add(turn_id)
+                if last_piece:
+                    self._turn_audio_eos_sent.add(turn_id)
             await self._send_bytes(encoded)
+        return True
+
+    async def _handle_audio_progress(self, payload: Mapping[str, Any]) -> None:
+        """接收设备播报中的实时采样点、缓冲余量与欠载遥测，驱动声画时钟同步。"""
+        assert self.node_id is not None
+        message_id = str(payload.get("message_id") or "").strip()
+        raw_samples = payload.get("played_samples")
+        if not message_id or not isinstance(raw_samples, int) or isinstance(raw_samples, bool):
+            return
+        report_fn = getattr(self._core, "report_audio_progress", None)
+        if callable(report_fn):
+            await report_fn(
+                node_id=self.node_id,
+                message_id=message_id,
+                played_samples=max(0, int(raw_samples)),
+                buffer_ms=max(0, int(payload.get("buffer_ms") or 0)),
+                underruns=max(0, int(payload.get("underruns") or 0)),
+                generation=(
+                    int(payload["generation"])
+                    if isinstance(payload.get("generation"), int)
+                    and not isinstance(payload.get("generation"), bool)
+                    else None
+                ),
+                sample_rate_hz=(
+                    int(payload["sample_rate_hz"])
+                    if isinstance(payload.get("sample_rate_hz"), int)
+                    and not isinstance(payload.get("sample_rate_hz"), bool)
+                    else None
+                ),
+                state=str(payload.get("state") or "playing"),
+            )
+
+    async def _handle_audio_played(self, payload: Mapping[str, Any]) -> None:
+        """接收设备端上报的音频播放完成或本地抢停回执，同步更新交付记录、时钟与自适应缓冲。"""
+        assert self.node_id is not None
+        message_id = str(payload.get("message_id") or "").strip()
+        if not message_id:
+            return
+        raw_samples = payload.get("played_samples")
+        played_samples = (
+            int(raw_samples)
+            if isinstance(raw_samples, int) and not isinstance(raw_samples, bool)
+            else None
+        )
+        stopped_by_user = bool(payload.get("stopped_by_user", False))
+        if stopped_by_user:
+            # 用户按停声立即递增网关下行代次、清空挂起 MP3 缓冲并标记取消，阻止在途协程继续推帧
+            self._downlink_audio_gen += 1
+            self._clear_pending_mp3()
+            self._cancelled_turns.add(message_id)
+            playout_clock = getattr(self._core, "playout_clock", None)
+            if playout_clock is not None:
+                snap = playout_clock.get_message_snapshot(message_id)
+                if snap and snap.get("turn_id"):
+                    self._cancelled_turns.add(str(snap["turn_id"]))
+            if self._current_turn_id:
+                self._cancelled_turns.add(self._current_turn_id)
+        underruns = (
+            int(payload["underruns"])
+            if isinstance(payload.get("underruns"), int)
+            and not isinstance(payload.get("underruns"), bool)
+            else 0
+        )
+        buffer_ms = (
+            int(payload["buffer_ms"])
+            if isinstance(payload.get("buffer_ms"), int)
+            and not isinstance(payload.get("buffer_ms"), bool)
+            else 0
+        )
+        generation = (
+            int(payload["generation"])
+            if isinstance(payload.get("generation"), int)
+            and not isinstance(payload.get("generation"), bool)
+            else None
+        )
+        sample_rate_hz = (
+            int(payload["sample_rate_hz"])
+            if isinstance(payload.get("sample_rate_hz"), int)
+            and not isinstance(payload.get("sample_rate_hz"), bool)
+            else None
+        )
+        report_played_fn = getattr(self._core, "report_audio_played", None)
+        if callable(report_played_fn):
+            await report_played_fn(
+                node_id=self.node_id,
+                message_id=message_id,
+                played_samples=played_samples,
+                buffer_ms=buffer_ms,
+                underruns=underruns,
+                generation=generation,
+                sample_rate_hz=sample_rate_hz,
+                stopped_by_user=stopped_by_user,
+                detail=str(payload.get("detail") or "device_audio_played")[:128],
+            )
+            return
+        confirm_fn = getattr(self._core, "confirm_delivery_receipt", None)
+        if callable(confirm_fn):
+            await confirm_fn(
+                message_id,
+                node_id=self.node_id,
+                stage="cancelled" if stopped_by_user else "played",
+                played_samples=played_samples,
+                detail=str(payload.get("detail") or "device_audio_played")[:128],
+            )
 
     async def _handle_bot_list(self, payload: Mapping[str, Any], *, ref_id: str | None) -> None:
         """处理富终端自主 bot.list 请求，返回当前已启用智能体清单与唯一激活项。"""
@@ -1885,6 +2408,8 @@ class BbpLiteTranslator:
         bot_list_res = self._core.router.list_bots(node_id=self.node_id)
         bots_out: list[dict[str, Any]] = []
         for item in bot_list_res.bots:
+            if not getattr(item, "authorized_for_node", True):
+                continue
             caps = getattr(item, "capabilities", None)
             bots_out.append(
                 {
@@ -1892,16 +2417,24 @@ class BbpLiteTranslator:
                     "display_name": item.display_name,
                     "enabled": True,
                     "healthy": bool(item.healthy),
+                    "availability_status": str(
+                        getattr(item, "availability_status", "loaded") or "loaded"
+                    ),
                     "realtime_voice": bool(getattr(caps, "realtime_voice", False))
                     if caps is not None
                     else False,
                 }
             )
-        active_bot = (
-            bot_list_res.active_bot_id
-            or bot_list_res.default_bot_id
-            or (bots_out[0]["id"] if bots_out else "system-bot")
-        )
+        authorized_ids = {entry["id"] for entry in bots_out}
+        if bot_list_res.active_bot_id and bot_list_res.active_bot_id in authorized_ids:
+            active_bot = bot_list_res.active_bot_id
+        elif bot_list_res.default_bot_id and bot_list_res.default_bot_id in authorized_ids:
+            active_bot = bot_list_res.default_bot_id
+        elif bots_out:
+            active_bot = bots_out[0]["id"]
+        else:
+            # 该设备未获准使用任何 Bot（如全部撤权锁定），绝不下发未授权的默认 Bot 标识
+            active_bot = ""
         await self._send_json(
             build_bbp_envelope(
                 "bot.list",
@@ -1955,6 +2488,7 @@ class BbpLiteTranslator:
                         raw_audio,
                         codec_hint=bridge.codec,
                         format_hint=fmt_hint,
+                        language=self._device_lang,
                     )
                     transcript = str(getattr(stt_res, "text", "") or "").strip()
             if bridge.closed or gen != bridge.generation_id:
@@ -2103,11 +2637,12 @@ class BbpLiteTranslator:
             bridge.last_upstream_barge_gen = upstream_gen
         bridge.last_upstream_barge_ts = now_mono
         bridge.generation_id += 1
+        self._downlink_audio_gen += 1
         if getattr(self._core, "media", None) is not None:
             intr_pb = getattr(self._core.media, "interrupt_playback", None)
             if callable(intr_pb):
                 with contextlib.suppress(Exception):
-                    res = intr_pb()
+                    res = intr_pb(session_id=bridge.session_id)
                     if hasattr(res, "__await__"):
                         await res
         await self._send_json(

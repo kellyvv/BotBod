@@ -40,11 +40,14 @@ test("validateWifiSsid 放行 1..32 UTF-8 字节并拦截空串、超长字节�
   }
 });
 
-test("validateWifiPassword 放行开放热点空串与 8..63 位密码，拦截短密码与换行控制字符", () => {
+test("validateWifiPassword 放行开放热点空串与 8..63 字节 UTF-8 密码，拦截短密码、超长多字节密码与换行控制字符", () => {
   assert.equal(validateWifiPassword(""), true);
   assert.equal(validateWifiPassword("12345678"), true);
   assert.equal(validateWifiPassword("pass with spaces 99"), true);
   assert.equal(validateWifiPassword("P".repeat(63)), true);
+  // 21 个汉字 = 63 UTF-8 字节（放行）；22 个汉字 = 66 UTF-8 字节（超出固件 63 字节上限，必须拦截）
+  assert.equal(validateWifiPassword("测".repeat(21)), true);
+  assert.equal(validateWifiPassword("测".repeat(22)), false);
 
   for (const bad of [
     "short7!",
@@ -161,7 +164,7 @@ test("开放热点留空密码跳过 >wifi.pass=，且旧固件无 Wi-Fi 回执�
     return null;
   });
 
-  await sendProvisioning(
+  const res = await sendProvisioning(
     port,
     {
       hubUrl: VALID_HUB,
@@ -179,7 +182,39 @@ test("开放热点留空密码跳过 >wifi.pass=，且旧固件无 Wi-Fi 回执�
     `\n>botbod_token=${VALID_TOKEN}\n`,
     "\n>wifi.connect\n",
   ]);
+  assert.equal(res?.confirmed, false);
+  assert.deepEqual(res?.unconfirmedSteps, ["wifiSsid", "wifiConnect"]);
   assert.equal(isClosed(), true);
+});
+
+test("Wi-Fi SSID/密码/联网任一步被设备明确拒绝时立即报错终止，绝不谎报成功", async () => {
+  for (const [rejectCmd, expectedKey] of [
+    ["wifi.ssid", "wifi.ssidFailed"],
+    ["wifi.pass", "wifi.passFailed"],
+    ["wifi.connect", "wifi.connectFailed"],
+  ]) {
+    const { port, isClosed } = createMockPort((chunk) => {
+      const m = chunk.trim().match(/^>([^=\s]+)/);
+      if (!m) return null;
+      const key = m[1];
+      return `@${key} ${key === rejectCmd ? "error invalid" : "ok"}\n`;
+    });
+    await assert.rejects(
+      sendProvisioning(
+        port,
+        {
+          hubUrl: VALID_HUB,
+          token: VALID_TOKEN,
+          wifiSsid: "LabNet",
+          wifiPassword: "ValidPassword123",
+          autoConnectWifi: true,
+        },
+        { bootWaitMs: 0, wifiStepTimeoutMs: 200 },
+      ),
+      (err) => err.i18n?.key === expectedKey,
+    );
+    assert.equal(isClosed(), true);
+  }
 });
 
 test("flasher-core 日志脱敏彻底屏蔽 >wifi.pass=、管理员密码与各类控制台令牌", () => {

@@ -36,6 +36,7 @@ import {
   type NorthbridgeCatalogData,
   type NorthbridgeRecipeField,
   type NorthbridgeRecipeItem,
+  type RemoteAssistantItem,
   type SniffUrlResponse,
 } from "@/lib/consoleBridge";
 import { useConsoleStore } from "@/lib/useConsoleStore";
@@ -99,6 +100,13 @@ export function NorthbridgeAddBotDialog({
   const [formValues, setFormValues] = useState<Record<string, unknown>>({});
   const [detectedModels, setDetectedModels] = useState<string[]>([]);
   const [showAdvanced, setShowAdvanced] = useState(false);
+
+  // 凭据拉取远端账号下已有助手 / 模型列表状态
+  const [remoteFetching, setRemoteFetching] = useState(false);
+  const [remoteItems, setRemoteItems] = useState<RemoteAssistantItem[]>([]);
+  const [remoteHint, setRemoteHint] = useState<string | null>(null);
+  const [remoteOk, setRemoteOk] = useState(true);
+  const [remoteWorkspaceId, setRemoteWorkspaceId] = useState("");
 
   // 一键打招呼验收反馈与提交互斥态
   const [greetResult, setGreetResult] = useState<GreetBotResponse | null>(null);
@@ -208,6 +216,10 @@ export function NorthbridgeAddBotDialog({
     setDescription(opts?.description || recipe.description || "");
     setFormValues(initialVals);
     setDetectedModels(opts?.models || []);
+    setRemoteItems([]);
+    setRemoteHint(null);
+    setRemoteOk(true);
+    setRemoteWorkspaceId("");
     setMakeDefault(existingBotIds.length === 0);
     setShowAdvanced(false);
     setGreetResult(null);
@@ -569,6 +581,77 @@ export function NorthbridgeAddBotDialog({
     );
   };
 
+  const canFetchRemoteAssistants = Boolean(
+    selectedRecipe &&
+      [
+        "coze-api",
+        "openclaw",
+        "openai-compatible",
+        "ollama",
+        "open-webui",
+        "fastgpt",
+        "gemini-direct",
+      ].includes(selectedRecipe.id),
+  );
+
+  const handleFetchRemoteAssistants = async () => {
+    if (!selectedRecipe) return;
+    setRemoteFetching(true);
+    setRemoteHint(null);
+    try {
+      const baseUrl = String(
+        formValues.base_url || formValues.api_base || formValues.api_base_url || "",
+      ).trim();
+      const apiKey = String(
+        formValues.api_key ||
+          formValues.token ||
+          formValues.access_token ||
+          formValues.auth_token ||
+          "",
+      ).trim();
+      const res = await api.listRemoteAssistants({
+        recipe_id: selectedRecipe.id,
+        base_url: baseUrl || undefined,
+        api_key: apiKey || undefined,
+        workspace_id: remoteWorkspaceId.trim() || undefined,
+      });
+      setRemoteItems(res.items || []);
+      setRemoteHint(res.detail || null);
+      setRemoteOk(Boolean(res.ok));
+      if (res.ok && res.supported && (res.items || []).length > 0) {
+        if (res.target_field === "model") {
+          setDetectedModels((res.items || []).map((item) => item.id));
+        }
+        toast.success(res.detail);
+      } else if (!res.ok) {
+        toast.error(res.detail || t("nb.remoteFetchFailed"));
+      } else {
+        toast.info(res.detail || t("nb.remoteManualFallback"));
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t("nb.remoteFetchFailed");
+      setRemoteOk(false);
+      setRemoteHint(msg);
+      toast.error(msg);
+    } finally {
+      setRemoteFetching(false);
+    }
+  };
+
+  const handlePickRemoteAssistant = (item: RemoteAssistantItem) => {
+    if (!selectedRecipe) return;
+    const targetField =
+      item.target_field || (selectedRecipe.id === "coze-api" ? "coze_bot_id" : "model");
+    setFormValues((prev) => ({ ...prev, [targetField]: item.id }));
+    if (item.name && (!displayName.trim() || displayName.trim() === selectedRecipe.name)) {
+      setDisplayName(item.name);
+    }
+    if (item.suggested_bot_id && !createdBotId) {
+      setBotId(makeUniqueBotId(item.suggested_bot_id, existingSet));
+    }
+    toast.success(t("nb.remotePickedToast", { name: item.name || item.id }));
+  };
+
   const primaryFields = (selectedRecipe?.fields || []).filter((f) => !f.advanced);
   const advancedFields = (selectedRecipe?.fields || []).filter((f) => f.advanced);
   const activeLegacyTpl =
@@ -914,6 +997,94 @@ export function NorthbridgeAddBotDialog({
                   <div className="space-y-3.5 border-t border-slate-900/[0.07] pt-3.5 dark:border-white/[0.08]">
                     {primaryFields.map((field) => renderRecipeField(field))}
                   </div>
+                ) : null}
+
+                {/* 填写凭据后一键拉取远端账号下已有助手 / 模型列表并点选填充 */}
+                {canFetchRemoteAssistants ? (
+                  <div className="space-y-2.5 rounded-2xl border border-sky-500/20 bg-sky-500/[0.05] p-3.5 dark:border-sky-400/20 dark:bg-sky-400/[0.06]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[12.5px] font-semibold text-slate-900 dark:text-white">
+                          {t("nb.remoteFetchTitle")}
+                        </div>
+                        <p className="text-[11.5px] text-slate-600 dark:text-slate-400">
+                          {t("nb.remoteFetchDesc")}
+                        </p>
+                      </div>
+                      <GlassButton
+                        size="sm"
+                        material="tinted"
+                        className="shrink-0 bg-slate-900 text-white dark:bg-sky-500 dark:text-white"
+                        disabled={remoteFetching}
+                        onClick={() => void handleFetchRemoteAssistants()}
+                      >
+                        {remoteFetching ? t("nb.remoteFetching") : t("nb.remoteFetchBtn")}
+                      </GlassButton>
+                    </div>
+                    {selectedRecipe.id === "coze-api" ? (
+                      <GlassInput
+                        size="sm"
+                        material="clear"
+                        className="w-full"
+                        value={remoteWorkspaceId}
+                        onValueChange={setRemoteWorkspaceId}
+                        placeholder={t("nb.remoteWorkspacePlaceholder")}
+                        clearLabel={t("common.clear")}
+                      />
+                    ) : null}
+                    {remoteHint ? (
+                      <p
+                        className={cn(
+                          "rounded-xl px-2.5 py-1.5 text-xs",
+                          remoteOk
+                            ? "text-slate-700 dark:text-slate-300"
+                            : "border border-rose-500/25 bg-rose-500/[0.08] text-rose-700 dark:text-rose-200",
+                        )}
+                      >
+                        {remoteHint}
+                      </p>
+                    ) : null}
+                    {remoteItems.length > 0 ? (
+                      <div className="grid max-h-44 grid-cols-1 gap-1.5 overflow-y-auto sm:grid-cols-2">
+                        {remoteItems.map((item) => {
+                          const targetField =
+                            item.target_field ||
+                            (selectedRecipe.id === "coze-api" ? "coze_bot_id" : "model");
+                          const selected = String(formValues[targetField] || "") === item.id;
+                          return (
+                            <button
+                              key={`${item.workspace_id || ""}:${item.id}`}
+                              type="button"
+                              onClick={() => handlePickRemoteAssistant(item)}
+                              className={cn(
+                                "cursor-pointer rounded-xl border px-3 py-2 text-left transition-colors",
+                                selected
+                                  ? "border-sky-500 bg-sky-500/15 text-sky-900 dark:text-sky-100"
+                                  : "border-slate-900/[0.08] bg-white/80 hover:border-sky-500/40 dark:border-white/[0.1] dark:bg-white/[0.05]",
+                              )}
+                            >
+                              <div className="truncate text-xs font-semibold text-slate-900 dark:text-white">
+                                {item.name || item.id}
+                              </div>
+                              <div className="truncate font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                                {item.id}
+                                {item.workspace_name ? ` · ${item.workspace_name}` : ""}
+                              </div>
+                              {item.description ? (
+                                <div className="truncate text-[10.5px] text-slate-500 dark:text-slate-400">
+                                  {item.description}
+                                </div>
+                              ) : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : selectedRecipe.driver === "http-declarative" ? (
+                  <p className="rounded-xl border border-slate-900/[0.07] bg-white/50 px-3.5 py-2 text-xs text-slate-600 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-slate-400">
+                    {t("nb.remoteManualFallback")}
+                  </p>
                 ) : null}
 
                 {/* 设为默认主力 Bot */}

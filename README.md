@@ -8,11 +8,11 @@
 [![License: Apache-2.0](https://img.shields.io/badge/Apache--2.0-1C1614.svg?style=for-the-badge)](LICENSE)
 [![Flash in Chrome](https://img.shields.io/badge/Flash%20in%20Chrome-E8763C.svg?style=for-the-badge&logo=googlechrome&logoColor=white)](https://kellyvv.github.io/BotBod/)
 [![Avatar Gallery](https://img.shields.io/badge/Browse%20Characters-DF4B6D.svg?style=for-the-badge)](https://kellyvv.github.io/BotBod/avatars.html)
-[![Releases](https://img.shields.io/badge/Downloads-v0.3.2-6E6158.svg?style=for-the-badge&logo=github)](https://github.com/kellyvv/BotBod/releases)
+[![Releases](https://img.shields.io/badge/Downloads-v0.4.0-6E6158.svg?style=for-the-badge&logo=github)](https://github.com/kellyvv/BotBod/releases)
 
 <br />
 
-**English** &nbsp;·&nbsp; [简体中文](README.zh-CN.md) &nbsp;·&nbsp; [Browser Flasher](https://kellyvv.github.io/BotBod/) &nbsp;·&nbsp; [Character Gallery](https://kellyvv.github.io/BotBod/avatars.html) &nbsp;·&nbsp; [Live Wardrobe](#60-fps-live-wardrobe--ai-outfit-studio) &nbsp;·&nbsp; [Start in 3 Min](#start-in-3-minutes) &nbsp;·&nbsp; [`AGENTS.md`](AGENTS.md)
+**English** &nbsp;·&nbsp; [简体中文](README.zh-CN.md) &nbsp;·&nbsp; [Browser Flasher](https://kellyvv.github.io/BotBod/) &nbsp;·&nbsp; [Character Gallery](https://kellyvv.github.io/BotBod/avatars.html) &nbsp;·&nbsp; [Live Wardrobe](#60-fps-live-wardrobe--ai-outfit-studio) &nbsp;·&nbsp; [Skydive for Mac](#voice-wake-your-mac-with-skydive-new-in-v040) &nbsp;·&nbsp; [Start in 3 Min](#start-in-3-minutes) &nbsp;·&nbsp; [Changelog](CHANGELOG.md) &nbsp;·&nbsp; [`AGENTS.md`](AGENTS.md)
 
 </div>
 
@@ -85,6 +85,27 @@ Feel like a translucent sea-glass jelly today, a starry floppy-eared bunny tomor
 
 ---
 
+## Voice-Wake Your Mac with Skydive *(New in v0.4.0)*
+
+Want to control desktop apps on your Mac from your desk companion without exposing any inbound port or tying your hardware to a laptop? `v0.4.0` adds a **pure-native Skydive for Mac adapter** (`adapters/skydive-mac`, zero-dependency Swift bridge host) and a **brand-neutral edge reverse-WebSocket gateway** (`WS /ws/edge/v1/{bot_id}`):
+
+<div align="center">
+  <img src="docs/assets/skydive-bridge.png" width="100%" alt="BotBod Skydive for Mac native bridge and physical approval flow" />
+</div>
+
+<br />
+
+<div align="center">
+  <img src="docs/assets/edge-bridge-modes.png" width="100%" alt="BotBod Skydive three open deployment modes and v0.4.0 highlights" />
+</div>
+
+- **Hardware Stays on the Cloud Hub** — Your screen keeps connecting directly to `/ws/bbp-lite/v1`. Close your laptop lid and your buddy still chats with OpenAI Dots, Gemini, or Grok.
+- **One Adapter, Three Open Modes** — Run an always-on Linux/Docker cloud Hub with Mac outbound encrypted WSS (`reverse_ws`, zero inbound ports, SHA-256 constant-time Bearer auth, multi-Mac isolated `bot_id`s), run 100% locally on the same Mac (`stdio`, zero credentials), or bridge a local Docker Hub over a host Unix socket (`unix_socket`, zero credentials).
+- **Voice Wake, Companion Listening & Physical Approval** — Say *"Open Skydive"* or *"Wake up Skydive"* to switch and launch Skydive's voice session while the screen syncs into listening state. Write, send, or delete prompts pause behind a physical hardware approval button; sensitive text is blocked before leaving the Hub.
+- **Quickstart** — See the **[Skydive for Mac Native Bridge Setup Guide](docs/guides/en/skydive-mac-setup.md)** and **[ADR-0007](docs/adr/ADR-0007-skydive-mac-native-adapter.md)**.
+
+---
+
 ## One Body. Any AI. Your Rules.
 
 Closed \$299 AI gadgets lock your screen, memories, and cloud into one vendor. BotBod keeps the **AI brain**, your **private Hub**, and your **\$35 hardware** completely open and decoupled:
@@ -127,6 +148,7 @@ This opens a friendly local setup page at `http://127.0.0.1:8080/` where you pai
 - **ByteDance Xiaodou & Coze** ([`xiaodou`](adapters/bytedance-xiaodou/README.md) · [`coze`](adapters/coze/README.md))
 - **Custom AI / n8n / Dify / Webhooks** ([`generic-webhook`](adapters/generic-webhook/README.md) · [`im-socket`](adapters/im-socket/README.md))
 - **Local Desktop Agents** ([`local-companion`](adapters/local-companion/README.md))
+- **Skydive for Mac *(Optional Native Bridge)*** — Voice-wake, companion listening sync &amp; physical approval over `reverse_ws` / `stdio` / `unix_socket` ([Setup Guide](docs/guides/en/skydive-mac-setup.md) · [`skydive-mac`](adapters/skydive-mac/README.md))
 
 ---
 
@@ -140,6 +162,7 @@ Want to port a board sitting on your desk, wire up a new personal AI, or craft y
 - [x] **60 FPS Full-Body Wireless Live Wardrobe, AI Custom Outfit Studio, Ambient Particles & Auto-Dress Rules** (`v0.3.0`)
 - [x] **Zero-Tunnel Gemini Direct (`gemini-direct`), Stutter-Free 128 KB Async Audio Ring + Envelope-Synced Speech Pacer, Context-Aware 9-Emotion Director & Persistent MCP 2.0 OpenAI Dots Guide** (`v0.3.1`)
 - [x] **Full-Stack Multilingual Architecture (ESP32-S3 `botbod_i18n` + Bilingual SoftAP, Shared Web/React Console `i18n-core.js` + Live WS Switch, 470+ Key Hub Locales + English MCP Contracts + `auto` Voice Engines, 35-Target `check_i18n.py` CI Gate) & 22 px High-Contrast Reply Bubbles with 44% Mini-Avatar Framing** (`v0.3.2`)
+- [x] **Native Skydive for Mac Adapter (`reverse_ws` / `stdio` / `unix_socket` + Swift Host + `relay.py`), Universal Edge Reverse-WS Gateway (`WS /ws/edge/v1/{bot_id}`), Generic Voice Routing & Companion Listening Sync, Plus Hub Stage 1–4 Evolution (SQLite Persistence, Async Jobs, Automation Rules, Long-Term Memory, Multi-Agent Collaboration, Playout Control & Tap-to-Talk Duplex Voice Firmware)** (`v0.4.0`)
 - [ ] **More Off-the-Shelf Boards** (M5Stack CoreS3, ESP32-S3-BOX-3, SenseCAP Watcher) — **[Vote or add a board](https://github.com/kellyvv/BotBod/issues/new?template=board_request.yml)**
 - [ ] **More AI Brains** (Claude, OpenAI Realtime, local Ollama voice) — **[Request an integration](https://github.com/kellyvv/BotBod/issues/new?template=adapter_request.yml)**
 - [ ] **3D-Printable Desk Stands & Cases (STEP / STL)** + Community Character Creator Kit
@@ -156,7 +179,7 @@ BotBod/
 ├── AGENTS.md              # Coding-agent playbook (Board HAL, AI Adapters, Avatars, Compliance & Tests)
 ├── spec/                  # Open contracts (BBP-Lite/1.0, BBP-BLE/1.0, Adapter-ABI/1.0, MCP-Physical/1.0) & test vectors
 ├── hub/                   # Self-hosted FastAPI Hub, AI Wardrobe Studio, provisioning tokens & remote MCP-Physical server
-├── adapters/              # 8 pluggable northbound AI adapters + shared adapter SDK
+├── adapters/              # 9 pluggable northbound AI adapters + shared adapter SDK
 ├── firmware/
 │   ├── botbod-esp32/      # Native ESP-IDF 6.0.3 firmware (Waveshare 1.75C, 60 FPS BBDV01, wireless wardrobe & magic transform)
 │   ├── botbod-sf32/       # Native SiFli SF32LB52-ULP (Huangshan-Pi) firmware with hardware GPU + 6-axis IMU
@@ -193,8 +216,8 @@ find web/tests -type f -name "*.test.mjs" -print0 | xargs -0 node --test
 ./firmware/botbod-esp32/scripts/build_waveshare_175c.sh --pack-web
 ```
 
-- Architecture Decision Records: [ADR-0001](docs/adr/ADR-0001-upstream-submodule-and-compliance.md) · [ADR-0002](docs/adr/ADR-0002-dual-southbound-protocols.md) · [ADR-0003](docs/adr/ADR-0003-asymmetric-mcp-and-adapters.md) · [ADR-0004](docs/adr/ADR-0004-four-track-versioning.md) · [ADR-0005](docs/adr/ADR-0005-full-autonomy-strip-muse.md) · [ADR-0006](docs/adr/ADR-0006-muse-northbound-adapter-and-r5-boundary.md)
-- Docs: **[3-Minute Zero-Tunnel & OpenAI Dots Setup Guide](docs/guides/en/openai-dots-setup.md)** · **[Multilingual Architecture & Add-a-Language Guide](docs/guides/en/i18n-architecture.md)** · [Coding Agent Guide](AGENTS.md) · [System Overview](docs/architecture/overview.md) · [Security Model](docs/architecture/security-model.md) · [Adapter Guide](docs/guides/en/adapter-development.md) · [Board Flashing](docs/guides/en/board-flashing.md) · [Voice & Grok Setup](docs/guides/en/voice-and-grok-bot-setup.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
+- Architecture Decision Records: [ADR-0001](docs/adr/ADR-0001-upstream-submodule-and-compliance.md) · [ADR-0002](docs/adr/ADR-0002-dual-southbound-protocols.md) · [ADR-0003](docs/adr/ADR-0003-asymmetric-mcp-and-adapters.md) · [ADR-0004](docs/adr/ADR-0004-four-track-versioning.md) · [ADR-0005](docs/adr/ADR-0005-full-autonomy-strip-muse.md) · [ADR-0006](docs/adr/ADR-0006-muse-northbound-adapter-and-r5-boundary.md) · [ADR-0007](docs/adr/ADR-0007-skydive-mac-native-adapter.md)
+- Docs: **[Skydive for Mac Setup Guide](docs/guides/en/skydive-mac-setup.md)** · **[3-Minute Zero-Tunnel & OpenAI Dots Setup Guide](docs/guides/en/openai-dots-setup.md)** · **[Multilingual Architecture & Add-a-Language Guide](docs/guides/en/i18n-architecture.md)** · [Changelog](CHANGELOG.md) · [Coding Agent Guide](AGENTS.md) · [System Overview](docs/architecture/overview.md) · [Security Model](docs/architecture/security-model.md) · [Adapter Guide](docs/guides/en/adapter-development.md) · [Board Flashing](docs/guides/en/board-flashing.md) · [Voice & Grok Setup](docs/guides/en/voice-and-grok-bot-setup.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 
 </details>
 

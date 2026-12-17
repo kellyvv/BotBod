@@ -1345,6 +1345,11 @@ class BotDescriptor(BaseModel):
     active: bool = False
     healthy: bool = True
     description: str | None = None
+    availability_status: str = "loaded"
+    last_probe_at_ms: int | None = None
+    last_success_at_ms: int | None = None
+    status_detail: str = ""
+    authorized_for_node: bool = True
 
 
 class BotListResult(BaseModel):
