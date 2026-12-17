@@ -1381,7 +1381,7 @@ class McpEventManager:
             return
 
         now_ms = int(time.time() * 1000)
-        restored: dict[str, McpEventSubscription] = {}
+        dedup_by_key: dict[tuple[str, str | None, str, str, str], McpEventSubscription] = {}
         principal_counts: dict[str, int] = {}
         skipped_any = False
 
@@ -1444,15 +1444,7 @@ class McpEventManager:
                 )
                 parse_webhook_secret(raw_secret)
 
-                if len(restored) >= self.config.max_total_subscriptions:
-                    skipped_any = True
-                    break
-                cur_p_cnt = principal_counts.get(principal_key, 0)
-                if cur_p_cnt >= self.config.max_subscriptions_per_principal:
-                    skipped_any = True
-                    continue
-
-                restored[sid] = McpEventSubscription(
+                candidate = McpEventSubscription(
                     subscription_id=sid,
                     event_name=event_name,
                     arguments=args_dict,
@@ -1464,35 +1456,46 @@ class McpEventManager:
                     expires_at_ms=expires_at,
                     refresh_before_ms=refresh_before,
                 )
-                principal_counts[principal_key] = cur_p_cnt + 1
-            except Exception:  # noqa: BLE001
-                skipped_any = True
-                continue
-
-        with self._lock:
-            # 历史持久化去重：同 (主体, bot, 事件名, 参数, 回调地址) 仅保留到期最晚一条
-            dedup_by_key: dict[tuple[str, str | None, str, str, str], McpEventSubscription] = {}
-            for sub in restored.values():
                 dkey = (
-                    sub.principal_key,
-                    sub.bot_id,
-                    sub.event_name,
+                    principal_key,
+                    bot_id,
+                    event_name,
                     json.dumps(
-                        dict(sub.arguments),
+                        args_dict,
                         sort_keys=True,
                         ensure_ascii=False,
                         separators=(",", ":"),
                     ),
-                    sub.url,
+                    clean_url,
                 )
                 prev = dedup_by_key.get(dkey)
-                if prev is None or sub.expires_at_ms > prev.expires_at_ms:
+                if prev is None or candidate.expires_at_ms > prev.expires_at_ms:
                     if prev is not None:
                         skipped_any = True
-                    dedup_by_key[dkey] = sub
+                    dedup_by_key[dkey] = candidate
                 else:
                     skipped_any = True
-            restored = {sub.subscription_id: sub for sub in dedup_by_key.values()}
+            except Exception:  # noqa: BLE001
+                skipped_any = True
+                continue
+
+        # 先去重再按到期时间降序截断配额，防止重复旧记录挤掉最新的有效续订
+        restored: dict[str, McpEventSubscription] = {}
+        ordered_subs = sorted(
+            dedup_by_key.values(), key=lambda item: item.expires_at_ms, reverse=True
+        )
+        for sub in ordered_subs:
+            if len(restored) >= self.config.max_total_subscriptions:
+                skipped_any = True
+                break
+            cur_p_cnt = principal_counts.get(sub.principal_key, 0)
+            if cur_p_cnt >= self.config.max_subscriptions_per_principal:
+                skipped_any = True
+                continue
+            restored[sub.subscription_id] = sub
+            principal_counts[sub.principal_key] = cur_p_cnt + 1
+
+        with self._lock:
             self._subscriptions.update(restored)
             if skipped_any:
                 self._persist_subscriptions_locked()

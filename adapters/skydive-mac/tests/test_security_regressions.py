@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import socket
@@ -23,7 +24,11 @@ from botbod_adapter_skydive_mac.relay import (
     load_edge_token,
     sanitize_target_override_fields,
 )
-from botbod_adapter_skydive_mac.transport import HostCallError, ReverseWsHostTransport
+from botbod_adapter_skydive_mac.transport import (
+    HostCallError,
+    ReverseWsHostTransport,
+    SkydiveTransport,
+)
 
 _HOST_BIN = (
     Path(__file__).resolve().parents[1] / "native" / "macos" / "build" / "botbod-skydive-host"
@@ -416,3 +421,136 @@ def test_p1_6_and_p1_11_native_host_binary_rejects_override_and_locks_socket() -
         for child in short_dir.iterdir():
             child.unlink(missing_ok=True)
         short_dir.rmdir()
+
+
+@pytest.mark.asyncio
+async def test_follow_up_cancel_voice_focus_stage_and_stale_generation() -> None:
+    class _BlockingTransport(SkydiveTransport):
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.started = asyncio.Event()
+            self._connected = True
+
+        @property
+        def is_connected(self) -> bool:
+            return self._connected
+
+        async def start(self, event_handler=None) -> None:  # type: ignore[no-untyped-def]
+            _ = event_handler
+            self._connected = True
+
+        async def close(self) -> None:
+            self._connected = False
+
+        async def request(self, op, params=None, timeout_s=20.0):  # type: ignore[no-untyped-def]
+            _ = (params, timeout_s)
+            self.calls.append(op)
+            if op in {"start_voice", "run_task"}:
+                self.started.set()
+                await asyncio.sleep(10)
+            return {}
+
+    class _Sink:
+        async def emit(self, ev) -> None:  # type: ignore[no-untyped-def]
+            _ = ev
+
+    # 1. start_voice 进行中被 cancel_task 取消必须向已连接桥接核补发 stop
+    bt = _BlockingTransport()
+    ad = SkydiveMacAdapter(config={"transport_mode": "stdio"}, transport=bt)
+    try:
+        await ad.subscribe_events(_Sink())  # type: ignore[arg-type]
+        ack = await ad.dispatch_turn(
+            {
+                "turn_id": "tv-cancel",
+                "node_id": "n1",
+                "bot_id": "skydive-mac",
+                "session_id": "s1",
+                "modality": "text",
+                "text": "打开语音",
+            }
+        )  # type: ignore[arg-type]
+        await asyncio.wait_for(bt.started.wait(), timeout=2.0)
+        await ad.cancel_task(ack.task_id)
+        assert "stop" in bt.calls
+    finally:
+        await ad.close()
+
+    # 2. focus_verified 属于提交前阶段，不得提前标记 submitted=True
+    bt2 = _BlockingTransport()
+    ad2 = SkydiveMacAdapter(config={"transport_mode": "stdio"}, transport=bt2)
+    try:
+        await ad2.subscribe_events(_Sink())  # type: ignore[arg-type]
+        ack2 = await ad2.dispatch_turn(
+            {
+                "turn_id": "tr-focus",
+                "node_id": "n1",
+                "bot_id": "skydive-mac",
+                "session_id": "s1",
+                "modality": "text",
+                "text": "查看屏幕",
+            }
+        )  # type: ignore[arg-type]
+        await asyncio.wait_for(bt2.started.wait(), timeout=2.0)
+        await ad2._on_transport_event(
+            {"type": "stage", "task_id": ack2.task_id, "stage": "focus_verified", "detail": "ok"}
+        )
+        assert ad2._active_tasks[ack2.task_id].submitted is False
+    finally:
+        await ad2.close()
+
+    # 3. ReverseWsHostTransport 忽略晚于新连接建立的旧代次断连事件
+    class _GenBridge:
+        def __init__(self) -> None:
+            self.on_state = None
+
+        def register_channel(self, bot_id, *, token, on_message, on_state_change=None, owner=None):  # type: ignore[no-untyped-def]
+            _ = (bot_id, token, on_message, owner)
+            self.on_state = on_state_change
+
+        async def unregister_channel(self, bot_id, *, owner=None) -> None:  # type: ignore[no-untyped-def]
+            _ = (bot_id, owner)
+
+        def is_connected(self, bot_id: str) -> bool:
+            _ = bot_id
+            return True
+
+        async def send_text(self, bot_id: str, text: str) -> None:
+            _ = (bot_id, text)
+
+    gb = _GenBridge()
+    rwt = ReverseWsHostTransport(bot_id="skydive-mac", edge_token="t" * 40, edge_bridge=gb)
+    try:
+        await rwt.start()
+        assert gb.on_state is not None
+        await gb.on_state(True, {"connected": True, "generation": 2})
+        req_task = asyncio.create_task(rwt.request("status", {}, timeout_s=5.0))
+        await asyncio.sleep(0.02)
+        await gb.on_state(False, {"connected": False, "generation": 1})
+        await asyncio.sleep(0.02)
+        assert not req_task.done()
+        req_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await req_task
+    finally:
+        await rwt.close()
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or not _HOST_BIN.is_file(), reason="需要 macOS 原生桥接核"
+)
+@pytest.mark.asyncio
+async def test_p1_6_stdio_custom_config_forwarded_via_cli_args() -> None:
+    ad = SkydiveMacAdapter(
+        config={
+            "transport_mode": "stdio",
+            "host_binary_path": str(_HOST_BIN.resolve()),
+            "host_bundle_id": "com.example.nonexistent.host",
+            "allow_unverified_host": True,
+        }
+    )
+    try:
+        status = await ad.health_check()
+        # 自定义宿主不存在，但不应因下行帧覆盖校验被拒绝
+        assert "禁止通过下行控制帧覆盖" not in (status.detail or "")
+    finally:
+        await ad.close()

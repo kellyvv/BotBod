@@ -175,7 +175,7 @@ class ConsoleAuthManager:
         for sid in expired:
             self._sessions.pop(sid, None)
 
-    def _evict_stale_failures_locked(self, now: float) -> None:
+    def _evict_stale_failures_locked(self, now: float, *, enforce_cap: bool = False) -> None:
         stale = [
             ip
             for ip, (_cnt, lock_until, last_at) in self._failures.items()
@@ -183,13 +183,26 @@ class ConsoleAuthManager:
         ]
         for ip in stale:
             self._failures.pop(ip, None)
+        if not enforce_cap:
+            return
         while len(self._failures) >= _MAX_FAILURE_ENTRIES:
-            self._failures.popitem(last=False)
+            # 优先淘汰最早的未锁定记录，避免大量单次失败 IP 挤出处于锁定态的攻击源
+            victim = next(
+                (
+                    ip
+                    for ip, (_cnt, lock_until, _last) in self._failures.items()
+                    if lock_until <= now
+                ),
+                None,
+            )
+            if victim is None:
+                victim = min(self._failures.items(), key=lambda item: item[1][1])[0]
+            self._failures.pop(victim, None)
 
     def check_rate_limit(self, client_ip: str, *, lang: str = "zh-CN") -> None:
         now = time.monotonic()
         with self._lock:
-            self._evict_stale_failures_locked(now)
+            self._evict_stale_failures_locked(now, enforce_cap=False)
             rec = self._failures.get(client_ip)
             if rec is not None and rec[1] > now:
                 wait_s = int(rec[1] - now) + 1
@@ -204,7 +217,7 @@ class ConsoleAuthManager:
         with self._lock:
             prev = self._failures.get(client_ip)
             if prev is None:
-                self._evict_stale_failures_locked(now)
+                self._evict_stale_failures_locked(now, enforce_cap=True)
                 count = 0
             else:
                 count = 0 if (prev[1] <= now and (now - prev[2]) >= _FAILURE_TTL_S) else prev[0]

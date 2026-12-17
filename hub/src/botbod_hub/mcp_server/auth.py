@@ -176,8 +176,8 @@ class JwtTokenVerifier(TokenVerifier):
             for tok_str, meta in opaque_tokens.items():
                 if isinstance(tok_str, str) and tok_str.strip() and isinstance(meta, Mapping):
                     clean_tok = tok_str.strip()
-                    digest_key = clean_tok if _is_sha256_hex(clean_tok) else _sha256_hex(clean_tok)
-                    self._opaque_tokens[digest_key] = dict(meta)
+                    # 入参均为明文令牌，始终哈希以防 64 位十六进制令牌被误判为摘要
+                    self._opaque_tokens[_sha256_hex(clean_tok)] = dict(meta)
 
     @classmethod
     def from_hub_config(cls, config: HubConfig) -> JwtTokenVerifier:

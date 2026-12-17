@@ -766,7 +766,12 @@ async def test_p2_3_offline_edge_precheck_and_error_rollback(tmp_path: Path) -> 
             return None
 
         core.edge_bridge.register_channel("bot-edge", token=_TOK_A, on_message=_noop)
-        # 边缘通道已注册但离线：语音切换应拒绝切入并保持原助手
+        # 边缘通道已注册但离线：语音切换应拒绝切入、保持原助手且不将原助手卡死在 LISTENING
+        from botbod_hub.core.state_machine import TerminalState
+
+        core.state_machine.transition(
+            "dev-p23", "bot-main", TerminalState.LISTENING, reason="ptt", turn_id="t-off"
+        )
         ack = await core.submit_turn(
             TurnRequest(
                 turn_id="t-off", node_id="dev-p23", modality=TurnModality.TEXT, text="打开远端"
@@ -774,6 +779,13 @@ async def test_p2_3_offline_edge_precheck_and_error_rollback(tmp_path: Path) -> 
         )
         assert ack.accepted is True
         assert core.router.get_active_bot("dev-p23") == "bot-main"
+        assert core.state_machine.get_state("dev-p23", "bot-main") != TerminalState.LISTENING
+
+        # 显式 switch_bot 切走后应清空旧语音切换记录，避免后续误回滚
+        core._last_voice_switch_prev["dev-p23"] = ("bot-edge", "bot-main")
+        await core.switch_bot("dev-p23", "bot-edge", reason="console")
+        assert "dev-p23" not in core._last_voice_switch_prev
+        await core.switch_bot("dev-p23", "bot-main", reason="console")
 
         # 模拟语音切换成功后遭遇 edge_offline task_error -> 自动回滚回 bot-main
         core.router.switch_bot("dev-p23", "bot-edge", reason="voice_switch")
@@ -799,3 +811,207 @@ def test_p2_7_console_auth_failures_bounded() -> None:
     for i in range(_MAX_FAILURE_ENTRIES + 200):
         mgr.record_login_failure(f"198.51.{i // 256}.{i % 256}")
     assert len(mgr._failures) <= _MAX_FAILURE_ENTRIES
+
+
+def test_p2_7_check_rate_limit_does_not_evict_locked_ip() -> None:
+    from botbod_hub.console.auth import ConsoleAuthError
+
+    mgr = ConsoleAuthManager()
+    for _ in range(5):
+        mgr.record_login_failure("10.0.0.1")
+    for i in range(_MAX_FAILURE_ENTRIES + 50):
+        mgr.record_login_failure(f"10.1.{i // 256}.{i % 256}")
+    # 只读查询与大量单次失败 IP 均不得挤出处于锁定态的攻击源
+    assert len(mgr._failures) == _MAX_FAILURE_ENTRIES
+    with pytest.raises(ConsoleAuthError):
+        mgr.check_rate_limit("10.0.0.1")
+
+
+@pytest.mark.asyncio
+async def test_p1_4_and_p1_8_follow_up_regressions(tmp_path: Path) -> None:
+    import hashlib
+    import json
+    import time
+    from types import SimpleNamespace
+
+    from botbod_hub.app import _resolve_oauth_public_key_material
+    from botbod_hub.config import ConfigError
+    from botbod_hub.mcp_server.auth import JwtTokenVerifier
+    from botbod_hub.mcp_server.oauth_server import McpOAuthServer
+
+    # 1. 非 PEM 内容的公钥文件必须故障闭锁，不得退化为 HS256 对称密钥
+    bad_pem = tmp_path / "oauth_public.pem"
+    bad_pem.write_text("placeholder-not-a-pem", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        _resolve_oauth_public_key_material(str(bad_pem))
+
+    # 2. 64 位小写十六进制明文令牌（如 openssl rand -hex 32）不得被误判为 SHA-256 摘要
+    hex_tok = "a" * 64
+    now = int(time.time())
+    verifier = JwtTokenVerifier(
+        opaque_tokens={
+            hex_tok: {
+                "bot_id": "b1",
+                "sub": "bot:b1",
+                "scope": "mcp:tools",
+                "exp": now + 3600,
+            }
+        }
+    )
+    verified = await verifier._verify_opaque(hex_tok)
+    assert verified is not None and verified.client_id == "b1"
+
+    # 3. refresh_token 遇到错误 client_id 不得销毁合法刷新令牌，且无效历史 scope 不得提权回全量
+    rt_stub = SimpleNamespace(core=SimpleNamespace(ledger=None, router=None), console_handle=None)
+    rt_ok = "bbrt_followup_ok_1234567890"
+    rt_empty_scope = "bbrt_followup_empty_1234567890"
+    state_path = tmp_path / "oauth_state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "clients": {
+                    "c1": {
+                        "client_id": "c1",
+                        "token_endpoint_auth_method": "none",
+                        "redirect_uris": ["https://example.com/cb"],
+                        "client_name": "c1",
+                    },
+                    "c2": {
+                        "client_id": "c2",
+                        "token_endpoint_auth_method": "none",
+                        "redirect_uris": ["https://example.com/cb"],
+                        "client_name": "c2",
+                    },
+                },
+                "tokens": {
+                    "revoked_111111111111111111111111": {
+                        "client_id": "c1",
+                        "bot_id": "b1",
+                        "scope": "mcp:tools",
+                        "issued_at": now - 10,
+                        "expires_at": 0,
+                        "refresh_expires_at": now + 3600,
+                        "refresh_token_hash": hashlib.sha256(rt_ok.encode("utf-8")).hexdigest(),
+                        "access_token_revoked": True,
+                    },
+                    "revoked_222222222222222222222222": {
+                        "client_id": "c1",
+                        "bot_id": "b1",
+                        "scope": "unknown:only",
+                        "issued_at": now - 10,
+                        "expires_at": 0,
+                        "refresh_expires_at": now + 3600,
+                        "refresh_token_hash": hashlib.sha256(
+                            rt_empty_scope.encode("utf-8")
+                        ).hexdigest(),
+                        "access_token_revoked": True,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    srv = McpOAuthServer(runtime=rt_stub, token_verifier=verifier, state_path=state_path)
+    bad_code, _ = srv.exchange_token(
+        grant_type="refresh_token", client_id="c2", client_secret="", refresh_token=rt_ok
+    )
+    assert bad_code == 400
+    ok_code, ok_body = srv.exchange_token(
+        grant_type="refresh_token", client_id="c1", client_secret="", refresh_token=rt_ok
+    )
+    assert ok_code == 200 and ok_body["scope"] == "mcp:tools"
+
+    esc_code, esc_body = srv.exchange_token(
+        grant_type="refresh_token", client_id="c1", client_secret="", refresh_token=rt_empty_scope
+    )
+    assert esc_code == 400 and esc_body["error"] == "invalid_scope"
+
+
+@pytest.mark.asyncio
+async def test_p1_10_edge_bridge_rotation_preserves_old_loop_and_clears_owner() -> None:
+    import asyncio
+    import threading
+
+    from botbod_hub.core.edge_bridge import EdgeBridgeRegistry
+
+    eb = EdgeBridgeRegistry()
+    loop_a = asyncio.new_event_loop()
+    loop_b = asyncio.new_event_loop()
+    try:
+        owner_old = object()
+
+        async def _noop(_raw: str) -> None:
+            return None
+
+        eb.register_channel("bot-loop", token=_TOK_A, on_message=_noop, owner=owner_old)
+        eb._slots["bot-loop"].loop = loop_a
+
+        class _FakeWs:
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                _ = (code, reason)
+
+        eb._slots["bot-loop"].websocket = _FakeWs()  # type: ignore[assignment]
+        seen_loops: list[object] = []
+
+        def _spy_close(ws: object, *, code: int, reason: str, loop: object = None) -> None:
+            _ = (ws, code, reason)
+            seen_loops.append(loop)
+
+        eb._schedule_close = _spy_close  # type: ignore[method-assign]
+
+        async def _rotate_in_b() -> None:
+            eb.register_channel("bot-loop", token=_TOK_B, on_message=_noop)
+
+        th = threading.Thread(target=lambda: loop_b.run_until_complete(_rotate_in_b()))
+        th.start()
+        th.join(timeout=5)
+        assert seen_loops == [loop_a]
+        assert eb._slots["bot-loop"].owner is None
+        # 旧属主尝试注销已易主（无属主）槽位时不得误删
+        await eb.unregister_channel("bot-loop", owner=owner_old)
+        assert eb.is_registered("bot-loop")
+    finally:
+        loop_a.close()
+        loop_b.close()
+
+
+@pytest.mark.asyncio
+async def test_p2_1_cold_start_dedup_before_quota_truncation(tmp_path: Path) -> None:
+    import base64
+    import json
+    import time
+
+    from botbod_hub.config import HubConfig
+    from botbod_hub.core.hub_core import HubCore
+    from botbod_hub.mcp_server.events import McpEventManager, McpEventsConfig
+
+    core = HubCore(HubConfig(db_path=":memory:"))
+    try:
+        subs_path = tmp_path / "subs.json"
+        now_ms = int(time.time() * 1000)
+        sec = "whsec_" + base64.b64encode(b"0123456789abcdef0123456789abcdef").decode("ascii")
+        items = [
+            {
+                "subscription_id": f"sub_{i}",
+                "event_name": "hardware.voice_message",
+                "arguments": {},
+                "url": "https://chatgpt.com/hook",
+                "secret": sec,
+                "principal_key": "p1",
+                "bot_id": "b1",
+                "created_at_ms": now_ms + i,
+                "expires_at_ms": now_ms + (i + 1) * 100_000,
+                "refresh_before_ms": now_ms + (i + 1) * 90_000,
+            }
+            for i in range(4)
+        ]
+        subs_path.write_text(json.dumps({"schema_version": 1, "subscriptions": items}), "utf-8")
+        cfg = McpEventsConfig(
+            max_subscriptions_per_principal=2,
+            max_total_subscriptions=2,
+            allowed_webhook_hosts=frozenset({"chatgpt.com"}),
+        )
+        mgr = McpEventManager(core, config=cfg, persistence_path=subs_path)
+        assert list(mgr._subscriptions.keys()) == ["sub_3"]
+    finally:
+        await core.shutdown()

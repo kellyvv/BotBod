@@ -1229,6 +1229,7 @@ def mount_console_to_fastapi(
                     status_code=400,
                     code="BOT_SWITCH_FAILED",
                 )
+            runtime.core.clear_voice_switch_prev(node_id)
             store.set_node_default_bot(node_id, body.active_bot_id)
         if body.dnd_enabled is not None:
             runtime.core.registry.set_dnd(node_id, body.dnd_enabled)

@@ -37,7 +37,14 @@ from ._sdk_compat import (
     VoiceSessionInput,
     VoiceStreamHandle,
 )
-from .config import DEFAULT_BOT_ID, SkydiveMacConfig, redact_skydive_text
+from .config import (
+    DEFAULT_BOT_ID,
+    DEFAULT_HOST_BUNDLE_ID,
+    DEFAULT_SKYDIVE_BUNDLE_ID,
+    DEFAULT_TEAM_IDENTIFIER,
+    SkydiveMacConfig,
+    redact_skydive_text,
+)
 from .intents import ParsedIntent, SkydiveAction, classify_turn
 from .policy import evaluate_prompt, summarize_for_approval
 from .transport import (
@@ -54,7 +61,9 @@ _RETRYABLE_UNSUBMITTED_KINDS: frozenset[str] = frozenset({"busy", "lock_busy"})
 _MAX_TRACKED_HISTORY = 2048
 _MAX_PENDING_EVENTS = 512
 _START_VOICE_MIN_TIMEOUT_S = 55.0
-_PRE_SUBMIT_STAGES: frozenset[str] = frozenset({"launching", "opening_composer", "reply_opened"})
+_PRE_SUBMIT_STAGES: frozenset[str] = frozenset(
+    {"launching", "opening_composer", "reply_opened", "focus_verified"}
+)
 _HOST_ERROR_CODE_MAP: dict[str, AdapterErrorCode] = {
     "timeout": AdapterErrorCode.UPSTREAM_TIMEOUT,
     "task_timeout": AdapterErrorCode.UPSTREAM_TIMEOUT,
@@ -209,6 +218,8 @@ class _ActiveTaskRecord:
     bg_task: asyncio.Task[None] | None = None
     approval_id: str | None = None
     executing_run_task: bool = False
+    executing_start_voice: bool = False
+    stop_sent: bool = False
     submitted: bool = False
     cancelled: bool = False
     terminal_emitted: bool = False
@@ -367,7 +378,19 @@ class SkydiveMacAdapter(BotAdapter):
                         edge_bridge=edge_bridge,
                     )
             else:
-                self._transport = StdioHostTransport(self._config.resolve_host_binary_path())
+                extra_args: list[str] = []
+                if self._config.host_bundle_id != DEFAULT_HOST_BUNDLE_ID:
+                    extra_args.extend(["--host-bundle-id", self._config.host_bundle_id])
+                if self._config.skydive_bundle_id != DEFAULT_SKYDIVE_BUNDLE_ID:
+                    extra_args.extend(["--skydive-bundle-id", self._config.skydive_bundle_id])
+                if self._config.team_identifier != DEFAULT_TEAM_IDENTIFIER:
+                    extra_args.extend(["--team-identifier", self._config.team_identifier])
+                if self._config.allow_unverified_host:
+                    extra_args.append("--allow-unverified-host")
+                self._transport = StdioHostTransport(
+                    self._config.resolve_host_binary_path(),
+                    extra_args=extra_args,
+                )
 
     @property
     def config(self) -> SkydiveMacConfig | None:
@@ -804,14 +827,20 @@ class SkydiveMacAdapter(BotAdapter):
         }
         # 宿主冷启动链路最长约 41.5 秒，start_voice 外层超时至少保留 55 秒避免误超时
         voice_timeout_s = max(cfg.request_timeout_s, _START_VOICE_MIN_TIMEOUT_S)
+        rec.executing_start_voice = True
         try:
             await transport.request("start_voice", params, timeout_s=voice_timeout_s)
         except HostCallError as exc:
-            if exc.kind == "timeout":
+            if exc.kind == "timeout" and not rec.stop_sent:
+                rec.stop_sent = True
                 await self._best_effort_stop_after_abort(cfg, transport)
             raise
+        finally:
+            rec.executing_start_voice = False
         if rec.cancelled:
-            await self._best_effort_stop_after_abort(cfg, transport)
+            if not rec.stop_sent:
+                rec.stop_sent = True
+                await self._best_effort_stop_after_abort(cfg, transport)
             await self._emit_task_done_once(rec, TaskDoneFinalState.CANCELLED, "任务已取消。")
             return
 
@@ -1201,7 +1230,8 @@ class SkydiveMacAdapter(BotAdapter):
                 if pending is not None and not pending.future.done():
                     pending.future.set_result(ApprovalDecisionValue.CANCELLED.value)
 
-        should_stop = rec.submitted or rec.executing_run_task
+        needs_reconnect_stop = rec.submitted or rec.executing_run_task
+        should_stop = needs_reconnect_stop or rec.executing_start_voice
         bg_task = rec.bg_task
         current = asyncio.current_task()
         if bg_task is not None and bg_task is not current and not bg_task.done():
@@ -1209,15 +1239,22 @@ class SkydiveMacAdapter(BotAdapter):
             with contextlib.suppress(asyncio.CancelledError, TimeoutError, Exception):
                 await asyncio.wait_for(bg_task, timeout=1.0)
 
-        if should_stop and self._transport is not None and self._config is not None:
+        if (
+            should_stop
+            and not rec.stop_sent
+            and self._transport is not None
+            and self._config is not None
+        ):
+            rec.stop_sent = True
             with contextlib.suppress(Exception):
-                if not self._transport.is_connected:
+                if not self._transport.is_connected and needs_reconnect_stop:
                     await self._transport.start(self._on_transport_event)
-                await self._transport.request(
-                    "stop",
-                    self._build_stop_params(self._config, quit_app=False),
-                    timeout_s=min(self._config.request_timeout_s, _STOP_TIMEOUT_CAP_S),
-                )
+                if self._transport.is_connected:
+                    await self._transport.request(
+                        "stop",
+                        self._build_stop_params(self._config, quit_app=False),
+                        timeout_s=min(self._config.request_timeout_s, _STOP_TIMEOUT_CAP_S),
+                    )
 
         await self._emit_task_done_once(rec, TaskDoneFinalState.CANCELLED, "任务已取消。")
         self._mark_task_finished(task_id)

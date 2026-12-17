@@ -696,8 +696,10 @@ class SkydiveEdgeRelay:
             for task in done:
                 exc = task.exception()
                 if exc is not None:
-                    close_code = _extract_close_code(exc)
-                    if close_code is None:
+                    extracted = _extract_close_code(exc)
+                    if extracted is not None:
+                        close_code = extracted
+                    else:
                         _log("WARN", f"反向长连会话中断: {self._sanitize_error(exc)}")
             for task in pending:
                 task.cancel()

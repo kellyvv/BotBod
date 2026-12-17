@@ -5,6 +5,38 @@ All notable changes to **BotBod** are documented in this file.
 
 ---
 
+## [v0.4.2] — 2026-12-17
+
+### English Summary
+
+Follow-up security and reliability patch addressing 13 concrete regressions and edge-case defects uncovered during adversarial post-fix verification of `v0.4.1` (zero firmware/avatar binary changes; carries forward the exact 20 verified release assets from `v0.4.1`).
+
+- **Fail-closed PEM validation for `oauth_public_key` files (`app.py`)**: Rejects existing disk files lacking a `-----BEGIN ` header with `ConfigError` instead of falling back to an `HS256` symmetric secret.
+- **64-hex opaque token verification (`mcp_server/auth.py`)**: Always hashes plaintext entries supplied via `opaque_tokens` / `BOTBOD_MCP_BEARER_TOKEN` with SHA-256 instead of misclassifying 64-char lowercase hex tokens (e.g., `openssl rand -hex 32`) as pre-hashed digests.
+- **OAuth refresh-token ownership & scope hardening (`mcp_server/oauth_server.py`)**: Validates `client_id` ownership before popping/revoking an existing refresh token (preventing accidental destruction on mismatched `client_id`), skips registering persisted tokens whose normalized scope is empty, and rejects refreshing empty/unsupported historical scopes with `400 invalid_scope` instead of silently elevating back to full scope.
+- **Edge bridge cross-loop & owner safety (`core/edge_bridge.py`, `adapters/skydive-mac/transport.py`)**: Captures `prev_loop` before overwriting `existing.loop` during rotation, unconditionally refreshes `slot.owner` (including clearing to `None`) and prevents stale owners from unregistering unowned/reassigned slots, dispatches cross-loop `unregister_channel` closes via `call_soon_threadsafe`, retains strong references to background tasks until completion, and ignores out-of-order older-generation disconnect callbacks in `ReverseWsHostTransport._on_state_change`.
+- **Console auth lockout protection (`console/auth.py`)**: Prevents read-only `check_rate_limit` calls from evicting entries and prioritizes evicting unlocked IPs over actively locked IPs when reaching the 4096-entry cap in `record_login_failure`.
+- **Cold-start event subscription dedup order (`mcp_server/events.py`)**: Deduplicates matching persisted subscriptions before applying per-principal and global quota caps (sorted by latest `expires_at_ms`), preventing old duplicate records from dropping the newest renewal.
+- **Offline edge pre-check state & rollback history (`core/hub_core.py`, `console/router.py`)**: Clears stale `LISTENING` state on the previously active bot when offline pre-check rejects a voice switch, and clears `_last_voice_switch_prev` on explicit console/manual/default switches.
+- **Skydive adapter, relay & Swift host fixes (`adapter.py`, `transport.py`, `relay.py`, `DesktopSession.swift`, `main.swift`)**: Forwards non-default local `stdio` target-config options via CLI flags to `botbod-skydive-host`; sends best-effort `stop` when `cancel_task` aborts an in-flight `start_voice` (without duplicate sends); adds `focus_verified` to `_PRE_SUBMIT_STAGES`; avoids overwriting a valid `close_code` with `None` in `relay.py`; lowers `postUnicodeText` chunk size from `32` to `20` UTF-16 units (matching macOS `CGEventKeyboardSetUnicodeString` safe limit); clears owned `"Task: "` probe drafts when posting `Return` fails; restores `previousFrontApp` in `startRunTask` error paths; detaches/shuts down failed non-stdio client socket writes in `TransportHub.send` to prevent half-frame corruption; uses lock-protected `signalImmediateCancel` and bounded iterative `drainPendingStops` in `HostController`; sets `O_CLOEXEC`/`FD_CLOEXEC` on Unix socket lock and listener descriptors.
+- **Release script (`scripts/fetch_release_assets.sh`)**: Updates default release tag to `v0.4.2`.
+
+### 中文更新说明
+
+针对 `v0.4.1` 复核阶段实盘复现的 13 处边界与回归缺陷发布的补充安全与可靠性补丁（固件与角色形象二进制资产零改动，沿用 `v0.4.1` 全部 20 个已校验资产）：
+
+- **公钥文件非 PEM 内容故障闭锁（`app.py`）**：磁盘公钥文件若存在但缺少 `-----BEGIN ` 头部，直接抛出 `ConfigError`，不再静默退化为 `HS256` 对称密钥。
+- **64 位十六进制明文不透明令牌兼容（`mcp_server/auth.py`）**：`opaque_tokens` 与环境变量入参始终做 SHA-256 哈希，不再把 64 位小写十六进制明文令牌（如 `openssl rand -hex 32`）误判为已哈希摘要导致 401。
+- **OAuth 刷新归属与权限收口（`mcp_server/oauth_server.py`）**：先核验 `client_id` 归属再消费/吊销旧刷新令牌（避免错传 `client_id` 误毁合法令牌）；冷启动跳过向验签器注册空权限令牌；刷新空/无效历史 `scope` 时返回 `400 invalid_scope`，不再静默提权回全量权限。
+- **边缘桥接跨循环、属主与代次隔离（`core/edge_bridge.py`、`transport.py`）**：令牌轮转前先保存旧 `prev_loop`；无条件更新 `slot.owner`（含清空为 `None`）且禁止旧属主误注销已易主槽位；`unregister_channel` 跨循环改为 `call_soon_threadsafe`；为后台关闭/通知任务保留强引用防 GC；`ReverseWsHostTransport._on_state_change` 按 `generation` 过滤乱序到达的旧代次断连事件。
+- **控制台防爆破锁定保护（`console/auth.py`）**：只读 `check_rate_limit` 不再驱逐条目；`record_login_failure` 触达 4096 上限时优先淘汰未锁定记录，避免大量单次失败 IP 挤出处于锁定态的攻击源。
+- **事件订阅冷启动去重顺序（`mcp_server/events.py`）**：改为先按同键去重保留到期最晚记录，再按到期时间降序截断配额，避免重复旧记录挤掉最新续订。
+- **离线预检状态与回滚记录清理（`core/hub_core.py`、`console/router.py`）**：离线边缘预检拒切时同步清理原活跃助手的 `LISTENING` 状态；控制台/手动/默认切换时清理 `_last_voice_switch_prev`。
+- **桌面适配器、代理与 Swift 原生桥接核（`adapter.py`、`transport.py`、`relay.py`、`DesktopSession.swift`、`main.swift`）**：本地 `stdio` 模式透传非默认目标配置至原生桥接核命令行参数；`cancel_task` 中断进行中的 `start_voice` 时补发 `stop`（防重复）；`_PRE_SUBMIT_STAGES` 补齐 `focus_verified`；`relay.py` 不再用 `None` 覆写有效关闭码；`postUnicodeText` 分块上限由 `32` 收紧回 `20` 个 UTF-16 码元（对齐 macOS `CGEventKeyboardSetUnicodeString` 安全上限）；回车投递失败时清理自有探针草稿；`startRunTask` 异常路径恢复前台应用；`TransportHub.send` 套接字写失败立即解绑关写端防半帧串帧；`handleStop` 改用锁保护取消与有界迭代 `drainPendingStops`；Unix 套接字锁与监听描述符补充 `O_CLOEXEC`/`FD_CLOEXEC`。
+- **资产拉取脚本（`scripts/fetch_release_assets.sh`）**：默认发布标签更新为 `v0.4.2`。
+
+---
+
 ## [v0.4.1] — 2026-12-17
 
 ### English Summary

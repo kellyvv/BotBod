@@ -35,6 +35,20 @@ EDGE_BRIDGE_SUBPROTOCOL = "botbod-edge.v1"
 EDGE_MIN_TOKEN_LENGTH = 32
 EDGE_MAX_FRAME_BYTES = 4 * 1024 * 1024  # 4 MiB 单帧上限
 _CLOSE_TIMEOUT_S = 3.0
+_BG_TASKS: set[asyncio.Task[Any]] = set()
+_BG_TASKS_LOCK = threading.Lock()
+
+
+def _track_bg_task(task: asyncio.Task[Any]) -> None:
+    """保持后台关闭/通知任务的强引用直至结束，防止被垃圾回收提前取消。"""
+    with _BG_TASKS_LOCK:
+        _BG_TASKS.add(task)
+
+    def _done(finished: asyncio.Task[Any]) -> None:
+        with _BG_TASKS_LOCK:
+            _BG_TASKS.discard(finished)
+
+    task.add_done_callback(_done)
 _BOT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$")
 _SAFE_HEADER_RE = re.compile(r"[^A-Za-z0-9._:@/-]+")
 
@@ -131,17 +145,21 @@ class EdgeBridgeRegistry:
             with contextlib.suppress(Exception):
                 await coro_factory()
 
+        def _spawn(target_loop: asyncio.AbstractEventLoop) -> None:
+            with contextlib.suppress(RuntimeError):
+                _track_bg_task(target_loop.create_task(_runner()))
+
         try:
             running = asyncio.get_running_loop()
             if loop is None or loop is running:
-                running.create_task(_runner())
+                _spawn(running)
                 return
         except RuntimeError:
             pass
 
         if loop is not None and not loop.is_closed():
             with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(lambda: loop.create_task(_runner()))
+                loop.call_soon_threadsafe(_spawn, loop)
 
     @classmethod
     def _schedule_close(
@@ -209,17 +227,18 @@ class EdgeBridgeRegistry:
             else:
                 rotated = not hmac.compare_digest(existing.token_digest, digest)
                 prev_cb = existing.on_state_change
+                prev_loop = existing.loop
                 existing.token_digest = digest
                 existing.on_message = on_message
                 existing.on_state_change = on_state_change
-                if owner is not None:
-                    existing.owner = owner
+                # 无条件刷新属主（含重置为 None），避免旧属主误注销新调用方槽位
+                existing.owner = owner
                 if cur_loop is not None:
                     existing.loop = cur_loop
                 if rotated and existing.websocket is not None:
                     stale_ws = existing.websocket
                     stale_cb = prev_cb
-                    stale_loop = existing.loop
+                    stale_loop = prev_loop or existing.loop
                     prev_peer = dict(existing.peer_info or {})
                     stale_info = {
                         "connected": False,
@@ -289,16 +308,18 @@ class EdgeBridgeRegistry:
         clean_id = (bot_id or "").strip()
         ws: WebSocket | None = None
         state_cb: EdgeStateCallback | None = None
+        slot_loop: asyncio.AbstractEventLoop | None = None
         info: dict[str, Any] = {}
         with self._lock:
             slot = self._slots.get(clean_id)
             if slot is None:
                 return
-            if owner is not None and slot.owner is not None and slot.owner is not owner:
+            if owner is not None and slot.owner is not owner:
                 return
             self._slots.pop(clean_id, None)
             ws = slot.websocket
             state_cb = slot.on_state_change
+            slot_loop = slot.loop
             prev_peer = dict(slot.peer_info or {})
             info = {
                 "connected": False,
@@ -309,14 +330,25 @@ class EdgeBridgeRegistry:
             slot.generation += 1
             slot.websocket = None
         if ws is not None:
-            if state_cb is not None:
-                with contextlib.suppress(Exception):
-                    await state_cb(False, info)
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(
-                    ws.close(code=1001, reason="channel_unregistered"),
-                    timeout=_CLOSE_TIMEOUT_S,
+            running_loop = asyncio.get_running_loop()
+            if (
+                slot_loop is not None
+                and slot_loop is not running_loop
+                and not slot_loop.is_closed()
+            ):
+                self._schedule_state_change(state_cb, False, info, loop=slot_loop)
+                self._schedule_close(
+                    ws, code=1001, reason="channel_unregistered", loop=slot_loop
                 )
+            else:
+                if state_cb is not None:
+                    with contextlib.suppress(Exception):
+                        await state_cb(False, info)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(
+                        ws.close(code=1001, reason="channel_unregistered"),
+                        timeout=_CLOSE_TIMEOUT_S,
+                    )
 
     def verify_token(self, bot_id: str, presented_token: str | None) -> bool:
         """常数时间比对指定 bot_id 的边缘 Bearer 令牌。"""

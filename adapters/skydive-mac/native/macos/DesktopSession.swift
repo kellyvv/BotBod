@@ -582,12 +582,14 @@ final class DesktopSession {
     ) {
         let startedAt = Date()
         let cancelToken = handle.cancelToken
+        var previousFrontApp: NSRunningApplication?
+        var trackedSkydiveApp: NSRunningApplication?
 
         do {
             try requireInteractivePermissions()
             try checkCancelled(cancelToken, submitted: false)
 
-            let previousFrontApp = captureRestorableFrontApp(config: config)
+            previousFrontApp = captureRestorableFrontApp(config: config)
             let skydiveApp: NSRunningApplication
 
             switch guardChecker.findRunningSkydive(config: config) {
@@ -602,6 +604,7 @@ final class DesktopSession {
                 onStage("launching", "正在通过宿主应用拉起 Skydive")
                 skydiveApp = try launchSkydiveViaHost(config: config, cancelToken: cancelToken)
             }
+            trackedSkydiveApp = skydiveApp
 
             try checkCancelled(cancelToken, submitted: false)
 
@@ -756,6 +759,7 @@ final class DesktopSession {
 
             // 仅按一次回车提交，立即标记 submitted = true，绝不自动重发。
             guard postKeyPress(to: pid, keyCode: CGKeyCode(kVK_Return), flags: []) else {
+                clearOwnedProbeDraft(textArea, expectedPrefix: HostConstants.probePrefix)
                 throw HostError(kind: "submit_key_failed", message: "发送回车提交按键失败。", submitted: false, retryable: false)
             }
             handle.markSubmitted()
@@ -833,8 +837,14 @@ final class DesktopSession {
             }
             handle.attachTimers(timeout: timeoutTimer, watch: watchTimer)
         } catch let hostError as HostError {
+            if restoreHostFocus, let sky = trackedSkydiveApp, previousFrontApp != nil {
+                _ = restoreFrontApp(previousFrontApp, avoiding: sky)
+            }
             handle.finish(.failure(hostError))
         } catch {
+            if restoreHostFocus, let sky = trackedSkydiveApp, previousFrontApp != nil {
+                _ = restoreFrontApp(previousFrontApp, avoiding: sky)
+            }
             handle.finish(.failure(HostError(
                 kind: "internal_error",
                 message: error.localizedDescription,
@@ -1629,7 +1639,8 @@ final class DesktopSession {
     private func postUnicodeText(to pid: pid_t, text: String, cancelToken: TaskCancelToken) -> Bool {
         let normalized = normalizeLineEndings(text)
         var chunk: [UniChar] = []
-        let maxChunkUnits = 32
+        // macOS CGEventKeyboardSetUnicodeString 安全上限为 20 个 UTF-16 码元，超长可能被系统截断
+        let maxChunkUnits = 20
 
         func flushChunk() -> Bool {
             if chunk.isEmpty { return true }

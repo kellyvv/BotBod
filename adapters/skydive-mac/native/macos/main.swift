@@ -95,7 +95,11 @@ private final class TransportHub {
         if let expected = toGeneration, expected != activeGeneration {
             return
         }
-        _ = writeAll(fd: activeFD, data: data)
+        if !writeAll(fd: activeFD, data: data) && !isStdio {
+            // 套接字写入超时或失败可能已输出半帧，立即解绑并关闭写端避免后续 NDJSON 串帧
+            _ = Darwin.shutdown(activeFD, SHUT_RDWR)
+            activeFD = -1
+        }
     }
 
     private func writeAll(fd: Int32, data: Data) -> Bool {
@@ -127,7 +131,9 @@ private final class HostController {
     private var activeTask: ActiveTaskHandle?
     private var activeShortOpCancel: TaskCancelToken?
     private var isTransitioning = false
+    private var isDrainingStops = false
     private var pendingStopRequests: [(HostRequest, UInt64)] = []
+    private static let maxPendingStops = 32
     private var lastPublishedState: PublishedStateKey?
     private var pollTimer: Timer?
 
@@ -337,18 +343,29 @@ private final class HostController {
     }
 
     private func drainPendingStops() {
-        guard !isTransitioning, !pendingStopRequests.isEmpty else { return }
-        let queued = pendingStopRequests
-        pendingStopRequests.removeAll()
-        for (req, gen) in queued {
+        guard !isDrainingStops, !isTransitioning else { return }
+        isDrainingStops = true
+        defer { isDrainingStops = false }
+        while !isTransitioning, !pendingStopRequests.isEmpty {
+            let (req, gen) = pendingStopRequests.removeFirst()
             handleStop(req, config: lockedConfig, generation: gen)
         }
     }
 
     private func handleStop(_ request: HostRequest, config: TargetConfig, generation: UInt64) {
-        activeShortOpCancel?.cancel(reason: "stopped_by_request")
+        signalImmediateCancel(reason: "stopped_by_request")
         if isTransitioning {
             // 当前正处于嵌套 RunLoop 同步过渡阶段：先触发取消信号并延后执行 stop，杜绝主线程重入竞态
+            if pendingStopRequests.count >= HostController.maxPendingStops {
+                let (droppedReq, droppedGen) = pendingStopRequests.removeFirst()
+                transport.send(
+                    ErrorResponse(
+                        id: droppedReq.id,
+                        error: HostError(kind: "busy", message: "等待队列中的重复 stop 请求已被后续请求取代。", retryable: true)
+                    ),
+                    toGeneration: droppedGen
+                )
+            }
             pendingStopRequests.append((request, generation))
             return
         }
@@ -527,7 +544,7 @@ private func createUnixListeningSocket(at path: String) -> UnixSocketHandle? {
     }
 
     let lockPath = "\(path).lock"
-    let lockFD = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK, 0o600)
+    let lockFD = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK | O_CLOEXEC, 0o600)
     guard lockFD >= 0 else {
         if errno == EWOULDBLOCK || errno == EAGAIN {
             fputs("错误: 已有另一实例正在占用套接字: \(path)\n", stderr)
@@ -558,6 +575,7 @@ private func createUnixListeningSocket(at path: String) -> UnixSocketHandle? {
         Darwin.close(lockFD)
         return nil
     }
+    _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
 
     var addr = sockaddr_un()
     addr.sun_family = sa_family_t(AF_UNIX)
